@@ -1,0 +1,21 @@
+.DS_Store
+._*
+.build/
+.swiftpm/
+DerivedData/
+xcuserdata/
+*.xcscmblueprint
+*.xccheckout
+*.moved-aside
+*.pbxuser
+*.mode1v3
+*.mode2v3
+*.perspectivev3
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# Material de prueba del usuario (no versionar)
+Canción de prueba/
+Cancion de prueba/

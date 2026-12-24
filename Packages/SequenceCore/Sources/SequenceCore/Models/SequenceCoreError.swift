@@ -1,0 +1,62 @@
+import Foundation
+
+/// Errores del núcleo SequenceCore con mensajes claros en español.
+public enum SequenceCoreError: Error, LocalizedError, Equatable, Sendable {
+    case folderNotFound(String)
+    case notADirectory(String)
+    case emptySongFolder(String)
+    case unsupportedFileFormat(fileName: String, fileExtension: String)
+    case unsupportedOpusFile(fileName: String, detail: String)
+    case corruptOrUnreadableAudioFile(fileName: String, detail: String)
+    case emptyAudioTrack(fileName: String)
+    case audioConversionFailed(fileName: String, detail: String)
+    case songNotFound(UUID)
+    case trackNotFound(UUID)
+    case setlistNotFound(UUID)
+    case setlistItemNotFound(UUID)
+    case deleteConfirmationRequired(setlistName: String)
+    case invalidDeleteConfirmation(expectedSetlistID: UUID)
+    case invalidMetadata(String)
+    case invalidTrimRange(startFrame: Int64, endFrame: Int64, durationFrames: Int64)
+    case persistenceFailed(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .folderNotFound(let path):
+            return "No se encontró la carpeta de la canción: \(path)."
+        case .notADirectory(let path):
+            return "La ruta seleccionada no es una carpeta: \(path)."
+        case .emptySongFolder(let folderName):
+            return "La carpeta «\(folderName)» no contiene archivos de audio para importar."
+        case .unsupportedFileFormat(let fileName, let ext):
+            let extLabel = ext.isEmpty ? "sin extensión" : ".\(ext)"
+            return "El archivo «\(fileName)» (\(extLabel)) no es un formato de audio compatible. Se canceló la importación para evitar una canción incompleta."
+        case .unsupportedOpusFile(let fileName, let detail):
+            return "No se pudo abrir el archivo Opus «\(fileName)» con Core Audio (\(detail)). Convierte esta pista a WAV, MP3, AIFF, M4A o FLAC antes de importar. No se importó la canción incompleta."
+        case .corruptOrUnreadableAudioFile(let fileName, let detail):
+            return "El archivo «\(fileName)» está dañado o Core Audio no pudo leerlo (\(detail)). Se canceló la importación de esta canción."
+        case .emptyAudioTrack(let fileName):
+            return "La pista «\(fileName)» no contiene muestras de audio válidas. Se canceló la importación."
+        case .audioConversionFailed(let fileName, let detail):
+            return "Error al convertir «\(fileName)» a PCM de 48 kHz: \(detail)."
+        case .songNotFound(let id):
+            return "No se encontró la canción con identificador \(id.uuidString)."
+        case .trackNotFound(let id):
+            return "No se encontró la pista con identificador \(id.uuidString)."
+        case .setlistNotFound(let id):
+            return "No se encontró el setlist con identificador \(id.uuidString)."
+        case .setlistItemNotFound(let id):
+            return "No se encontró el elemento del setlist con identificador \(id.uuidString)."
+        case .deleteConfirmationRequired(let setlistName):
+            return "Borrar el setlist «\(setlistName)» requiere confirmación explícita del usuario."
+        case .invalidDeleteConfirmation(let expectedID):
+            return "La confirmación de borrado no corresponde al setlist \(expectedID.uuidString)."
+        case .invalidMetadata(let message):
+            return "Metadatos inválidos: \(message)"
+        case .invalidTrimRange(let startFrame, let endFrame, let durationFrames):
+            return "Rango de inicio y final inválido (\(startFrame) a \(endFrame) muestras; duración total: \(durationFrames) muestras)."
+        case .persistenceFailed(let detail):
+            return "No se pudieron guardar o leer los datos locales: \(detail)."
+        }
+    }
+}
