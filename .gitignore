@@ -16,6 +16,9 @@ xcuserdata/
 *.dSYM.zip
 *.dSYM
 
+# Paquete compilado de distribución
+App/dist/
+
 # Material de prueba del usuario (no versionar)
 Canción de prueba/
 Cancion de prueba/

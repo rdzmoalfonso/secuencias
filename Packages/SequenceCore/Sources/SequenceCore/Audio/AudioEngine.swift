@@ -147,8 +147,10 @@ public final class AudioEngine: @unchecked Sendable {
         lock.withLock { currentProfile }
     }
 
-    /// Ajusta el volumen de un bus (con rampa suave anti-chasquido) y persiste el cambio por dispositivo.
-    public func setBusVolume(_ volume: Float, for busID: BusID) throws {
+    /// Ajusta el volumen de un bus (con rampa suave anti-chasquido) y opcionalmente persiste el cambio por dispositivo.
+    /// Pasar `persist: false` permite actualizar la ganancia en tiempo real durante un arrastre continuo
+    /// sin escribir a disco en cada movimiento; el valor final debe persistirse aparte.
+    public func setBusVolume(_ volume: Float, for busID: BusID, persist: Bool = true) throws {
         let clamped = MixerGainBounds.clamp(volume)
         let deviceSnapshot: (AudioOutputDeviceInfo?, DeviceRoutingProfile?) = lock.withLock {
             guard var profile = currentProfile else {
@@ -162,7 +164,7 @@ public final class AudioEngine: @unchecked Sendable {
             return (activeDevice, profile)
         }
 
-        if let routingStore, let device = deviceSnapshot.0 {
+        if persist, let routingStore, let device = deviceSnapshot.0 {
             _ = try routingStore.updateBus(
                 deviceUID: device.uid,
                 deviceName: device.name,
