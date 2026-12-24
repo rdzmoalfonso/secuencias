@@ -14,14 +14,7 @@ public struct TrackClassifier: Sendable {
 
         let joinedPhrase = " " + normalizedTokens.joined(separator: " ") + " "
 
-        // 1. Frases compuestas prioritarias para resolver ambigüedades comunes.
-        for (phrase, category) in Self.phraseRules {
-            if joinedPhrase.contains(" \(phrase) ") {
-                return category
-            }
-        }
-
-        // Expandir tokens con prefijos alfabéticos (ej. "eg1" -> "eg", "bgvs2" -> "bgvs", "perc1" -> "perc").
+        // Expandir tokens con prefijos alfabéticos (ej. "eg1" -> "eg", "bgvs2" -> "bgvs", "perc1" -> "perc", "fx2" -> "fx").
         var candidateTokens = Set(normalizedTokens)
         for token in normalizedTokens {
             if let alphaPrefix = strippingTrailingDigits(token), alphaPrefix.count >= 2 {
@@ -29,7 +22,26 @@ public struct TrackClassifier: Sendable {
             }
         }
 
-        // 2. Coincidencia por palabra clave con prioridad definida.
+        // 1. Frases compuestas prioritarias para señales de dirección (guía y click).
+        for (phrase, category) in Self.cuePhraseRules {
+            if joinedPhrase.contains(" \(phrase) ") {
+                return category
+            }
+        }
+
+        // 2. Indicadores explícitos de efectos (ej. "Synth Fx", "Drum SFX", "Efectos de Guitarra", "Vocal FX").
+        if !candidateTokens.isDisjoint(with: Self.explicitEffectTokens) {
+            return .effects
+        }
+
+        // 3. Resto de frases compuestas prioritarias para resolver ambigüedades comunes.
+        for (phrase, category) in Self.phraseRules {
+            if joinedPhrase.contains(" \(phrase) ") {
+                return category
+            }
+        }
+
+        // 4. Coincidencia por palabra clave con prioridad definida.
         for (keywords, category) in Self.tokenRules {
             if !candidateTokens.isDisjoint(with: keywords) {
                 return category
@@ -86,7 +98,7 @@ public struct TrackClassifier: Sendable {
 
     // MARK: - Reglas de clasificación
 
-    private static let phraseRules: [(String, TrackCategory)] = [
+    private static let cuePhraseRules: [(String, TrackCategory)] = [
         // Guía compuesta (antes que voces o click)
         ("voz guia", .guide),
         ("voice guide", .guide),
@@ -99,8 +111,15 @@ public struct TrackClassifier: Sendable {
 
         // Click compuesto
         ("click track", .click),
-        ("pista click", .click),
+        ("pista click", .click)
+    ]
 
+    /// Tokens explícitos de efectos que prevalecen sobre el instrumento fuente (p. ej. "Synth Fx", "Guitar FX", "Efectos Vocales").
+    private static let explicitEffectTokens: Set<String> = [
+        "fx", "sfx", "efx", "effect", "effects", "efecto", "efectos"
+    ]
+
+    private static let phraseRules: [(String, TrackCategory)] = [
         // Bajo compuesto (antes que synth / electric / acoustic)
         ("synth bass", .bass),
         ("sub bass", .bass),
@@ -189,6 +208,6 @@ public struct TrackClassifier: Sendable {
         (["strings", "string", "cuerdas", "cuerda", "str", "violin", "violines", "viola", "violas", "cello", "cellos", "violoncello", "contrabajo", "orchestra", "orquesta", "orch", "harp", "arpa"], .strings),
         (["brass", "metales", "horn", "horns", "trumpet", "trumpets", "trompeta", "trompetas", "trombone", "trombones", "trombon", "sax", "saxo", "saxofon", "saxophone", "flute", "flauta", "woodwinds", "vientos", "tuba"], .brass),
         (["vocals", "vocal", "voces", "voz", "vox", "bgv", "bgvs", "coro", "coros", "choir", "chorus", "harmony", "harmonies", "armonia", "armonias", "backing", "soprano", "alto", "altos", "tenor", "tenores", "baritone", "baritono", "singer", "cantante"], .vocals),
-        (["effects", "effect", "efectos", "efecto", "fx", "sfx", "riser", "risers", "impact", "impacts", "impacto", "sweep", "sweeps", "transition", "transicion", "reverse", "whoosh", "boom", "noise", "foley", "subdrop", "drop"], .effects)
+        (["effects", "effect", "efectos", "efecto", "fx", "sfx", "efx", "riser", "risers", "impact", "impacts", "impacto", "sweep", "sweeps", "transition", "transicion", "reverse", "whoosh", "boom", "noise", "foley", "subdrop", "drop"], .effects)
     ]
 }

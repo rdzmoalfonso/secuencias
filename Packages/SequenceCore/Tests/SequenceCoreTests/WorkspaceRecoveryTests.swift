@@ -70,4 +70,74 @@ final class WorkspaceRecoveryTests: XCTestCase {
         XCTAssertEqual(session.activeSetlist?.items.map(\.songID), [song2.id, song1.id])
         XCTAssertEqual(session.activeSetlist?.items.map(\.transitionMode), [.continueToNext, .waitAtNext])
     }
+
+    // MARK: - Corrección 1: Punto 5 (Limpieza segura de carpetas UUID huérfanas en `Songs/`)
+
+    func testOrphanUUIDSongDirectoriesAreCleanedOnlyWhenCatalogIsValid() async throws {
+        let fm = FileManager.default
+
+        // 1) Catálogo válido: debe borrar carpetas UUID huérfanas y preservar canciones válidas y elementos no UUID.
+        let songFolder = tempRoot.appendingPathComponent("Cancion Catalogada", isDirectory: true)
+        try fm.createDirectory(at: songFolder, withIntermediateDirectories: true)
+        try TestAudioFixtures.writeWAV(
+            to: songFolder.appendingPathComponent("01_Click.wav"),
+            sampleRate: 48_000,
+            channels: 1,
+            frameCount: 4_800
+        )
+
+        let initialLibrary = try LibraryStore(rootURL: workspaceRoot)
+        let importer = SongImporter(library: initialLibrary)
+        let importedSong = try await importer.importSong(from: songFolder)
+
+        let orphanSongID = UUID()
+        let orphanDir = initialLibrary.songDirectoryURL(for: orphanSongID)
+        try fm.createDirectory(at: orphanDir, withIntermediateDirectories: true)
+        try Data([0x01, 0x02, 0x03]).write(to: orphanDir.appendingPathComponent("track.wav"))
+
+        let nonUUIDDir = initialLibrary.songsRootURL.appendingPathComponent("Notas_Usuario", isDirectory: true)
+        try fm.createDirectory(at: nonUUIDDir, withIntermediateDirectories: true)
+        try Data("no borrar".utf8).write(to: nonUUIDDir.appendingPathComponent("info.txt"))
+
+        let nonUUIDFile = initialLibrary.songsRootURL.appendingPathComponent("readme.txt")
+        try Data("archivo normal".utf8).write(to: nonUUIDFile)
+
+        // Reabrir la biblioteca tras simular cierre forzado previo al guardado del catálogo.
+        let reopened = try LibraryStore(rootURL: workspaceRoot)
+        XCTAssertEqual(reopened.allSongs().map(\.id), [importedSong.id])
+        XCTAssertFalse(fm.fileExists(atPath: orphanDir.path), "La carpeta UUID huérfana debió eliminarse")
+        XCTAssertTrue(fm.fileExists(atPath: reopened.songDirectoryURL(for: importedSong.id).path))
+        XCTAssertTrue(fm.fileExists(atPath: nonUUIDDir.path), "Las carpetas cuyo nombre no es UUID nunca deben borrarse")
+        XCTAssertTrue(fm.fileExists(atPath: nonUUIDFile.path), "Los archivos cuyo nombre no es UUID nunca deben borrarse")
+
+        // 2) `library.json` no existe pero `Songs/` tiene contenido: NO borrar nada.
+        let missingCatalogRoot = tempRoot.appendingPathComponent("SinCatalogo", isDirectory: true)
+        let missingCatalogUUIDDir = missingCatalogRoot
+            .appendingPathComponent("Songs", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: missingCatalogUUIDDir, withIntermediateDirectories: true)
+        try Data([0xAA, 0xBB]).write(to: missingCatalogUUIDDir.appendingPathComponent("pista.wav"))
+
+        let emptyLibrary = try LibraryStore(rootURL: missingCatalogRoot)
+        XCTAssertTrue(emptyLibrary.allSongs().isEmpty)
+        XCTAssertTrue(
+            fm.fileExists(atPath: missingCatalogUUIDDir.path),
+            "Si library.json no existe, no se debe borrar contenido de Songs/"
+        )
+
+        // 3) `library.json` existe pero no se puede leer (JSON corrupto): fallar al abrir y NO borrar nada.
+        let corruptCatalogRoot = tempRoot.appendingPathComponent("CatalogoCorrupto", isDirectory: true)
+        let corruptCatalogUUIDDir = corruptCatalogRoot
+            .appendingPathComponent("Songs", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fm.createDirectory(at: corruptCatalogUUIDDir, withIntermediateDirectories: true)
+        try Data([0xCC, 0xDD]).write(to: corruptCatalogUUIDDir.appendingPathComponent("pista.wav"))
+        try Data("{ JSON INVALIDO".utf8).write(to: corruptCatalogRoot.appendingPathComponent("library.json"))
+
+        XCTAssertThrowsError(try LibraryStore(rootURL: corruptCatalogRoot))
+        XCTAssertTrue(
+            fm.fileExists(atPath: corruptCatalogUUIDDir.path),
+            "Si library.json no se puede leer, no se debe borrar nada en Songs/"
+        )
+    }
 }

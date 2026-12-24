@@ -34,6 +34,11 @@ public final class LibraryStore: @unchecked Sendable {
 
         if let document = try AtomicFileStore.readJSON(LibraryDocument.self, from: catalogURL) {
             self.songs = document.songs
+            // Eliminar carpetas UUID huérfanas en `Songs/` únicamente cuando `library.json` existe y se leyó correctamente.
+            Self.cleanupOrphanSongDirectories(
+                in: songsRootURL,
+                validSongIDs: Set(document.songs.map(\.id))
+            )
         } else {
             self.songs = []
         }
@@ -237,6 +242,42 @@ public final class LibraryStore: @unchecked Sendable {
         let directory = songDirectoryURL(for: id)
         if FileManager.default.fileExists(atPath: directory.path) {
             try? FileManager.default.removeItem(at: directory)
+        }
+    }
+
+    // MARK: - Limpieza segura de huérfanos
+
+    /// Elimina subcarpetas de `Songs/` cuyo nombre sea un UUID no presente en el catálogo.
+    /// Solo debe invocarse después de leer `library.json` correctamente. Nunca toca elementos cuyo nombre no sea un UUID.
+    private static func cleanupOrphanSongDirectories(in songsRootURL: URL, validSongIDs: Set<UUID>) {
+        let fileManager = FileManager.default
+        var isSongsDir: ObjCBool = false
+        guard fileManager.fileExists(atPath: songsRootURL.path, isDirectory: &isSongsDir),
+              isSongsDir.boolValue else {
+            return
+        }
+
+        guard let contents = try? fileManager.contentsOfDirectory(
+            at: songsRootURL,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: []
+        ) else {
+            return
+        }
+
+        for itemURL in contents {
+            let name = itemURL.lastPathComponent
+            guard let folderUUID = UUID(uuidString: name) else {
+                continue
+            }
+            guard !validSongIDs.contains(folderUUID) else {
+                continue
+            }
+            let values = try? itemURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            guard values?.isDirectory == true, values?.isSymbolicLink != true else {
+                continue
+            }
+            try? fileManager.removeItem(at: itemURL)
         }
     }
 

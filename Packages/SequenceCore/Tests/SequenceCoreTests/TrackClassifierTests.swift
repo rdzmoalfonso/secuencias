@@ -132,4 +132,63 @@ final class TrackClassifierTests: XCTestCase {
         XCTAssertEqual(TrackCategory.brass.defaultBusID, .vocalsEffectsAndOther)
         XCTAssertEqual(TrackCategory.other.defaultBusID, .vocalsEffectsAndOther)
     }
+
+    // MARK: - Corrección 1: Punto 4 (`Synth Fx` y combinaciones de fx/sfx/efectos)
+
+    func testFXCombinationsClassifyAsEffectsWithoutBreakingExistingCategories() {
+        let fxCases: [(String, TrackCategory)] = [
+            // Synth + fx/sfx/efectos (ES/EN)
+            ("Synth Fx.wav", .effects),
+            ("Synth_FX_1.wav", .effects),
+            ("SynthFX.wav", .effects),
+            ("Synth SFX.wav", .effects),
+            ("Synth Effects.wav", .effects),
+            ("Sinte FX.wav", .effects),
+            ("Sintetizador Efectos.wav", .effects),
+            ("Efectos de Sinte.wav", .effects),
+
+            // Drum + fx/sfx/efectos (ES/EN)
+            ("Drum FX.wav", .effects),
+            ("Drums SFX.wav", .effects),
+            ("Drum Effects.wav", .effects),
+            ("Batería FX.wav", .effects),
+            ("Efectos de Batería.wav", .effects),
+            ("Efecto Batería.wav", .effects),
+
+            // Guitar + fx/sfx/efectos (ES/EN)
+            ("Guitar FX.wav", .effects),
+            ("Electric Guitar FX.wav", .effects),
+            ("EG FX.wav", .effects),
+            ("Guitar SFX.wav", .effects),
+            ("Guitarra FX.wav", .effects),
+            ("Guitarra Eléctrica Efectos.wav", .effects),
+            ("Efectos de Guitarra.wav", .effects),
+
+            // Vocal + fx/sfx/efectos (ES/EN)
+            ("Vocal FX.wav", .effects),
+            ("Vocals SFX.wav", .effects),
+            ("Lead Vocal FX.wav", .effects),
+            ("BGVS FX.wav", .effects),
+            ("Vox FX.wav", .effects),
+            ("Voz FX.wav", .effects),
+            ("Efectos Vocales.wav", .effects),
+            ("Efectos de Voz.wav", .effects),
+
+            // Casos existentes que NO deben cambiar
+            ("Synth Bass.wav", .bass),
+            ("EG Group.wav", .guitars),
+            ("BGVS 1.wav", .vocals),
+            ("Drums (Live) Q.wav", .drums),
+            ("Perc.wav", .percussion),
+            ("Organ.wav", .keys)
+        ]
+
+        for (fileName, expected) in fxCases {
+            XCTAssertEqual(
+                classifier.classify(fileName: fileName),
+                expected,
+                "Clasificación inesperada para «\(fileName)»"
+            )
+        }
+    }
 }

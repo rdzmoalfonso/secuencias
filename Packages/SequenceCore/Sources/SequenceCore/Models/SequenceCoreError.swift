@@ -8,6 +8,7 @@ public enum SequenceCoreError: Error, LocalizedError, Equatable, Sendable {
     case unsupportedFileFormat(fileName: String, fileExtension: String)
     case unsupportedOpusFile(fileName: String, detail: String)
     case corruptOrUnreadableAudioFile(fileName: String, detail: String)
+    case unsupportedChannelCount(fileName: String, channelCount: Int)
     case emptyAudioTrack(fileName: String)
     case audioConversionFailed(fileName: String, detail: String)
     case songNotFound(UUID)
@@ -35,6 +36,8 @@ public enum SequenceCoreError: Error, LocalizedError, Equatable, Sendable {
             return "No se pudo abrir el archivo Opus «\(fileName)» con Core Audio (\(detail)). Convierte esta pista a WAV, MP3, AIFF, M4A o FLAC antes de importar. No se importó la canción incompleta."
         case .corruptOrUnreadableAudioFile(let fileName, let detail):
             return "El archivo «\(fileName)» está dañado o Core Audio no pudo leerlo (\(detail)). Se canceló la importación de esta canción."
+        case .unsupportedChannelCount(let fileName, let channelCount):
+            return "El archivo «\(fileName)» tiene \(channelCount) canales de audio y solo se admiten archivos mono (1 canal) o estéreo (2 canales). Exporta esta pista en mono o estéreo y vuelve a intentarlo. Se canceló la importación de esta canción."
         case .emptyAudioTrack(let fileName):
             return "La pista «\(fileName)» no contiene muestras de audio válidas. Se canceló la importación."
         case .audioConversionFailed(let fileName, let detail):
