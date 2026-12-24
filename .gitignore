@@ -22,3 +22,6 @@ App/dist/
 # Material de prueba del usuario (no versionar)
 Canción de prueba/
 Cancion de prueba/
+
+# Audios de indicaciones: no se suben a git; el índice JSON sí
+App/Resources/Indicaciones/*.wav

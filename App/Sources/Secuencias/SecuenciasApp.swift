@@ -409,6 +409,12 @@ struct SecuenciasMacApp: App {
                 }
                 .keyboardShortcut("d", modifiers: [.command, .shift])
                 .disabled(store == nil)
+
+                Button("Control remoto en red local…") {
+                    store?.isRemoteControlSheetPresented = true
+                }
+                .keyboardShortcut("r", modifiers: [.command])
+                .disabled(store == nil)
             }
         }
     }

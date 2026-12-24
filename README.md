@@ -2,9 +2,9 @@
 
 Aplicación nativa para reproducción en vivo de secuencias multipista en macOS, con núcleo multiplataforma (`SequenceCore`) preparado para macOS 14+ y iPadOS 17+, sin dependencias externas ni conexión a internet.
 
-## Estado actual: Entrega 3 (Aplicación macOS y pantalla en vivo)
+## Estado actual: Entrega 4 (Aplicación macOS, pantalla en vivo y control remoto en red local)
 
-Sobre el núcleo `Packages/SequenceCore` (Entregas 1 y 2: **R1**, **R2**, **R3** y **R4**), el repositorio incluye ahora la aplicación SwiftUI nativa para macOS en `App/` implementando **R5** y conectada al motor de audio en tiempo real:
+Sobre el núcleo `Packages/SequenceCore` (Entregas 1, 2 y 4: **R1**, **R2**, **R3**, **R4** y **R6**), el repositorio incluye la aplicación SwiftUI nativa para macOS en `App/` implementando **R5** y el control remoto en red local (**R6** / **A7** / **A8**) conectado al motor de audio en tiempo real:
 
 ### Aplicación macOS (`App/` — R5 e integración R1–R4)
 - **Pantalla en vivo de alto contraste (`MainLiveView`)**:
@@ -29,6 +29,29 @@ Sobre el núcleo `Packages/SequenceCore` (Entregas 1 y 2: **R1**, **R2**, **R3**
 - **Seguridad de hilos y eventos del motor**:
   - Todas las operaciones potencialmente bloqueantes (`loadSong`, `preloadNextSong`, `activatePreloadedNextSong`, `play`, `seek`, selección de interfaz) se ejecutan en una cola serie dedicada (`AudioEngineController`) fuera del hilo principal.
   - Encuesta periódica del motor a ~20 Hz (`pollEngineTransitions`) con alertas operativas en español para desconexión (nunca cambia a las bocinas de la Mac), reconexión (espera orden del operador), frecuencia distinta de 48 kHz, salidas inexistentes, error de lectura de pista y error al cargar canción (conservando la canción anterior cargada).
+- **Control remoto en red local (`RemoteControlSheet` / `LocalRemoteServer` — R6, A7, A8)**:
+  - **Apagado por defecto** y ejecutado en su propia cola de red (`Network.framework`), totalmente aislado del motor y del callback de audio (si falla el Wi-Fi o se desconecta un teléfono, el audio en la Mac sigue sin interrupciones).
+  - **Vinculación segura**: código criptográfico de 6 dígitos con vencimiento automático, bloqueo por intentos fallidos, límite de equipos vinculados (8) y sesiones revocables individualmente o todas a la vez.
+  - **Cliente web sin internet**: servido directamente desde la Mac en español (sin recursos externos), con estado en vivo, transporte explícito (**Reproducir**, **Pausar**, **Inicio**, **Fade**), selección de canción con confirmación individual por teléfono (y cancelación en servidor) y volumen por bus.
+
+### Cómo usar el control remoto en el culto
+
+1. **Encender el control remoto**: en la barra superior de **Secuencias** (en la Mac), abre **Control remoto** y pulsa **Encender control remoto**. Verás la dirección local (por ejemplo `http://192.168.1.20:8080`) y un **código de 6 dígitos** temporal.
+2. **Vincular un iPad o teléfono**:
+   - Conecta el iPad o teléfono a la **misma red Wi-Fi** que la Mac (no hace falta internet).
+   - Abre Safari o Chrome e ingresa la dirección mostrada en la Mac.
+   - Escribe el **código de 6 dígitos** (y opcionalmente un nombre como *iPad Dirección*) y pulsa **Vincular equipo**.
+   - Si el código venció o se bloqueó tras varios intentos fallidos, pulsa **Nuevo código** en la Mac.
+3. **Desvincular equipos o apagar**:
+   - Desde la Mac: en el panel **Control remoto**, pulsa **Desvincular** junto a un equipo específico, **Desvincular todos** para cerrar todas las sesiones manteniendo el servidor encendido, o **Apagar control remoto** para cerrar el puerto y desvincular a todos de inmediato.
+   - Desde el iPad o teléfono: pulsa **Desvincular** en la esquina superior derecha.
+4. **Si no conecta o muestra «Sin conexión»**:
+   - El audio en la Mac **nunca se detiene** aunque se pierda el Wi-Fi; cuando el teléfono queda sin respuesta por más de 3 s, muestra **Sin conexión**, atenúa los controles y avisa que lo mostrado puede ser anterior.
+   - Verifica que la Mac y el teléfono estén en la **misma red Wi-Fi** (evita redes de invitados con *aislamiento de clientes / AP isolation* o datos móviles activos).
+   - Comprueba que la dirección IP y el puerto coincidan exactamente con los mostrados en la Mac (`http://...`, no `https://`).
+   - Revisa en macOS **Ajustes del Sistema → Red → Firewall** que **Secuencias** tenga permiso para recibir conexiones entrantes en red local (o en **Privacidad y seguridad → Red local** si macOS lo solicita).
+   - Si el panel de la Mac indica que no se detectó dirección Wi-Fi/Ethernet, conecta la Mac al router del culto y vuelve a abrir el panel; si ya hay 8 equipos vinculados, desvincula alguno para vincular uno nuevo.
+
 - **Revisión y pruebas sin emitir sonido por hardware**:
   - Argumentos de arranque:
     - `--simulated-audio` (y opcional `--simulated-channels <N>`): abre la app con `SimulatedAudioOutputBackend` y reloj silencioso sin tocar salidas reales.
@@ -135,5 +158,4 @@ La aplicación está compilada de forma nativa para **Apple Silicon (`arm64`)** 
 
 ## Pendiente para entregas posteriores
 
-- **Entrega 4**: Control remoto en red local (R6) y verificación A7/A8.
 - **Validación en equipo real del culto** (MacBook Air M1 + Behringer UMC1820): A3 (60 min con 16 pistas estéreo y cero underruns), A4 (desconexión/reconexión física) y A9 (setlist real completo dos veces seguidas con la consola del servicio).

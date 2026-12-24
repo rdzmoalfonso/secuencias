@@ -39,6 +39,7 @@ private final class LiveKeyboardShortcutCoordinator {
             // No interceptar cuando hay hojas modales abiertas o una carga/importación en curso.
             if store.isRoutingSheetPresented
                 || store.isDiagnosticsSheetPresented
+                || store.isRemoteControlSheetPresented
                 || store.editingMetadataSong != nil
                 || store.pendingSetlistDeletion != nil
                 || store.pendingSongDeletion != nil
@@ -154,6 +155,9 @@ public struct MainLiveView: View {
         .sheet(isPresented: $store.isDiagnosticsSheetPresented) {
             DiagnosticsSheet(store: store)
         }
+        .sheet(isPresented: $store.isRemoteControlSheetPresented) {
+            RemoteControlSheet(store: store)
+        }
         .sheet(item: $store.editingMetadataSong) { song in
             SongMetadataEditorSheet(store: store, song: song)
         }
@@ -253,6 +257,34 @@ public struct MainLiveView: View {
             .buttonStyle(.plain)
             .help("Abrir configuración de salidas de audio y tono de prueba")
 
+            // Pastilla de control remoto en red local (R6)
+            Button {
+                store.isRemoteControlSheetPresented = true
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: store.remoteStatus.isRunning ? "wifi" : "wifi.slash")
+                        .foregroundStyle(store.remoteStatus.isRunning ? LiveTheme.accentCue : LiveTheme.textMuted)
+                    Text(remoteStatusPillLabel)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(store.remoteStatus.isRunning ? LiveTheme.textPrimary : LiveTheme.textSecondary)
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(LiveTheme.elevatedSurface)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(
+                            store.remoteStatus.isRunning ? LiveTheme.accentCue.opacity(0.6) : LiveTheme.borderSubtle,
+                            lineWidth: 1
+                        )
+                )
+            }
+            .buttonStyle(.plain)
+            .help("Configurar el control remoto en red local para iPad o teléfono")
+
             // Pastilla de diagnóstico / underruns
             Button {
                 store.isDiagnosticsSheetPresented = true
@@ -310,6 +342,14 @@ public struct MainLiveView: View {
             .buttonStyle(.plain)
             .help("Activa Modo en vivo para bloquear la edición e impedir que la Mac entre en reposo")
         }
+    }
+
+    private var remoteStatusPillLabel: String {
+        guard store.remoteStatus.isRunning else {
+            return "Remoto: Apagado"
+        }
+        let count = store.remoteStatus.pairedDevices.count
+        return count == 0 ? "Remoto: Activo" : "Remoto: \(count)"
     }
 
     private var deviceStatusDotColor: Color {

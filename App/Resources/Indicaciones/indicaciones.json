@@ -1,0 +1,247 @@
+{
+  "version": 1,
+  "idioma": "es-MX",
+  "voz": "Leticia",
+  "indicaciones": [
+    {
+      "id": "intro",
+      "golpe_ms": 20,
+      "nombre": "Intro",
+      "texto": "Intro",
+      "archivo": "intro.wav",
+      "tipo": "indicacion"
+    },
+    {
+      "id": "verso",
+      "golpe_ms": 110,
+      "nombre": "Verso",
+      "texto": "Verso",
+      "archivo": "verso.wav",
+      "tipo": "indicacion"
+    },
+    {
+      "id": "precoro",
+      "golpe_ms": 15,
+      "nombre": "Precoro",
+      "texto": "Precoro",
+      "archivo": "precoro.wav",
+      "tipo": "indicacion"
+    },
+    {
+      "id": "coro",
+      "golpe_ms": 20,
+      "nombre": "Coro",
+      "texto": "Coro",
+      "archivo": "coro.wav",
+      "tipo": "indicacion"
+    },
+    {
+      "id": "puente",
+      "golpe_ms": 35,
+      "nombre": "Puente",
+      "texto": "Puente",
+      "archivo": "puente.wav",
+      "tipo": "indicacion"
+    },
+    {
+      "id": "instrumental",
+      "golpe_ms": 25,
+      "nombre": "Instrumental",
+      "texto": "Instrumental",
+      "archivo": "instrumental.wav",
+      "tipo": "indicacion"
+    },
+    {
+      "id": "solo",
+      "golpe_ms": 180,
+      "nombre": "Solo",
+      "texto": "Solo",
+      "archivo": "solo.wav",
+      "tipo": "indicacion"
+    },
+    {
+      "id": "interludio",
+      "golpe_ms": 25,
+      "nombre": "Interludio",
+      "texto": "Interludio",
+      "archivo": "interludio.wav",
+      "tipo": "indicacion"
+    },
+    {
+      "id": "vamp",
+      "golpe_ms": 120,
+      "nombre": "Vamp",
+      "texto": "Vamp",
+      "archivo": "vamp.wav",
+      "tipo": "indicacion"
+    },
+    {
+      "id": "acapella",
+      "golpe_ms": 25,
+      "nombre": "Acapella",
+      "texto": "Acapella",
+      "archivo": "acapella.wav",
+      "tipo": "indicacion"
+    },
+    {
+      "id": "final",
+      "golpe_ms": 105,
+      "nombre": "Final",
+      "texto": "Final",
+      "archivo": "final.wav",
+      "tipo": "indicacion"
+    },
+    {
+      "id": "repetir",
+      "golpe_ms": 40,
+      "nombre": "Repetir",
+      "texto": "Repetir",
+      "archivo": "repetir.wav",
+      "tipo": "indicacion"
+    },
+    {
+      "id": "ultima-vez",
+      "golpe_ms": 15,
+      "nombre": "Última vez",
+      "texto": "Última vez",
+      "archivo": "ultima-vez.wav",
+      "tipo": "indicacion"
+    },
+    {
+      "id": "otra-vez",
+      "golpe_ms": 15,
+      "nombre": "Otra vez",
+      "texto": "Otra vez",
+      "archivo": "otra-vez.wav",
+      "tipo": "indicacion"
+    },
+    {
+      "id": "entra-bateria",
+      "golpe_ms": 25,
+      "nombre": "Entra batería",
+      "texto": "Entra batería",
+      "archivo": "entra-bateria.wav",
+      "tipo": "indicacion"
+    },
+    {
+      "id": "sale-bateria",
+      "golpe_ms": 160,
+      "nombre": "Sale batería",
+      "texto": "Sale batería",
+      "archivo": "sale-bateria.wav",
+      "tipo": "indicacion"
+    },
+    {
+      "id": "entra-banda",
+      "golpe_ms": 25,
+      "nombre": "Entra banda",
+      "texto": "Entra banda",
+      "archivo": "entra-banda.wav",
+      "tipo": "indicacion"
+    },
+    {
+      "id": "solo-voces",
+      "golpe_ms": 145,
+      "nombre": "Solo voces",
+      "texto": "Solo voces",
+      "archivo": "solo-voces.wav",
+      "tipo": "indicacion"
+    },
+    {
+      "id": "suave",
+      "golpe_ms": 180,
+      "nombre": "Suave",
+      "texto": "Suave",
+      "archivo": "suave.wav",
+      "tipo": "indicacion"
+    },
+    {
+      "id": "sube",
+      "golpe_ms": 165,
+      "nombre": "Sube",
+      "texto": "Sube",
+      "archivo": "sube.wav",
+      "tipo": "indicacion"
+    },
+    {
+      "id": "corte",
+      "golpe_ms": 15,
+      "nombre": "Corte",
+      "texto": "Corte",
+      "archivo": "corte.wav",
+      "tipo": "indicacion"
+    },
+    {
+      "id": "todos",
+      "golpe_ms": 30,
+      "nombre": "Todos",
+      "texto": "Todos",
+      "archivo": "todos.wav",
+      "tipo": "indicacion"
+    },
+    {
+      "id": "numero-1",
+      "golpe_ms": 15,
+      "nombre": "Uno",
+      "texto": "Uno",
+      "archivo": "numero-1.wav",
+      "tipo": "numero"
+    },
+    {
+      "id": "numero-2",
+      "golpe_ms": 25,
+      "nombre": "Dos",
+      "texto": "Dos",
+      "archivo": "numero-2.wav",
+      "tipo": "numero"
+    },
+    {
+      "id": "numero-3",
+      "golpe_ms": 25,
+      "nombre": "Tres",
+      "texto": "Tres",
+      "archivo": "numero-3.wav",
+      "tipo": "numero"
+    },
+    {
+      "id": "numero-4",
+      "golpe_ms": 55,
+      "nombre": "Cuatro",
+      "texto": "Cuatro",
+      "archivo": "numero-4.wav",
+      "tipo": "numero"
+    },
+    {
+      "id": "numero-5",
+      "golpe_ms": 155,
+      "nombre": "Cinco",
+      "texto": "Cinco",
+      "archivo": "numero-5.wav",
+      "tipo": "numero"
+    },
+    {
+      "id": "numero-6",
+      "golpe_ms": 180,
+      "nombre": "Seis",
+      "texto": "Seis",
+      "archivo": "numero-6.wav",
+      "tipo": "numero"
+    },
+    {
+      "id": "numero-7",
+      "golpe_ms": 180,
+      "nombre": "Siete",
+      "texto": "Siete",
+      "archivo": "numero-7.wav",
+      "tipo": "numero"
+    },
+    {
+      "id": "numero-8",
+      "golpe_ms": 15,
+      "nombre": "Ocho",
+      "texto": "Ocho",
+      "archivo": "numero-8.wav",
+      "tipo": "numero"
+    }
+  ]
+}

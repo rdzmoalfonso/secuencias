@@ -46,6 +46,13 @@ public struct OperationalAlert: Identifiable, Equatable, Sendable {
     }
 }
 
+/// Resultado explícito de intentar iniciar la reproducción en el motor de audio.
+public enum PlaybackStartResult: Equatable, Sendable {
+    case started
+    case alreadyPlaying
+    case rejected(messageES: String)
+}
+
 /// Confirmación de segunda pulsación para cambiar de canción mientras suena otra (R5).
 public struct PendingSongSwitch: Equatable, Sendable {
     public let targetItemID: UUID
@@ -117,9 +124,19 @@ public final class AppSessionStore {
     // Paneles / hojas modales
     public var isRoutingSheetPresented = false
     public var isDiagnosticsSheetPresented = false
+    public var isRemoteControlSheetPresented = false
     public var editingMetadataSong: Song?
     public var pendingSetlistDeletion: SetlistDeleteConfirmation?
     public var pendingSongDeletion: Song?
+
+    // Control remoto en red local (R6 — apagado de forma predeterminada)
+    public private(set) var remoteStatus: RemoteServerStatusSnapshot = .stopped
+    public private(set) var isStartingOrStoppingRemote = false
+    private var remoteServer: LocalRemoteServer?
+    private var remoteBridge: AppRemoteControlBridge?
+    private var remotePendingSongSwitches: [UUID: RemotePendingSongSwitch] = [:]
+    private var remoteStateSequence: UInt64 = 0
+    private var pendingPlaybackStart = false
 
     // Tareas internas de polling, debouncing, sincronización en vivo y expiración
     private struct DesiredTrackVolume {
@@ -322,6 +339,13 @@ public final class AppSessionStore {
         // Aplicar y guardar en disco cualquier cambio de volumen pendiente antes de cerrar (Punto 1).
         flushPendingMixerChangesSync()
 
+        // Apagar servidor remoto, cerrar puerto y revocar sesiones activas (R6).
+        pendingPlaybackStart = false
+        remotePendingSongSwitches.removeAll()
+        remoteServer?.stopSync()
+        remoteServer = nil
+        remoteStatus = .stopped
+
         simulatedClockDriver?.stop()
         engineController.shutdownSync()
     }
@@ -411,6 +435,11 @@ public final class AppSessionStore {
         snapshot.isMusicalFadeActive || snapshot.musicalFadeGain < 0.99
     }
 
+    /// Indica si hay reproducción activa o recién aceptada por el motor antes de procesar el primer bloque de audio.
+    public var isPlaybackActiveOrStarting: Bool {
+        snapshot.transportState.isActivelyPlaying || pendingPlaybackStart
+    }
+
     // MARK: - Polling periódico del motor (20 Hz -> entre 10 y 30 veces/s)
 
     private func startPollingLoop() {
@@ -443,6 +472,9 @@ public final class AppSessionStore {
         let result = await engineController.pollState()
         snapshot = result.snapshot
         diagnostics = result.diagnostics
+        if result.snapshot.transportState.isActivelyPlaying || !result.snapshot.deviceConnectionState.isConnected {
+            pendingPlaybackStart = false
+        }
 
         if var polledProfile = result.routingProfile {
             let currentDeviceUID = routingProfile?.deviceUID
@@ -580,8 +612,10 @@ public final class AppSessionStore {
             }
 
         case .deviceDisconnected(_, let name, _, let messageES):
+            pendingPlaybackStart = false
             activeTestToneChannel = nil
             clearPendingSongSwitch()
+            remotePendingSongSwitches.removeAll()
             removeAlert(kind: .deviceReconnected)
             upsertAlert(
                 OperationalAlert(
@@ -615,6 +649,7 @@ public final class AppSessionStore {
             }
 
         case .sampleRateError(let deviceName, _, let messageES):
+            pendingPlaybackStart = false
             activeTestToneChannel = nil
             upsertAlert(
                 OperationalAlert(
@@ -630,7 +665,9 @@ public final class AppSessionStore {
             }
 
         case .songFinished(_, let nextSongID, _):
+            pendingPlaybackStart = false
             clearPendingSongSwitch()
+            remotePendingSongSwitches.removeAll()
             if let nextSongID,
                let nextItem = nextSetlistItem,
                nextItem.songID == nextSongID {
@@ -719,7 +756,7 @@ public final class AppSessionStore {
     /// Acción de la barra espaciadora (`Espacio`): reproducir o pausar.
     public func togglePlayPause() async {
         guard !isBusyLoadingSong else { return }
-        if snapshot.transportState.isActivelyPlaying {
+        if isPlaybackActiveOrStarting {
             await pause()
         } else {
             await play()
@@ -727,7 +764,15 @@ public final class AppSessionStore {
     }
 
     public func play() async {
-        guard !isBusyLoadingSong else { return }
+        _ = await startPlayback()
+    }
+
+    /// Inicia la reproducción y devuelve explícitamente si el motor aceptó la orden o el error exacto.
+    @discardableResult
+    public func startPlayback() async -> PlaybackStartResult {
+        guard !isBusyLoadingSong else {
+            return .rejected(messageES: "Espera a que termine de cargar la canción actual.")
+        }
         clearPendingSongSwitch()
 
         // Punto 5: Con setlist vacío o sin canción actual, nunca hacer sonar una canción previa del motor.
@@ -735,61 +780,77 @@ public final class AppSessionStore {
               !setlist.items.isEmpty,
               let currentItem = currentSetlistItem,
               let currentSong = song(for: currentItem.songID) else {
+            let message = "Agrega o selecciona una canción en el setlist activo antes de reproducir."
             upsertAlert(
                 OperationalAlert(
                     kind: .generalError,
                     severity: .info,
                     title: "No hay ninguna canción seleccionada",
-                    message: "Agrega o selecciona una canción en el setlist activo antes de reproducir.",
+                    message: message,
                     isDismissible: true
                 )
             )
-            return
+            return .rejected(messageES: message)
         }
 
         // Punto 5 y 10: Verificar que el motor esté exactamente en la canción mostrada en pantalla.
         if needsEngineReloadForSelection || snapshot.activeSongID != currentSong.id {
             await refreshEnginePoll()
             if needsEngineReloadForSelection || snapshot.activeSongID != currentSong.id {
+                let message = "Vuelve a seleccionar «\(currentSong.title)» antes de iniciar la reproducción."
                 upsertAlert(
                     OperationalAlert(
                         kind: .loadSongError,
                         severity: .warning,
                         title: "La canción seleccionada no está cargada",
-                        message: "Vuelve a seleccionar «\(currentSong.title)» antes de iniciar la reproducción.",
+                        message: message,
                         isDismissible: true
                     )
                 )
-                return
+                return .rejected(messageES: message)
             }
+        }
+
+        if snapshot.transportState == .playing {
+            pendingPlaybackStart = false
+            return .alreadyPlaying
         }
 
         do {
             try await engineController.play()
+            pendingPlaybackStart = true
             removeAlert(kind: .deviceReconnected)
             removeAlert(kind: .sampleRateError)
             removeAlert(kind: .loadSongError)
             removeAlert(kind: .generalError)
             await refreshEnginePoll()
+            return .started
         } catch {
+            pendingPlaybackStart = false
+            let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             presentErrorAlert(kind: .generalError, title: "No se pudo iniciar la reproducción", error: error)
             await refreshEnginePoll()
+            return .rejected(messageES: message)
         }
     }
 
     public func pause() async {
+        pendingPlaybackStart = false
         await engineController.pause()
         await refreshEnginePoll()
     }
 
     public func stop() async {
+        pendingPlaybackStart = false
         clearPendingSongSwitch()
+        remotePendingSongSwitches.removeAll()
         await engineController.stop(immediate: false)
         await refreshEnginePoll()
     }
 
     public func returnToStart() async {
         guard !isBusyLoadingSong, currentSong != nil else { return }
+        pendingPlaybackStart = false
         clearPendingSongSwitch()
         await engineController.returnToStart(keepPlaying: false)
         await refreshEnginePoll()
@@ -809,15 +870,27 @@ public final class AppSessionStore {
         await seek(toFrame: clampedToTrim)
     }
 
+    /// Acción explícita de fade musical: `true` baja las pistas musicales (mientras click y guía siguen),
+    /// `false` restaura el volumen de las pistas. Idempotente ante órdenes repetidas o retrasadas (R6).
+    public func setMusicalFade(active: Bool) async {
+        guard !isBusyLoadingSong, currentSong != nil else { return }
+        if active {
+            if !isMusicalFadedOrFading {
+                await engineController.triggerMusicalFadeOut()
+                await refreshEnginePoll()
+            }
+        } else {
+            if isMusicalFadedOrFading {
+                await engineController.restoreMusicalFade(durationSeconds: 0.08)
+                await refreshEnginePoll()
+            }
+        }
+    }
+
     /// Acción de la tecla `F`: fade de salida de pistas musicales (mientras click y guía siguen) o restaurar.
     public func toggleMusicalFade() async {
         guard !isBusyLoadingSong, currentSong != nil else { return }
-        if isMusicalFadedOrFading {
-            await engineController.restoreMusicalFade(durationSeconds: 0.08)
-        } else {
-            await engineController.triggerMusicalFadeOut()
-        }
-        await refreshEnginePoll()
+        await setMusicalFade(active: !isMusicalFadedOrFading)
     }
 
     // MARK: - Selección de canción con protección de segunda pulsación (R5) y carga serializada (Punto 10)
@@ -844,7 +917,7 @@ public final class AppSessionStore {
         }
 
         let now = Date()
-        if snapshot.transportState.isActivelyPlaying {
+        if isPlaybackActiveOrStarting {
             if let pending = pendingSongSwitch,
                pending.targetItemID == itemID,
                pending.expiresAt > now {
@@ -942,6 +1015,7 @@ public final class AppSessionStore {
         }
 
         let previousItemID = currentSetlistItemID
+        pendingPlaybackStart = false
         clearPendingTrackOverrides()
 
         let canPromotePreloaded = !needsEngineReloadForSelection
@@ -1055,6 +1129,7 @@ public final class AppSessionStore {
         }
 
         // Persistir cualquier volumen de bus pendiente antes de cambiar de interfaz.
+        pendingPlaybackStart = false
         await flushPendingBusVolumesAsync()
         clearPendingBusOverrides()
 
@@ -1822,7 +1897,7 @@ public final class AppSessionStore {
 
     /// Regla común de protección durante reproducción activa o en transición a pausa/detención (Puntos 3, 4 y 6).
     private func ensureNotPlaying(action: String, detail: String? = nil) -> Bool {
-        if snapshot.transportState.isActivelyPlaying {
+        if isPlaybackActiveOrStarting {
             upsertAlert(
                 OperationalAlert(
                     kind: .generalError,
@@ -1875,7 +1950,9 @@ public final class AppSessionStore {
     }
 
     private func clearSelectionInEngineWhenStopped() async {
+        pendingPlaybackStart = false
         clearPendingSongSwitch()
+        remotePendingSongSwitches.removeAll()
         clearPendingTrackOverrides()
         needsEngineReloadForSelection = true
         if !snapshot.transportState.isActivelyPlaying {
@@ -1932,6 +2009,419 @@ public final class AppSessionStore {
             await engineController.setActiveSongTransitionMode(currentItem.transitionMode)
             await preloadUpcomingSongForCurrentItem()
             await refreshEnginePoll()
+        }
+    }
+
+    // MARK: - Control remoto en red local (R6)
+
+    /// Enciende el servidor HTTP de control remoto en red local (apagado por defecto).
+    @discardableResult
+    public func startRemoteControl(
+        configuration: RemoteServerConfiguration = RemoteServerConfiguration()
+    ) async -> Bool {
+        if let existing = remoteServer, remoteStatus.isRunning {
+            remoteStatus = existing.statusSnapshot()
+            return true
+        }
+        guard !isStartingOrStoppingRemote else { return remoteStatus.isRunning }
+        isStartingOrStoppingRemote = true
+        defer { isStartingOrStoppingRemote = false }
+
+        let bridge = ensureRemoteBridge()
+        let server = LocalRemoteServer(configuration: configuration, bridge: bridge)
+        server.onStatusChanged = { [weak self] status in
+            Task { @MainActor [weak self] in
+                guard let self, self.remoteServer === server else { return }
+                self.remoteStatus = status
+            }
+        }
+
+        do {
+            let status = try await server.start()
+            remoteServer = server
+            remoteStatus = status
+            return true
+        } catch {
+            await server.stop()
+            let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            remoteServer = nil
+            remoteStatus = RemoteServerStatusSnapshot(
+                isRunning: false,
+                lastErrorMessageES: message
+            )
+            upsertAlert(
+                OperationalAlert(
+                    kind: .generalError,
+                    severity: .warning,
+                    title: "No se pudo encender el control remoto",
+                    message: message,
+                    isDismissible: true
+                )
+            )
+            return false
+        }
+    }
+
+    /// Apaga el servidor remoto, cierra el puerto y revoca todas las sesiones activas.
+    public func stopRemoteControl() async {
+        isStartingOrStoppingRemote = true
+        defer { isStartingOrStoppingRemote = false }
+
+        let server = remoteServer
+        remoteServer = nil
+        remotePendingSongSwitches.removeAll()
+        // Invalidar sesiones de forma síncrona antes de suspender para impedir cualquier orden en vuelo.
+        server?.router.invalidateAllSync()
+        await server?.stop()
+        remoteStatus = .stopped
+    }
+
+    /// Genera un nuevo código criptográfico de vinculación desde la Mac.
+    public func regenerateRemotePairingCode() {
+        guard let server = remoteServer else { return }
+        _ = server.regeneratePairingCode()
+        remoteStatus = server.statusSnapshot()
+    }
+
+    /// Revoca el acceso de un equipo vinculado específico desde la Mac.
+    public func revokeRemoteDevice(sessionID: UUID) async {
+        remotePendingSongSwitches.removeValue(forKey: sessionID)
+        guard let server = remoteServer else { return }
+        await server.revokeSession(id: sessionID)
+        remoteStatus = server.statusSnapshot()
+    }
+
+    /// Revoca todos los equipos vinculados manteniendo encendido el servidor.
+    public func revokeAllRemoteDevices() async {
+        remotePendingSongSwitches.removeAll()
+        guard let server = remoteServer else { return }
+        await server.revokeAllSessions()
+        remoteStatus = server.statusSnapshot()
+    }
+
+    /// Enrutador activo del servidor remoto (útil para verificación e inspección en pruebas).
+    public var activeRemoteRouter: RemoteControlRouter? {
+        remoteServer?.router
+    }
+
+    /// Crea un enrutador conectado directamente a este `AppSessionStore` sin abrir puertos de red
+    /// (útil para pruebas deterministas cuando el entorno restringe sockets o se inyecta reloj).
+    public func makeDetachedRemoteRouter(
+        configuration: RemoteServerConfiguration = RemoteServerConfiguration(port: 8080, bindLoopbackOnly: true),
+        listeningPort: UInt16? = 8080,
+        clock: @escaping @Sendable () -> Date = { Date() }
+    ) -> RemoteControlRouter {
+        RemoteControlRouter(
+            configuration: configuration,
+            bridge: ensureRemoteBridge(),
+            listeningPort: listeningPort,
+            clock: clock
+        )
+    }
+
+    private func ensureRemoteBridge() -> AppRemoteControlBridge {
+        if let existing = remoteBridge {
+            return existing
+        }
+        let created = AppRemoteControlBridge(store: self)
+        remoteBridge = created
+        return created
+    }
+
+    /// Fotografía del estado actual expuesta a una sesión remota autenticada (solo lectura).
+    internal func makeRemoteStateSnapshot(forSession sessionID: UUID) -> RemoteStateSnapshot {
+        pruneExpiredRemotePendingSwitches()
+
+        let currentSongValue = currentSong
+        let nextSongValue = nextSong
+        let currentItemIDValue = currentSetlistItemID
+        let nextItemIDValue = nextSetlistItem?.id
+
+        let setlistItems: [RemoteSetlistItemSummary] = (activeSetlist?.items ?? []).compactMap { item in
+            guard let s = song(for: item.songID) else { return nil }
+            return RemoteSetlistItemSummary(
+                id: item.id,
+                songID: s.id,
+                title: s.title,
+                tempoBPM: s.tempoBPM,
+                timeSignature: s.timeSignature.description,
+                musicalKey: s.musicalKey?.rawValue,
+                durationSeconds: s.effectiveDurationSeconds,
+                isCurrent: item.id == currentItemIDValue,
+                isNext: item.id == nextItemIDValue
+            )
+        }
+
+        let busStates: [RemoteBusState] = BusID.allCases.map { busID in
+            if let profile = routingProfile {
+                let st = profile.state(for: busID)
+                return RemoteBusState(
+                    busID: busID,
+                    displayName: busID.displayNameES,
+                    volume: st.volume,
+                    isMuted: st.isMuted,
+                    outputLabel: st.outputAssignment.displayNameES
+                )
+            }
+            return RemoteBusState(
+                busID: busID,
+                displayName: busID.displayNameES,
+                volume: MixerGainBounds.unity,
+                isMuted: false,
+                outputLabel: "Sin interfaz"
+            )
+        }
+
+        let alertSummaries = alerts.map { alert in
+            let sev: String
+            switch alert.severity {
+            case .info: sev = "info"
+            case .warning: sev = "warning"
+            case .critical: sev = "critical"
+            }
+            return RemoteAlertSummary(severity: sev, title: alert.title, message: alert.message)
+        }
+
+        remoteStateSequence &+= 1
+        return RemoteStateSnapshot(
+            stateSequence: remoteStateSequence,
+            serverTime: Date(),
+            transportState: snapshot.transportState,
+            isPlaying: snapshot.transportState.isActivelyPlaying,
+            isMusicalFaded: isMusicalFadedOrFading,
+            musicalFadeGain: snapshot.musicalFadeGain,
+            isLiveModeActive: isLiveModeActive,
+            isBusyLoadingSong: isBusyLoadingSong,
+            activeSetlistName: activeSetlist?.name,
+            currentItemID: currentItemIDValue,
+            currentSongTitle: currentSongValue?.title,
+            currentSongTempoBPM: currentSongValue?.tempoBPM,
+            currentSongTimeSignature: currentSongValue?.timeSignature.description,
+            currentSongKey: currentSongValue?.musicalKey?.rawValue,
+            nextSongTitle: nextSongValue?.title,
+            isNextSongPreloaded: snapshot.isNextSongPreloaded,
+            elapsedSeconds: snapshot.elapsedSeconds,
+            remainingSeconds: snapshot.remainingSeconds,
+            durationSeconds: currentSongValue?.effectiveDurationSeconds ?? 0,
+            deviceName: snapshot.activeDevice?.name,
+            deviceConnected: snapshot.deviceConnectionState.isConnected,
+            setlistItems: setlistItems,
+            buses: busStates,
+            alerts: alertSummaries,
+            pendingSongSwitch: remotePendingSongSwitches[sessionID]
+        )
+    }
+
+    /// Ejecuta una orden remota pasando exclusivamente por las operaciones de `AppSessionStore`.
+    internal func executeRemoteCommand(
+        _ action: RemoteCommandAction,
+        sessionID: UUID,
+        isSessionStillValid: @escaping @Sendable () -> Bool = { true }
+    ) async -> RemoteCommandExecutionOutcome {
+        // Comprobación inmediata en el actor principal justo antes de ejecutar (evita carreras con revocación/apagado).
+        guard isSessionStillValid() else {
+            return .unauthorized(messageES: "Sesión revocada o control remoto apagado.")
+        }
+
+        switch action {
+        case .play:
+            if snapshot.transportState == .playing {
+                return .executed(messageES: "La canción ya se está reproduciendo.")
+            }
+            if pendingPlaybackStart {
+                return .executed(messageES: "Reproducción iniciada.")
+            }
+            switch await startPlayback() {
+            case .started:
+                return .executed(messageES: "Reproducción iniciada.")
+            case .alreadyPlaying:
+                return .executed(messageES: "La canción ya se está reproduciendo.")
+            case .rejected(let messageES):
+                return .rejected(messageES: messageES)
+            }
+
+        case .pause:
+            guard !isBusyLoadingSong else {
+                return .rejected(messageES: "Espera a que termine de cargar la canción actual.")
+            }
+            if snapshot.transportState == .playing || pendingPlaybackStart {
+                await pause()
+                return .executed(messageES: "Reproducción en pausa.")
+            }
+            return .executed(messageES: "La reproducción ya está en pausa o detenida.")
+
+        case .returnToStart:
+            guard !isBusyLoadingSong else {
+                return .rejected(messageES: "Espera a que termine de cargar la canción actual.")
+            }
+            guard currentSong != nil else {
+                return .rejected(messageES: "No hay ninguna canción seleccionada.")
+            }
+            remotePendingSongSwitches.removeAll()
+            await returnToStart()
+            return .executed(messageES: "Canción devuelta al inicio.")
+
+        case .setMusicalFade(let active):
+            guard !isBusyLoadingSong else {
+                return .rejected(messageES: "Espera a que termine de cargar la canción actual.")
+            }
+            guard currentSong != nil else {
+                return .rejected(messageES: "No hay ninguna canción seleccionada.")
+            }
+            await setMusicalFade(active: active)
+            if active {
+                return .executed(messageES: "Fade de salida activado (Click y Guía continúan).")
+            } else {
+                return .executed(messageES: "Pistas musicales restauradas.")
+            }
+
+        case .selectSong(let itemID, let confirmationToken):
+            return await requestRemoteSelectSetlistItem(
+                itemID,
+                sessionID: sessionID,
+                confirmationToken: confirmationToken
+            )
+
+        case .cancelSongSwitch:
+            clearRemotePendingConfirmation(forSession: sessionID)
+            return .executed(messageES: "Cambio de canción cancelado.")
+
+        case .setBusVolume(let busID, let volume):
+            setBusVolume(volume, for: busID)
+            return .executed(messageES: "Volumen de \(busID.displayNameES) actualizado.")
+        }
+    }
+
+    /// Selección de canción desde un cliente remoto con confirmación aislada por sesión:
+    /// si otra canción está sonando (o acaba de aceptar iniciar reproducción), cada teléfono debe confirmar su propia solicitud.
+    public func requestRemoteSelectSetlistItem(
+        _ itemID: UUID,
+        sessionID: UUID,
+        confirmationToken: String?
+    ) async -> RemoteCommandExecutionOutcome {
+        guard let setlist = activeSetlist,
+              let targetItem = setlist.items.first(where: { $0.id == itemID }),
+              let targetSong = song(for: targetItem.songID) else {
+            return .rejected(messageES: "La canción solicitada no existe en el setlist activo.")
+        }
+
+        pruneExpiredRemotePendingSwitches()
+
+        if isBusyLoadingSong {
+            remotePendingSongSwitches.removeValue(forKey: sessionID)
+            await requestSelectSetlistItem(itemID)
+            return .executed(messageES: "Cargando «\(targetSong.title)».")
+        }
+
+        if itemID == currentSetlistItemID && !needsEngineReloadForSelection && snapshot.activeSongID == targetSong.id {
+            remotePendingSongSwitches.removeValue(forKey: sessionID)
+            return .executed(messageES: "«\(targetSong.title)» ya está seleccionada.")
+        }
+
+        if isPlaybackActiveOrStarting {
+            let now = Date()
+            if let providedToken = confirmationToken,
+               let pending = remotePendingSongSwitches[sessionID],
+               pending.itemID == itemID,
+               pending.expiresAt > now,
+               RemoteCrypto.constantTimeEquals(pending.confirmationToken, providedToken) {
+                remotePendingSongSwitches.removeAll()
+                clearPendingSongSwitch()
+                await enqueueSongLoad(itemID: itemID)
+                return .executed(messageES: "Cambiando a «\(targetSong.title)».")
+            }
+
+            let freshPending = RemotePendingSongSwitch(
+                itemID: itemID,
+                songTitle: targetSong.title,
+                confirmationToken: RemoteCrypto.generateConfirmationToken(),
+                expiresAt: now.addingTimeInterval(switchConfirmationTimeoutSeconds)
+            )
+            remotePendingSongSwitches[sessionID] = freshPending
+            return .confirmationRequired(
+                freshPending,
+                messageES: "Hay una canción reproduciéndose. Pulsa de nuevo para confirmar el cambio a «\(targetSong.title)»."
+            )
+        } else {
+            remotePendingSongSwitches.removeAll()
+            await requestSelectSetlistItem(itemID)
+            return .executed(messageES: "Canción cargada: «\(targetSong.title)».")
+        }
+    }
+
+    internal func clearRemotePendingConfirmation(forSession sessionID: UUID) {
+        remotePendingSongSwitches.removeValue(forKey: sessionID)
+    }
+
+    internal func clearAllRemotePendingConfirmations() {
+        remotePendingSongSwitches.removeAll()
+    }
+
+    private func pruneExpiredRemotePendingSwitches() {
+        let now = Date()
+        remotePendingSongSwitches = remotePendingSongSwitches.filter { $0.value.expiresAt > now }
+    }
+}
+
+/// Puente ligero que enlaza `LocalRemoteServer` con `AppSessionStore` en `@MainActor`
+/// sin tocar nunca directamente `AudioEngine`.
+private final class AppRemoteControlBridge: RemoteControlBridge, @unchecked Sendable {
+    private weak var store: AppSessionStore?
+
+    init(store: AppSessionStore) {
+        self.store = store
+    }
+
+    func remoteStateSnapshot(forSession sessionID: UUID) async -> RemoteStateSnapshot {
+        await MainActor.run { [weak store] in
+            guard let store else { return RemoteStateSnapshot() }
+            return store.makeRemoteStateSnapshot(forSession: sessionID)
+        }
+    }
+
+    func executeRemoteCommand(
+        _ action: RemoteCommandAction,
+        sessionID: UUID
+    ) async -> RemoteCommandExecutionOutcome {
+        await executeRemoteCommand(action, sessionID: sessionID, isSessionStillValid: { true })
+    }
+
+    func executeRemoteCommand(
+        _ action: RemoteCommandAction,
+        sessionID: UUID,
+        isSessionStillValid: @escaping @Sendable () -> Bool
+    ) async -> RemoteCommandExecutionOutcome {
+        await runOnMainActor(action, sessionID: sessionID, isSessionStillValid: isSessionStillValid)
+    }
+
+    @MainActor
+    private func runOnMainActor(
+        _ action: RemoteCommandAction,
+        sessionID: UUID,
+        isSessionStillValid: @escaping @Sendable () -> Bool
+    ) async -> RemoteCommandExecutionOutcome {
+        guard isSessionStillValid() else {
+            return .unauthorized(messageES: "Sesión revocada o control remoto apagado.")
+        }
+        guard let strongStore = store else {
+            return .rejected(messageES: "La sesión principal no está disponible.")
+        }
+        return await strongStore.executeRemoteCommand(
+            action,
+            sessionID: sessionID,
+            isSessionStillValid: isSessionStillValid
+        )
+    }
+
+    func clearPendingConfirmation(forSession sessionID: UUID) async {
+        await MainActor.run { [weak store] in
+            store?.clearRemotePendingConfirmation(forSession: sessionID)
+        }
+    }
+
+    func clearAllPendingConfirmations() async {
+        await MainActor.run { [weak store] in
+            store?.clearAllRemotePendingConfirmations()
         }
     }
 }
