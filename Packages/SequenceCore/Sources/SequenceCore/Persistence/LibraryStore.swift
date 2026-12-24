@@ -178,6 +178,19 @@ public final class LibraryStore: @unchecked Sendable {
     /// Cambia el bus asignado a una pista y guarda atómicamente.
     @discardableResult
     public func updateTrackBus(songID: UUID, trackID: UUID, busID: BusID) throws -> Song {
+        try updateTrackMix(songID: songID, trackID: trackID, busID: busID)
+    }
+
+    /// Actualiza volumen, mute, solo y/o bus de una pista y persiste de forma atómica (R4).
+    @discardableResult
+    public func updateTrackMix(
+        songID: UUID,
+        trackID: UUID,
+        volume: Float? = nil,
+        isMuted: Bool? = nil,
+        isSolo: Bool? = nil,
+        busID: BusID? = nil
+    ) throws -> Song {
         try lock.withLock {
             guard let songIndex = songs.firstIndex(where: { $0.id == songID }) else {
                 throw SequenceCoreError.songNotFound(songID)
@@ -187,7 +200,18 @@ public final class LibraryStore: @unchecked Sendable {
                 throw SequenceCoreError.trackNotFound(trackID)
             }
 
-            candidate.tracks[trackIndex].busID = busID
+            if let volume {
+                candidate.tracks[trackIndex].volume = MixerGainBounds.clamp(volume)
+            }
+            if let isMuted {
+                candidate.tracks[trackIndex].isMuted = isMuted
+            }
+            if let isSolo {
+                candidate.tracks[trackIndex].isSolo = isSolo
+            }
+            if let busID {
+                candidate.tracks[trackIndex].busID = busID
+            }
             candidate.updatedAt = Date()
 
             var updated = songs

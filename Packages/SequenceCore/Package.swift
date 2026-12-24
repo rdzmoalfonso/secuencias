@@ -17,8 +17,16 @@ let package = Package(
     ],
     targets: [
         .target(
+            name: "CSequenceAudio",
+            dependencies: [],
+            publicHeadersPath: "include",
+            cSettings: [
+                .define("_DARWIN_C_SOURCE", to: "1")
+            ]
+        ),
+        .target(
             name: "SequenceCore",
-            dependencies: []
+            dependencies: ["CSequenceAudio"]
         ),
         .testTarget(
             name: "SequenceCoreTests",

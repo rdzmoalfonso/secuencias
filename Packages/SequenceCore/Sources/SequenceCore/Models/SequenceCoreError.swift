@@ -20,6 +20,14 @@ public enum SequenceCoreError: Error, LocalizedError, Equatable, Sendable {
     case invalidMetadata(String)
     case invalidTrimRange(startFrame: Int64, endFrame: Int64, durationFrames: Int64)
     case persistenceFailed(String)
+    case audioDeviceNotFound(String)
+    case audioDeviceDisconnected(deviceName: String)
+    case sampleRateMismatch(deviceName: String, actualSampleRate: Double, requiredSampleRate: Double)
+    case invalidOutputChannel(channel: Int, availableChannels: Int)
+    case testToneUnavailableDuringPlayback
+    case audioBackendFailed(String)
+    case trackAudioFileInvalid(trackName: String, detail: String)
+    case noSongLoaded
 
     public var errorDescription: String? {
         switch self {
@@ -60,6 +68,24 @@ public enum SequenceCoreError: Error, LocalizedError, Equatable, Sendable {
             return "Rango de inicio y final inválido (\(startFrame) a \(endFrame) muestras; duración total: \(durationFrames) muestras)."
         case .persistenceFailed(let detail):
             return "No se pudieron guardar o leer los datos locales: \(detail)."
+        case .audioDeviceNotFound(let identifier):
+            return "No se encontró la interfaz de audio «\(identifier)»."
+        case .audioDeviceDisconnected(let deviceName):
+            return "Se desconectó la interfaz de audio «\(deviceName)». La reproducción se detuvo por seguridad y no se cambiará a las bocinas de la Mac."
+        case .sampleRateMismatch(let deviceName, let actual, let required):
+            let actualStr = String(format: "%.0f", actual)
+            let requiredStr = String(format: "%.0f", required)
+            return "La interfaz «\(deviceName)» está configurada a \(actualStr) Hz y no se pudo cambiar a \(requiredStr) Hz. No se iniciará la reproducción para evitar reproducir a otra velocidad o tono."
+        case .invalidOutputChannel(let channel, let available):
+            return "La salida \(channel) no existe en la interfaz actual (salidas disponibles: 1 a \(available))."
+        case .testToneUnavailableDuringPlayback:
+            return "El tono de prueba está desactivado durante la reproducción. Detén o pausa la secuencia para probar una salida."
+        case .audioBackendFailed(let detail):
+            return "Error en la interfaz de audio: \(detail)"
+        case .trackAudioFileInvalid(let trackName, let detail):
+            return "No se pudo abrir la pista «\(trackName)» para reproducción: \(detail)"
+        case .noSongLoaded:
+            return "No hay ninguna canción cargada en el motor de audio."
         }
     }
 }

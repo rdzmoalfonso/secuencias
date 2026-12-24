@@ -1,16 +1,18 @@
 import Foundation
 
-/// Punto de entrada unificado para biblioteca, importador y setlists sobre una carpeta local.
+/// Punto de entrada unificado para biblioteca, importador, setlists y ruteo de audio sobre una carpeta local.
 public final class SequenceWorkspace: Sendable {
     public let rootURL: URL
     public let library: LibraryStore
     public let setlists: SetlistStore
+    public let routing: RoutingStore
     public let importer: SongImporter
 
     public init(rootURL: URL) throws {
         self.rootURL = rootURL
         self.library = try LibraryStore(rootURL: rootURL)
         self.setlists = try SetlistStore(rootURL: rootURL)
+        self.routing = try RoutingStore(rootURL: rootURL)
         self.importer = SongImporter(library: self.library)
     }
 
