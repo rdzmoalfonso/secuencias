@@ -1821,15 +1821,18 @@ public final class AppSessionStore {
         if nextRev > (trackMuteAppliedRevision[trackID] ?? 0) {
             trackMuteAppliedRevision[trackID] = nextRev
         }
+        let valueToPersist = (trackMuteEditRevision[trackID] == nextRev)
+            ? isMuted
+            : (desiredTrackMutes[trackID]?.value ?? isMuted)
         do {
             if trackID == CueTrackSupport.trackID(forSongID: songID) {
-                let updatedDoc = try workspace.cues.updateMixState(for: songID, isMuted: isMuted)
+                let updatedDoc = try workspace.cues.updateMixState(for: songID, isMuted: valueToPersist)
                 activeCueDocument = updatedDoc
             } else {
                 let updated = try workspace.library.updateTrackMix(
                     songID: songID,
                     trackID: trackID,
-                    isMuted: isMuted
+                    isMuted: valueToPersist
                 )
                 replaceSongInMemory(updated)
             }
@@ -2493,6 +2496,8 @@ public final class AppSessionStore {
     public func revokeRemoteDevice(sessionID: UUID) async {
         remotePendingSongSwitches.removeValue(forKey: sessionID)
         guard let server = remoteServer else { return }
+        // Revocar de forma síncrona antes de ceder el actor principal.
+        server.router.revokeSessionSync(id: sessionID)
         await server.revokeSession(id: sessionID)
         remoteStatus = server.statusSnapshot()
     }
@@ -2501,6 +2506,8 @@ public final class AppSessionStore {
     public func revokeAllRemoteDevices() async {
         remotePendingSongSwitches.removeAll()
         guard let server = remoteServer else { return }
+        // Revocar de forma síncrona antes de ceder el actor principal.
+        server.router.revokeAllSessionsSync(invalidatePairingCode: false)
         await server.revokeAllSessions()
         remoteStatus = server.statusSnapshot()
     }
@@ -2558,8 +2565,7 @@ public final class AppSessionStore {
             )
         }
 
-        // Transición Entrega 3B (E11): los volúmenes de grupo se ocultan hasta el control por pista remoto.
-        let busStates: [RemoteBusState] = []
+        let trackStates: [RemoteTrackState] = currentSongValue.map { remoteOrderedTracks(for: $0) } ?? []
 
         let alertSummaries = alerts.map { alert in
             let sev: String
@@ -2583,6 +2589,7 @@ public final class AppSessionStore {
             isBusyLoadingSong: isBusyLoadingSong,
             activeSetlistName: activeSetlist?.name,
             currentItemID: currentItemIDValue,
+            currentSongID: needsEngineReloadForSelection ? nil : currentSongValue?.id,
             currentSongTitle: currentSongValue?.title,
             currentSongTempoBPM: currentSongValue?.tempoBPM,
             currentSongTimeSignature: currentSongValue?.timeSignature.description,
@@ -2594,11 +2601,79 @@ public final class AppSessionStore {
             durationSeconds: currentSongValue?.effectiveDurationSeconds ?? 0,
             deviceName: snapshot.activeDevice?.name,
             deviceConnected: snapshot.deviceConnectionState.isConnected,
+            masterVolume: masterVolume,
             setlistItems: setlistItems,
-            buses: busStates,
+            tracks: trackStates,
             alerts: alertSummaries,
             pendingSongSwitch: remotePendingSongSwitches[sessionID]
         )
+    }
+
+    /// Devuelve las pistas de la canción cargada en formato compacto para el remoto,
+    /// colocando el canal «Indicaciones» (si está presente en la canción cargada) junto a la guía.
+    private func remoteOrderedTracks(for song: Song) -> [RemoteTrackState] {
+        guard !needsEngineReloadForSelection else { return [] }
+        let loadedTracks = remoteLoadedTracks(for: song)
+        let cueID = CueTrackSupport.trackID(forSongID: song.id)
+
+        var cueTrack: Track?
+        var ordered: [Track] = []
+        ordered.reserveCapacity(loadedTracks.count)
+        for track in loadedTracks {
+            if track.id == cueID {
+                cueTrack = track
+            } else {
+                ordered.append(track)
+            }
+        }
+
+        if let cueTrack {
+            let insertionIndex: Int
+            if let lastGuideIdx = ordered.lastIndex(where: { $0.category == .guide }) {
+                insertionIndex = lastGuideIdx + 1
+            } else if let lastClickIdx = ordered.lastIndex(where: { $0.category == .click }) {
+                insertionIndex = lastClickIdx + 1
+            } else {
+                insertionIndex = 0
+            }
+            ordered.insert(cueTrack, at: insertionIndex)
+        }
+
+        return ordered.map { track in
+            RemoteTrackState(
+                id: track.id,
+                name: track.name,
+                category: track.category,
+                volume: track.volume,
+                isMuted: track.isMuted,
+                isCueTrack: track.id == cueID
+            )
+        }
+    }
+
+    private func remoteLoadedTracks(for song: Song) -> [Track] {
+        if !activeTracks.isEmpty && snapshot.activeSongID == song.id {
+            return activeTracks
+        }
+        return song.tracks
+    }
+
+    /// Devuelve un mensaje claro en español si el archivo de indicaciones de `song` está en solo lectura; `nil` si es escribible.
+    private func remoteCueReadOnlyErrorMessage(for song: Song) -> String? {
+        if workspace.cues.isSongCueReadOnly(for: song.id) {
+            return workspace.cues.songCueIssue(for: song.id)?.formattedMessageES(songTitle: song.title)
+                ?? "El archivo de indicaciones de «\(song.title)» está en modo solo lectura y no se puede modificar."
+        }
+        let fm = FileManager.default
+        let docURL = workspace.cues.songCueDocumentURL(for: song.id)
+        if fm.fileExists(atPath: docURL.path), !fm.isWritableFile(atPath: docURL.path) {
+            return "El archivo de indicaciones de «\(song.title)» está en solo lectura; no se modificó el canal «Indicaciones»."
+        }
+        let cuesDirURL = workspace.cues.cuesRootURL
+        if fm.fileExists(atPath: cuesDirURL.path), !fm.isWritableFile(atPath: cuesDirURL.path) {
+            return "La carpeta de indicaciones está en solo lectura; no se modificó el canal «Indicaciones»."
+        }
+        return nil
     }
 
     /// Ejecuta una orden remota pasando exclusivamente por las operaciones de `AppSessionStore`.
@@ -2675,8 +2750,76 @@ public final class AppSessionStore {
             clearRemotePendingConfirmation(forSession: sessionID)
             return .executed(messageES: "Cambio de canción cancelado.")
 
-        case .setBusVolume:
-            return .rejected(messageES: "El volumen por grupo ya no está disponible; la mezcla ahora es por pista en la Mac.")
+        case .setTrackVolume(let songID, let trackID, let volume):
+            let maxAllowed = MixerGainBounds.maximum + 1e-4
+            guard volume.isFinite, volume >= MixerGainBounds.minimum, volume <= maxAllowed else {
+                return .rejected(messageES: "El volumen de pista debe ser un valor finito entre -∞ y +6 dB.")
+            }
+            guard let loadedSong = currentSong, !needsEngineReloadForSelection else {
+                return .rejected(messageES: "No hay ninguna canción cargada.")
+            }
+            guard loadedSong.id == songID else {
+                return .rejected(messageES: "La canción cambió; la orden de volumen corresponde a otra canción y no se aplicó.")
+            }
+            guard !isBusyLoadingSong else {
+                return .rejected(messageES: "Espera a que termine de cargar la canción actual.")
+            }
+            let loadedTracks = remoteLoadedTracks(for: loadedSong)
+            guard loadedTracks.contains(where: { $0.id == trackID }) else {
+                return .rejected(messageES: "La pista indicada no pertenece a la canción actual.")
+            }
+            if trackID == CueTrackSupport.trackID(forSongID: songID),
+               let readOnlyMsg = remoteCueReadOnlyErrorMessage(for: loadedSong) {
+                return .rejected(messageES: readOnlyMsg)
+            }
+            let clamped = MixerGainBounds.clamp(volume)
+            setTrackVolume(clamped, trackID: trackID)
+            if let syncTask = trackLiveSyncTasks[trackID] {
+                await syncTask.value
+            }
+            return .executed(messageES: "Volumen de pista actualizado.")
+
+        case .setTrackMuted(let songID, let trackID, let muted):
+            guard let loadedSong = currentSong, !needsEngineReloadForSelection else {
+                return .rejected(messageES: "No hay ninguna canción cargada.")
+            }
+            guard loadedSong.id == songID else {
+                return .rejected(messageES: "La canción cambió; la orden de silencio corresponde a otra canción y no se aplicó.")
+            }
+            guard !isBusyLoadingSong else {
+                return .rejected(messageES: "Espera a que termine de cargar la canción actual.")
+            }
+            let loadedTracks = remoteLoadedTracks(for: loadedSong)
+            guard loadedTracks.contains(where: { $0.id == trackID }) else {
+                return .rejected(messageES: "La pista indicada no pertenece a la canción actual.")
+            }
+            if trackID == CueTrackSupport.trackID(forSongID: songID),
+               let readOnlyMsg = remoteCueReadOnlyErrorMessage(for: loadedSong) {
+                return .rejected(messageES: readOnlyMsg)
+            }
+            await setTrackMuted(muted, trackID: trackID)
+            return .executed(messageES: muted ? "Pista silenciada." : "Silencio desactivado.")
+
+        case .setMasterVolume(let songID, let volume):
+            let maxAllowed = MixerGainBounds.maximum + 1e-4
+            guard volume.isFinite, volume >= MixerGainBounds.minimum, volume <= maxAllowed else {
+                return .rejected(messageES: "El volumen maestro debe ser un valor finito entre -∞ y +6 dB.")
+            }
+            guard let loadedSong = currentSong, !needsEngineReloadForSelection else {
+                return .rejected(messageES: "No hay ninguna canción cargada.")
+            }
+            guard loadedSong.id == songID else {
+                return .rejected(messageES: "La canción cambió; la orden de volumen maestro corresponde a otra canción y no se aplicó.")
+            }
+            guard !isBusyLoadingSong else {
+                return .rejected(messageES: "Espera a que termine de cargar la canción actual.")
+            }
+            let clamped = MixerGainBounds.clamp(volume)
+            setMasterVolume(clamped)
+            if let syncTask = masterLiveSyncTask {
+                await syncTask.value
+            }
+            return .executed(messageES: "Volumen maestro actualizado.")
         }
     }
 

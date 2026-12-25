@@ -176,13 +176,17 @@ final class RemoteControlTests: XCTestCase {
 
         // Con token falso: todas las órdenes rechazadas con 401 y 0 ejecuciones en el puente.
         let bogusToken = String(repeating: "a", count: 64)
+        let dummySongID = UUID().uuidString
+        let dummyTrackID = UUID().uuidString
         let forbiddenCommands: [[String: Any]] = [
             ["commandId": "cmd-1", "action": "play"],
             ["commandId": "cmd-2", "action": "pause"],
             ["commandId": "cmd-3", "action": "returnToStart"],
             ["commandId": "cmd-4", "action": "setMusicalFade", "active": true],
             ["commandId": "cmd-5", "action": "selectSong", "itemId": UUID().uuidString],
-            ["commandId": "cmd-6", "action": "setBusVolume", "busId": BusID.click.rawValue, "volume": 0.5]
+            ["commandId": "cmd-6", "action": "setTrackVolume", "songId": dummySongID, "trackId": dummyTrackID, "volume": 0.5],
+            ["commandId": "cmd-7", "action": "setTrackMuted", "songId": dummySongID, "trackId": dummyTrackID, "muted": true],
+            ["commandId": "cmd-8", "action": "setMasterVolume", "songId": dummySongID, "volume": 0.8]
         ]
 
         for payload in forbiddenCommands {
@@ -1060,9 +1064,11 @@ final class RemoteControlTests: XCTestCase {
         XCTAssertEqual(bridge.recordedActions().count, 1)
         XCTAssertEqual(bridge.recordedActions().first?.action, .cancelSongSwitch)
 
-        // Verificar HTML actualizado (puntos 4, 5, 6, 7, 8 y 11) sin recursos externos ni innerHTML.
+        // Verificar HTML actualizado (puntos 4, 5, 6, 7, 8, 11 y F1–F5) sin recursos externos ni innerHTML.
         let html = RemoteWebClientHTML.document
         XCTAssertFalse(html.contains("Orden explícita"), "Punto 11: los botones no deben mostrar «Orden explícita».")
+        XCTAssertFalse(html.contains("setBusVolume"), "F2: setBusVolume debe eliminarse del cliente web.")
+        XCTAssertFalse(html.contains("busVolumeSection"), "F1: la sección de buses debe reemplazarse por pistas.")
         XCTAssertTrue(html.contains("AbortController"), "Punto 4: las peticiones deben usar AbortController.")
         XCTAssertTrue(html.contains("OFFLINE_THRESHOLD_MS = 3000"), "Punto 4: marcar Sin conexión a los 3 s.")
         XCTAssertTrue(html.contains("is-offline"), "Punto 4: atenuar controles sin conexión.")
@@ -1070,7 +1076,16 @@ final class RemoteControlTests: XCTestCase {
         XCTAssertTrue(html.contains("stateSequence"), "Punto 5: ignorar respuestas de estado viejas.")
         XCTAssertTrue(html.contains("cancelSongSwitch"), "Punto 6: cancelar confirmación en servidor.")
         XCTAssertTrue(html.contains("attempt <= 2"), "Punto 7: reintentar una vez con el mismo commandId.")
-        XCTAssertTrue(html.contains("drainBusVolumeQueue"), "Punto 8: enviar cambios de volumen uno por uno por bus.")
+        XCTAssertTrue(html.contains("drainFaderVolumeQueue"), "F4: enviar cambios de volumen uno por uno por pista/maestro.")
+        XCTAssertTrue(html.contains("drainTrackMuteQueue"), "F2/F4: enviar cambios explícitos de silencio uno por uno.")
+        XCTAssertTrue(html.contains("touch-action: pan-x"), "F1: desplazar horizontalmente sin mover faders.")
+        XCTAssertTrue(html.contains("touch-action: none"), "F1: mover fader maestro sin desplazar la página.")
+        XCTAssertTrue(html.contains("_cancelPendingFaderGesture"), "F1: cancelar gesto pendiente de fader al desplazar la fila.")
+        XCTAssertTrue(html.contains("e.preventDefault()"), "F1: impedir desplazamiento vertical de página al arrastrar fader.")
+        XCTAssertTrue(html.contains("setTrackVolume"))
+        XCTAssertTrue(html.contains("setTrackMuted"))
+        XCTAssertTrue(html.contains("setMasterVolume"))
+        XCTAssertTrue(html.contains("MAESTRO"))
     }
 
     // MARK: - 14. Punto 9: revokeAllSessions y apagado impiden ejecutar órdenes ya en curso
@@ -1235,5 +1250,254 @@ final class RemoteControlTests: XCTestCase {
         let reqAAfter = try makeJSONRequest(method: "POST", path: "/api/command", token: phoneA.token, bodyObject: ["commandId": "q-after", "action": "returnToStart"])
         let resAfter = await router.handle(reqAAfter)
         XCTAssertEqual(resAfter.statusCode, 200)
+    }
+
+    // MARK: - 16. Entrega 3B Parte 2 (F2/F3/F5): Validación estricta de setTrackVolume, setTrackMuted, setMasterVolume y tamaño compacto
+
+    func testPerTrackAndMasterCommandValidationAndForbiddenActions() async throws {
+        let bridge = MockRemoteBridge()
+        let router = RemoteControlRouter(
+            configuration: RemoteServerConfiguration(port: 8080, bindLoopbackOnly: true),
+            bridge: bridge,
+            listeningPort: 8080
+        )
+        let code = router.regeneratePairingCode()
+        let paired = try await pairClient(router: router, code: code.code, deviceName: "iPad Mezcla")
+
+        let songID = UUID()
+        let trackID = UUID()
+
+        // 1) Acciones prohibidas (F2/F3): setBusVolume quitada + gain/solo/salida/tipo/setlist/biblioteca/interfaz/liveMode
+        let prohibited = [
+            "setBusVolume",
+            "setTrackGainDB",
+            "setTrackGain",
+            "setTrackSolo",
+            "setTrackOutput",
+            "setTrackCategory",
+            "toggleTrackMuted",
+            "toggleMute",
+            "setLiveMode",
+            "selectOutputDevice",
+            "deleteSetlist",
+            "importSong"
+        ]
+        for (i, act) in prohibited.enumerated() {
+            let resp = await router.handle(try makeJSONRequest(
+                method: "POST",
+                path: "/api/command",
+                token: paired.token,
+                bodyObject: ["commandId": "prohib-\(i)", "action": act]
+            ))
+            XCTAssertEqual(resp.statusCode, 403, "La acción «\(act)» debe rechazarse con 403.")
+        }
+
+        // 2) IDs inválidos o faltantes -> 400
+        let badIDPayloads: [[String: Any]] = [
+            ["commandId": "bad-id-1", "action": "setTrackVolume", "trackId": trackID.uuidString, "volume": 0.5],
+            ["commandId": "bad-id-2", "action": "setTrackVolume", "songId": "no-es-uuid", "trackId": trackID.uuidString, "volume": 0.5],
+            ["commandId": "bad-id-3", "action": "setTrackVolume", "songId": songID.uuidString, "volume": 0.5],
+            ["commandId": "bad-id-4", "action": "setTrackVolume", "songId": songID.uuidString, "trackId": "mal", "volume": 0.5],
+            ["commandId": "bad-id-5", "action": "setTrackMuted", "trackId": trackID.uuidString, "muted": true],
+            ["commandId": "bad-id-6", "action": "setTrackMuted", "songId": songID.uuidString, "trackId": "mal", "muted": true],
+            ["commandId": "bad-id-7", "action": "setTrackMuted", "songId": songID.uuidString, "trackId": trackID.uuidString], // falta muted explícito
+            ["commandId": "bad-id-8", "action": "setMasterVolume", "volume": 0.5],
+            ["commandId": "bad-id-9", "action": "setMasterVolume", "songId": "mal", "volume": 0.5]
+        ]
+        for payload in badIDPayloads {
+            let resp = await router.handle(try makeJSONRequest(
+                method: "POST",
+                path: "/api/command",
+                token: paired.token,
+                bodyObject: payload
+            ))
+            XCTAssertEqual(resp.statusCode, 400, "Payload inválido debe devolver 400: \(payload)")
+        }
+
+        // 3) Volúmenes fuera de rango o no finitos -> 400
+        let rawBadVolumeBodies = [
+            #"{"commandId":"vol-1","action":"setTrackVolume","songId":"\#(songID.uuidString)","trackId":"\#(trackID.uuidString)","volume":-0.01}"#,
+            #"{"commandId":"vol-2","action":"setTrackVolume","songId":"\#(songID.uuidString)","trackId":"\#(trackID.uuidString)","volume":2.05}"#,
+            #"{"commandId":"vol-3","action":"setTrackVolume","songId":"\#(songID.uuidString)","trackId":"\#(trackID.uuidString)","volume":1e40}"#,
+            #"{"commandId":"vol-4","action":"setTrackVolume","songId":"\#(songID.uuidString)","trackId":"\#(trackID.uuidString)","volume":1e309}"#,
+            #"{"commandId":"vol-5","action":"setTrackVolume","songId":"\#(songID.uuidString)","trackId":"\#(trackID.uuidString)","volume":NaN}"#,
+            #"{"commandId":"vol-6","action":"setTrackVolume","songId":"\#(songID.uuidString)","trackId":"\#(trackID.uuidString)","volume":Infinity}"#,
+            #"{"commandId":"vol-7","action":"setTrackVolume","songId":"\#(songID.uuidString)","trackId":"\#(trackID.uuidString)","volume":"0.5"}"#,
+            #"{"commandId":"vol-8","action":"setMasterVolume","songId":"\#(songID.uuidString)","volume":-0.5}"#,
+            #"{"commandId":"vol-9","action":"setMasterVolume","songId":"\#(songID.uuidString)","volume":2.5}"#,
+            #"{"commandId":"vol-10","action":"setMasterVolume","songId":"\#(songID.uuidString)","volume":1e309}"#,
+            #"{"commandId":"vol-11","action":"setMasterVolume","songId":"\#(songID.uuidString)","volume":-Infinity}"#,
+            #"{"commandId":"mute-1","action":"setTrackMuted","songId":"\#(songID.uuidString)","trackId":"\#(trackID.uuidString)","muted":"true"}"#
+        ]
+        for rawJSON in rawBadVolumeBodies {
+            let req = RemoteHTTPRequest(
+                method: "POST",
+                rawTarget: "/api/command",
+                headers: [
+                    "host": "127.0.0.1:8080",
+                    "origin": "http://127.0.0.1:8080",
+                    "authorization": "Bearer \(paired.token)",
+                    "content-type": "application/json"
+                ],
+                body: Data(rawJSON.utf8),
+                remoteAddress: "127.0.0.1"
+            )
+            let resp = await router.handle(req)
+            XCTAssertEqual(resp.statusCode, 400, "Valor fuera de rango o no finito debe devolver 400: \(rawJSON)")
+        }
+        XCTAssertTrue(bridge.recordedActions().isEmpty, "Ninguna orden inválida debe llegar al puente.")
+
+        // 4) Órdenes válidas (incluyendo límites 0.0 y +6 dB) y deduplicación por commandId
+        let validTrackVol = try makeJSONRequest(
+            method: "POST",
+            path: "/api/command",
+            token: paired.token,
+            bodyObject: [
+                "commandId": "ok-tv-1",
+                "action": "setTrackVolume",
+                "songId": songID.uuidString,
+                "trackId": trackID.uuidString,
+                "volume": Double(MixerGainBounds.maximum)
+            ]
+        )
+        let tvResp1 = await router.handle(validTrackVol)
+        let tvResp2 = await router.handle(validTrackVol)
+        XCTAssertEqual(tvResp1.statusCode, 200)
+        XCTAssertEqual(tvResp2.statusCode, 200)
+
+        let validMute = try makeJSONRequest(
+            method: "POST",
+            path: "/api/command",
+            token: paired.token,
+            bodyObject: [
+                "commandId": "ok-tm-1",
+                "action": "setTrackMuted",
+                "songId": songID.uuidString,
+                "trackId": trackID.uuidString,
+                "muted": true
+            ]
+        )
+        let tmResp1 = await router.handle(validMute)
+        let tmResp2 = await router.handle(validMute)
+        XCTAssertEqual(tmResp1.statusCode, 200)
+        XCTAssertEqual(tmResp2.statusCode, 200)
+
+        let validMaster = try makeJSONRequest(
+            method: "POST",
+            path: "/api/command",
+            token: paired.token,
+            bodyObject: [
+                "commandId": "ok-mv-1",
+                "action": "setMasterVolume",
+                "songId": songID.uuidString,
+                "volume": 0.0
+            ]
+        )
+        let mvResp1 = await router.handle(validMaster)
+        let mvResp2 = await router.handle(validMaster)
+        XCTAssertEqual(mvResp1.statusCode, 200)
+        XCTAssertEqual(mvResp2.statusCode, 200)
+
+        let recorded = bridge.recordedActions().map(\.action)
+        XCTAssertEqual(recorded.count, 3, "Las órdenes repetidas con el mismo commandId solo deben ejecutarse una vez.")
+        XCTAssertEqual(recorded[0], .setTrackVolume(songID: songID, trackID: trackID, volume: MixerGainBounds.maximum))
+        XCTAssertEqual(recorded[1], .setTrackMuted(songID: songID, trackID: trackID, muted: true))
+        XCTAssertEqual(recorded[2], .setMasterVolume(songID: songID, volume: 0.0))
+    }
+
+    func testRemoteStateSnapshotStaysCompactWith16And64Tracks() async throws {
+        let bridge = MockRemoteBridge()
+        let router = RemoteControlRouter(
+            configuration: RemoteServerConfiguration(port: 8080, bindLoopbackOnly: true),
+            bridge: bridge,
+            listeningPort: 8080
+        )
+        let code = router.regeneratePairingCode()
+        let paired = try await pairClient(router: router, code: code.code)
+
+        let tracks16: [RemoteTrackState] = {
+            let categories = TrackCategory.allCases
+            return (0..<16).map { idx in
+                RemoteTrackState(
+                    id: UUID(),
+                    name: idx == 1 ? CueTrackSupport.displayName : "Pista \(idx + 1)",
+                    category: idx == 1 ? .guide : categories[idx % categories.count],
+                    volume: 0.85,
+                    isMuted: idx % 7 == 0,
+                    isCueTrack: idx == 1
+                )
+            }
+        }()
+        let tracks64: [RemoteTrackState] = {
+            let categories = TrackCategory.allCases
+            return (0..<64).map { idx in
+                RemoteTrackState(
+                    id: UUID(),
+                    name: idx == 1 ? CueTrackSupport.displayName : "Pista \(idx + 1)",
+                    category: idx == 1 ? .guide : categories[idx % categories.count],
+                    volume: 0.85,
+                    isMuted: idx % 7 == 0,
+                    isCueTrack: idx == 1
+                )
+            }
+        }()
+
+        let songID = UUID()
+        let setlist = (0..<8).map { i in
+            RemoteSetlistItemSummary(
+                id: UUID(),
+                songID: i == 0 ? songID : UUID(),
+                title: "Canción del Culto \(i + 1)",
+                tempoBPM: 72,
+                timeSignature: "4/4",
+                musicalKey: "G",
+                durationSeconds: 260,
+                isCurrent: i == 0,
+                isNext: i == 1
+            )
+        }
+
+        bridge.snapshotProvider = { _ in
+            RemoteStateSnapshot(
+                stateSequence: 10,
+                transportState: .playing,
+                isPlaying: true,
+                activeSetlistName: "Domingo",
+                currentItemID: setlist[0].id,
+                currentSongID: songID,
+                currentSongTitle: "Canción del Culto 1",
+                masterVolume: 0.95,
+                setlistItems: setlist,
+                tracks: tracks16
+            )
+        }
+        let resp16 = await router.handle(try makeJSONRequest(method: "GET", path: "/api/state", token: paired.token))
+        XCTAssertEqual(resp16.statusCode, 200)
+        XCTAssertLessThan(resp16.body.count, 6_144, "El estado con 16 pistas debe seguir siendo pequeño (< 6 KB), actual: \(resp16.body.count) bytes.")
+
+        bridge.snapshotProvider = { _ in
+            RemoteStateSnapshot(
+                stateSequence: 11,
+                transportState: .playing,
+                isPlaying: true,
+                activeSetlistName: "Domingo",
+                currentItemID: setlist[0].id,
+                currentSongID: songID,
+                currentSongTitle: "Canción del Culto 1",
+                masterVolume: 0.95,
+                setlistItems: setlist,
+                tracks: tracks64
+            )
+        }
+        let resp64 = await router.handle(try makeJSONRequest(method: "GET", path: "/api/state", token: paired.token))
+        XCTAssertEqual(resp64.statusCode, 200)
+        XCTAssertLessThan(resp64.body.count, 16_384, "El estado con 64 pistas debe seguir siendo pequeño (< 16 KB), actual: \(resp64.body.count) bytes.")
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded64 = try decoder.decode(RemoteStateSnapshot.self, from: resp64.body)
+        XCTAssertEqual(decoded64.tracks.count, 64)
+        XCTAssertEqual(decoded64.currentSongID, songID)
+        XCTAssertEqual(decoded64.masterVolume, 0.95, accuracy: 1e-5)
     }
 }

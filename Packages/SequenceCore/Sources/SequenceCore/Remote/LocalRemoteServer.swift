@@ -271,7 +271,7 @@ public final class LocalRemoteServer: @unchecked Sendable {
     }
 
     /// Apaga el servidor, cierra el puerto, desconecta todos los clientes y revoca todas las sesiones.
-    public func stop() async {
+    public func stop(isolation: isolated (any Actor)? = #isolation) async {
         closeListenerAndConnections()
         router.invalidateAllSync()
         await router.revokeAllSessions(invalidatePairingCode: true)
@@ -298,13 +298,18 @@ public final class LocalRemoteServer: @unchecked Sendable {
     }
 
     /// Revoca una sesión remota específica desde la Mac.
-    public func revokeSession(id: UUID) async {
+    public func revokeSession(
+        id: UUID,
+        isolation: isolated (any Actor)? = #isolation
+    ) async {
         await router.revokeSession(id: id)
         emitStatusChanged()
     }
 
     /// Revoca todas las sesiones activas manteniendo el servidor encendido si ya lo estaba.
-    public func revokeAllSessions() async {
+    public func revokeAllSessions(
+        isolation: isolated (any Actor)? = #isolation
+    ) async {
         await router.revokeAllSessions(invalidatePairingCode: false)
         emitStatusChanged()
     }

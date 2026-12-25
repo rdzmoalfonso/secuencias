@@ -833,10 +833,13 @@ final class PerTrackConsoleAndMigrationTests: XCTestCase {
         XCTAssertEqual(statuses.count, 8)
         XCTAssertTrue(statuses.allSatisfy { $0 == 200 }, "Las 8 peticiones simultáneas del mismo equipo deben atenderse todas: \(statuses)")
 
-        // 3) Verificar que la página web limita a 3 las peticiones simultáneas de volumen (G) y oculta buses (E11)
+        // 3) Verificar que la página web limita a 3 las peticiones simultáneas de volumen (G),
+        //    reemplaza los buses por la consola por pista + maestro y quita setBusVolume (F1/F2)
         let html = RemoteWebClientHTML.document
         XCTAssertTrue(html.contains("MAX_CONCURRENT_VOLUME_REQUESTS = 3"))
-        XCTAssertTrue(html.contains(#"id="busVolumeSection" class="card hidden""#))
+        XCTAssertTrue(html.contains(#"id="mixerSection""#))
+        XCTAssertFalse(html.contains("busVolumeSection"))
+        XCTAssertFalse(html.contains("setBusVolume"))
     }
 
     // MARK: - Helpers WAV

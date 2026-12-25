@@ -188,7 +188,7 @@ public final class CueStore: @unchecked Sendable {
             case .futureSchemaReadOnly, .unreadableReadOnly:
                 return true
             case .healthy, .damagedPreserved, .none:
-                return false
+                return isExistingFileReadOnlyOnDisk(songCueDocumentURL(for: songID))
             }
         }
     }
@@ -894,6 +894,20 @@ public final class CueStore: @unchecked Sendable {
         case .healthy, .none:
             break
         }
+
+        if isExistingFileReadOnlyOnDisk(url) {
+            throw SequenceCoreError.persistenceFailed(
+                "El archivo de indicaciones («Cues/\(songID.uuidString).json») está en solo lectura y no se puede modificar."
+            )
+        }
+    }
+
+    private func isExistingFileReadOnlyOnDisk(_ url: URL) -> Bool {
+        var st = stat()
+        guard Darwin.lstat(url.path, &st) == 0 else {
+            return false
+        }
+        return Darwin.access(url.path, W_OK) != 0
     }
 
     private func ensureVoiceLibraryWritableLocked() throws {

@@ -2,7 +2,19 @@
 
 Aplicación nativa para reproducción en vivo de secuencias multipista en macOS, con núcleo multiplataforma (`SequenceCore`) preparado para macOS 14+ y iPadOS 17+, sin dependencias externas ni conexión a internet.
 
-## Estado actual: Entrega 3C (Indicaciones, conteos y pulso)
+## Estado actual: Entrega 3C + Entrega 3B Parte 2 (Consola en el control remoto)
+
+### Consola por instrumento en el control remoto (Entrega 3B, Parte 2)
+- **Consola táctil por pista y maestro (`RemoteWebClientHTML`, `RemoteModels`, `RemoteControlRouter`, `AppSessionStore`)**:
+  - Reemplaza los volúmenes por grupo por una **consola vertical por instrumento** de la canción actual en teléfono y iPad: cada canal ofrece **fader vertical (−∞ a +6 dB)** con la misma curva y escala que la Mac, **botón M** de silencio explícito, nombre y color por tipo de instrumento, y **fader MAESTRO** fijo a la derecha.
+  - Desplazamiento horizontal cómodo para el dedo con desambiguación de gestos (`touch-action: pan-x` en pistas, `touch-action: none` en maestro, cancelación al desplazar la fila y bloqueo del scroll vertical al arrastrar un fader) para que desplazar la fila nunca mueva un fader por accidente ni mover un fader desplace la página.
+  - **Órdenes explícitas por `AppSessionStore`**: `setTrackVolume`, `setTrackMuted` (estado booleano deseado, nunca alternar) y `setMasterVolume`, cada una con `songId` obligatorio (si llega tras cambiar de canción, se rechaza sin tocar la nueva) y validación estricta de UUIDs, rango `[0.0, +6 dB]` y valores finitos. Se eliminó `setBusVolume` (`403 Forbidden`); tampoco se permiten cambios de gain, solo, salida, tipo, setlist, biblioteca, interfaz ni Modo en vivo.
+  - **Sincronización bidireccional sin saltos**: los cambios en la Mac se ven en los teléfonos y al revés; con dos teléfonos moviendo el mismo canal gana el último valor y todos lo muestran. El cliente envía de uno en uno por pista (máximo 3 peticiones simultáneas de volumen), conservando solo el valor más reciente y aplicando siempre el final.
+  - **Canal «Indicaciones» (`CueTrackSupport`)**: cuando la canción cargada incluye la pista generada «Indicaciones», aparece como un canal más justo junto a la guía. Su volumen y silencio se guardan en `CueStore` (nunca en `library.json`) a través de `AppSessionStore`; si el archivo de indicaciones está en solo lectura (versión futura, ilegible o permisos de solo lectura), responde con un error claro en español sin tocar memoria ni disco.
+  - **Revocación síncrona de sesiones**: `revokeAllSessions` y `revokeSession` heredan el aislamiento del llamador e invalidan las sesiones de forma síncrona antes de ceder el actor principal, evitando que órdenes ya en cola en `@MainActor` se ejecuten tras revocar o apagar.
+  - **Estado compacto y protecciones intactas**: `/api/state` mantiene una carga ligera incluso con 16 a 64 pistas (< 6 KB con 16 pistas, < 16 KB con 64 pistas), conservando apagado por defecto, código temporal con bloqueo, autenticación obligatoria, validación `Host`/`Origin`, límites de conexiones/tamaño, idempotencia, confirmación por teléfono, aviso de conexión perdida, títulos escapados y cero recursos externos.
+
+### Indicaciones, conteos y pulso (Entrega 3C)
 
 Sobre la consola vertical por instrumento y salidas por pista de la Entrega 3B, Secuencias añade **indicaciones musicales propias y universales, conteos alineados al pulso del click y generación atómica de la pista «Indicaciones»** sin tocar el callback en C ni cortar jamás la música en vivo:
 
@@ -55,7 +67,7 @@ Sobre el núcleo `Packages/SequenceCore` y la app macOS en `App/`, Secuencias re
   - Cada pista hereda la salida de su grupo anterior en cada dispositivo guardado (que también queda como plantilla del dispositivo) y suma el volumen/mute del grupo del último dispositivo seleccionado (compensando con GAIN si supera +6 dB) para que suene igual tras migrar, avisando si otro dispositivo tenía mezcla distinta.
 - **Control remoto (`LocalRemoteServer`, `RemoteControlRouter`, `RemoteWebClientHTML`)**:
   - Límite por dirección elevado a **8 de las 16 conexiones globales** (`maxConnectionsPerRemoteAddress = 8`), y la página web limita a **3** las peticiones simultáneas de volumen dejando siempre cupo para reproducir, pausar y estado.
-  - En transición hacia el control por pista remoto, la página oculta los controles de volumen por bus y `setBusVolume` responde `410 Gone` indicando que ya no está disponible.
+  - Consola vertical por instrumento (fader −∞ a +6 dB, botón **M** explícito, nombre y color por tipo, canal **«Indicaciones»** junto a la guía y fader **MAESTRO** al final) con `setTrackVolume`, `setTrackMuted` y `setMasterVolume` (`setBusVolume` eliminada).
 
 ### Aplicación macOS (`App/` — R5 e integración R1–R4)
 - **Pantalla en vivo de alto contraste (`MainLiveView`)**:
@@ -83,7 +95,7 @@ Sobre el núcleo `Packages/SequenceCore` y la app macOS en `App/`, Secuencias re
 - **Control remoto en red local (`RemoteControlSheet` / `LocalRemoteServer` — R6, A7, A8)**:
   - **Apagado por defecto** y ejecutado en su propia cola de red (`Network.framework`), totalmente aislado del motor y del callback de audio (si falla el Wi-Fi o se desconecta un teléfono, el audio en la Mac sigue sin interrupciones).
   - **Vinculación segura**: código criptográfico de 6 dígitos con vencimiento automático, bloqueo por intentos fallidos, límite de equipos vinculados (8) y sesiones revocables individualmente o todas a la vez.
-  - **Cliente web sin internet**: servido directamente desde la Mac en español (sin recursos externos), con estado en vivo, transporte explícito (**Reproducir**, **Pausar**, **Inicio**, **Fade**), selección de canción con confirmación individual por teléfono (y cancelación en servidor) y volumen por bus.
+  - **Cliente web sin internet**: servido directamente desde la Mac en español (sin recursos externos), con estado en vivo, transporte explícito (**Reproducir**, **Pausar**, **Inicio**, **Fade**), selección de canción con confirmación individual por teléfono (y cancelación en servidor) y consola táctil por pista (**fader vertical −∞ a +6 dB**, **M** explícito y **fader MAESTRO**, incluyendo el canal **«Indicaciones»**).
 
 ### Cómo usar el control remoto en el culto
 

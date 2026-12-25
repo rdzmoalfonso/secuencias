@@ -147,26 +147,29 @@ public struct RemotePairedDevice: Identifiable, Codable, Equatable, Sendable {
     }
 }
 
-/// Estado de un bus visible y controlable (volumen) desde el control remoto (R6).
-public struct RemoteBusState: Codable, Equatable, Sendable {
-    public let busID: BusID
-    public let displayName: String
+/// Estado compacto de una pista visible y controlable (volumen y silencio) desde el control remoto.
+public struct RemoteTrackState: Identifiable, Codable, Equatable, Sendable {
+    public let id: UUID
+    public let name: String
+    public let category: TrackCategory
     public let volume: Float
     public let isMuted: Bool
-    public let outputLabel: String
+    public let isCueTrack: Bool
 
     public init(
-        busID: BusID,
-        displayName: String,
+        id: UUID,
+        name: String,
+        category: TrackCategory,
         volume: Float,
         isMuted: Bool,
-        outputLabel: String
+        isCueTrack: Bool = false
     ) {
-        self.busID = busID
-        self.displayName = displayName
+        self.id = id
+        self.name = name
+        self.category = category
         self.volume = MixerGainBounds.clamp(volume)
         self.isMuted = isMuted
-        self.outputLabel = outputLabel
+        self.isCueTrack = isCueTrack
     }
 }
 
@@ -259,6 +262,7 @@ public struct RemoteStateSnapshot: Codable, Equatable, Sendable {
     public let isBusyLoadingSong: Bool
     public let activeSetlistName: String?
     public let currentItemID: UUID?
+    public let currentSongID: UUID?
     public let currentSongTitle: String?
     public let currentSongTempoBPM: Double?
     public let currentSongTimeSignature: String?
@@ -270,8 +274,9 @@ public struct RemoteStateSnapshot: Codable, Equatable, Sendable {
     public let durationSeconds: TimeInterval
     public let deviceName: String?
     public let deviceConnected: Bool
+    public let masterVolume: Float
     public let setlistItems: [RemoteSetlistItemSummary]
-    public let buses: [RemoteBusState]
+    public let tracks: [RemoteTrackState]
     public let alerts: [RemoteAlertSummary]
     public let pendingSongSwitch: RemotePendingSongSwitch?
 
@@ -286,6 +291,7 @@ public struct RemoteStateSnapshot: Codable, Equatable, Sendable {
         isBusyLoadingSong: Bool = false,
         activeSetlistName: String? = nil,
         currentItemID: UUID? = nil,
+        currentSongID: UUID? = nil,
         currentSongTitle: String? = nil,
         currentSongTempoBPM: Double? = nil,
         currentSongTimeSignature: String? = nil,
@@ -297,8 +303,9 @@ public struct RemoteStateSnapshot: Codable, Equatable, Sendable {
         durationSeconds: TimeInterval = 0,
         deviceName: String? = nil,
         deviceConnected: Bool = false,
+        masterVolume: Float = MixerGainBounds.unity,
         setlistItems: [RemoteSetlistItemSummary] = [],
-        buses: [RemoteBusState] = [],
+        tracks: [RemoteTrackState] = [],
         alerts: [RemoteAlertSummary] = [],
         pendingSongSwitch: RemotePendingSongSwitch? = nil
     ) {
@@ -312,6 +319,7 @@ public struct RemoteStateSnapshot: Codable, Equatable, Sendable {
         self.isBusyLoadingSong = isBusyLoadingSong
         self.activeSetlistName = activeSetlistName
         self.currentItemID = currentItemID
+        self.currentSongID = currentSongID
         self.currentSongTitle = currentSongTitle
         self.currentSongTempoBPM = currentSongTempoBPM
         self.currentSongTimeSignature = currentSongTimeSignature
@@ -323,15 +331,16 @@ public struct RemoteStateSnapshot: Codable, Equatable, Sendable {
         self.durationSeconds = max(0, durationSeconds)
         self.deviceName = deviceName
         self.deviceConnected = deviceConnected
+        self.masterVolume = MixerGainBounds.clamp(masterVolume)
         self.setlistItems = setlistItems
-        self.buses = buses
+        self.tracks = tracks
         self.alerts = alerts
         self.pendingSongSwitch = pendingSongSwitch
     }
 }
 
-/// Únicas acciones explícitas permitidas desde el control remoto (R6).
-/// No existen acciones de edición de setlists, biblioteca, rutas, interfaz ni modo en vivo.
+/// Únicas acciones explícitas permitidas desde el control remoto (R6 / Entrega 3B Parte 2).
+/// No existen acciones de gain, solo, salida, tipo, edición de setlists, biblioteca, interfaz ni modo en vivo.
 public enum RemoteCommandAction: Equatable, Sendable {
     /// Orden explícita de reproducir (nunca alterna a pausa).
     case play
@@ -345,8 +354,12 @@ public enum RemoteCommandAction: Equatable, Sendable {
     case selectSong(itemID: UUID, confirmationToken: String?)
     /// Cancelar la confirmación pendiente de cambio de canción propia de esta sesión remota.
     case cancelSongSwitch
-    /// Ajustar el volumen lineal (`0.0...1.5`) de un bus específico.
-    case setBusVolume(busID: BusID, volume: Float)
+    /// Ajustar el volumen lineal (`0.0...+6 dB`) de una pista específica de la canción actual.
+    case setTrackVolume(songID: UUID, trackID: UUID, volume: Float)
+    /// Establecer explícitamente el silencio (`true` / `false`, nunca alternar) de una pista de la canción actual.
+    case setTrackMuted(songID: UUID, trackID: UUID, muted: Bool)
+    /// Ajustar el volumen maestro lineal (`0.0...+6 dB`) asociado a la canción actual.
+    case setMasterVolume(songID: UUID, volume: Float)
 }
 
 /// Resultado interno devuelto por el puente de la aplicación al ejecutar una acción remota.

@@ -1,8 +1,8 @@
 import Foundation
 
-/// Página web autónoma servida en `GET /` para iPad o teléfono en red local (R6).
+/// Página web autónoma servida en `GET /` para iPad o teléfono en red local (R6 / Entrega 3B Parte 2).
 /// - 100 % sin internet: cero fuentes, scripts, estilos o recursos externos.
-/// - Textos completamente en español, botones grandes de alto contraste.
+/// - Textos completamente en español, botones grandes de alto contraste y consola táctil por pista + maestro.
 /// - Nunca inserta títulos ni datos con `innerHTML`; usa únicamente nodos DOM y `textContent`.
 public enum RemoteWebClientHTML {
     /// Escapa caracteres HTML especiales por defensa en profundidad.
@@ -34,6 +34,7 @@ public enum RemoteWebClientHTML {
       --bg: #101318;
       --panel: #1a1f28;
       --elev: #242b38;
+      --surface-dark: #131720;
       --border: rgba(255,255,255,0.12);
       --border-strong: rgba(255,255,255,0.24);
       --text: #ffffff;
@@ -55,13 +56,14 @@ public enum RemoteWebClientHTML {
       font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, sans-serif;
       min-height: 100%;
     }
-    body { padding: 14px; max-width: 920px; margin: 0 auto; }
+    body { padding: 12px; max-width: 1080px; margin: 0 auto; }
+    @media (min-width: 680px) { body { padding: 16px; } }
     .hidden { display: none !important; }
     .card {
       background: var(--panel);
       border: 1px solid var(--border);
       border-radius: 14px;
-      padding: 14px;
+      padding: 13px;
       margin-bottom: 12px;
     }
     .topbar {
@@ -95,8 +97,8 @@ public enum RemoteWebClientHTML {
       color: var(--text);
       font-weight: 800;
       font-size: 16px;
-      min-height: 58px;
-      padding: 12px 16px;
+      min-height: 56px;
+      padding: 12px 14px;
       cursor: pointer;
       touch-action: manipulation;
       display: inline-flex;
@@ -152,7 +154,7 @@ public enum RemoteWebClientHTML {
     .now-grid { display: grid; grid-template-columns: 1fr; gap: 10px; }
     @media (min-width: 680px) { .now-grid { grid-template-columns: 1.45fr 1fr; } }
     .label-xs { font-size: 11px; font-weight: 800; letter-spacing: 0.06em; color: var(--text-muted); text-transform: uppercase; }
-    .song-title { font-size: 26px; font-weight: 800; margin: 6px 0; line-height: 1.15; word-break: break-word; }
+    .song-title { font-size: 25px; font-weight: 800; margin: 6px 0; line-height: 1.15; word-break: break-word; }
     .next-title { font-size: 19px; font-weight: 700; margin: 6px 0; word-break: break-word; }
     .chips { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
     .chip {
@@ -222,25 +224,289 @@ public enum RemoteWebClientHTML {
     .song-row.pending { border-color: var(--warn); background: rgba(245,168,46,0.18); }
     .song-row-title { font-size: 16px; font-weight: 700; word-break: break-word; }
     .song-row-meta { font-size: 12px; color: var(--text-sec); margin-top: 2px; }
-    .bus-grid { display: grid; grid-template-columns: 1fr; gap: 10px; margin-top: 8px; }
-    @media (min-width: 680px) { .bus-grid { grid-template-columns: repeat(2, 1fr); } }
-    .bus-card {
+
+    /* Consola vertical táctil por instrumento + Maestro fijo al final */
+    .mixer-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+    .mixer-hint {
+      font-size: 11px;
+      color: var(--text-muted);
+      font-weight: 600;
+    }
+    .mixer-console {
+      display: flex;
+      align-items: stretch;
+      gap: 8px;
+    }
+    .mixer-tracks-scroll {
+      flex: 1 1 auto;
+      min-width: 0;
+      overflow-x: auto;
+      overflow-y: hidden;
+      -webkit-overflow-scrolling: touch;
+      overscroll-behavior-x: contain;
+      touch-action: pan-x;
+      padding-bottom: 8px;
+      scrollbar-color: rgba(255,255,255,0.28) rgba(255,255,255,0.06);
+    }
+    .mixer-tracks-row {
+      display: flex;
+      flex-direction: row;
+      align-items: stretch;
+      gap: 8px;
+      width: max-content;
+      min-width: 100%;
+    }
+    .mixer-empty {
+      color: var(--text-muted);
+      font-size: 14px;
+      padding: 20px 8px;
+      width: 100%;
+    }
+    .mixer-master-dock {
+      flex: 0 0 auto;
+      padding-left: 8px;
+      border-left: 1px solid var(--border-strong);
+      display: flex;
+      align-items: stretch;
+      padding-bottom: 8px;
+    }
+    .channel-strip {
+      width: 78px;
+      flex: 0 0 auto;
       background: var(--elev);
       border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 8px 6px 6px;
+      display: flex;
+      flex-direction: column;
+      align-items: stretch;
+      gap: 7px;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    .channel-strip.master-strip {
+      width: 82px;
+      border-color: rgba(36,199,115,0.45);
+      background: linear-gradient(180deg, rgba(36,199,115,0.09) 0%, var(--elev) 40%);
+    }
+    @media (min-width: 680px) {
+      .channel-strip { width: 84px; }
+      .channel-strip.master-strip { width: 88px; }
+    }
+    .ch-db {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--text-sec);
+      text-align: center;
+      line-height: 1.1;
+      height: 16px;
+      white-space: nowrap;
+    }
+    .channel-strip.is-dragging .ch-db {
+      color: var(--cue);
+      font-weight: 800;
+    }
+    .channel-strip.is-muted .ch-db {
+      color: var(--text-muted);
+    }
+    .fader-box {
+      position: relative;
+      height: 184px;
+      display: flex;
+      align-items: stretch;
+      justify-content: center;
+      gap: 2px;
+    }
+    @media (min-width: 680px) { .fader-box { height: 200px; } }
+    .fader-scale {
+      position: relative;
+      width: 18px;
+      flex: 0 0 18px;
+      pointer-events: none;
+    }
+    .fader-tick {
+      position: absolute;
+      right: 1px;
+      transform: translateY(-50%);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 8.5px;
+      font-weight: 700;
+      color: var(--text-muted);
+      line-height: 1;
+    }
+    .fader-tick.unity {
+      color: var(--text-sec);
+    }
+    .fader-rail {
+      position: relative;
+      flex: 1 1 auto;
+      min-width: 44px;
       border-radius: 10px;
-      padding: 12px;
+      background: var(--surface-dark);
+      border: 1px solid rgba(255,255,255,0.08);
+      touch-action: pan-x;
+      cursor: ns-resize;
+      outline: none;
     }
-    .bus-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; }
-    .bus-name { font-size: 15px; font-weight: 800; }
-    .bus-val { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; color: var(--cue); font-weight: 700; }
-    .bus-slider {
+    .master-strip .fader-rail {
+      touch-action: none;
+    }
+    .fader-rail:focus-visible {
+      border-color: var(--cue);
+      box-shadow: 0 0 0 2px rgba(51,194,235,0.35);
+    }
+    .fader-rail.is-disabled {
+      opacity: 0.4;
+      pointer-events: none;
+    }
+    .fader-groove {
+      position: absolute;
+      left: 50%;
+      top: 15px;
+      bottom: 15px;
+      width: 6px;
+      transform: translateX(-50%);
+      border-radius: 999px;
+      background: rgba(255,255,255,0.12);
+      pointer-events: none;
+    }
+    .fader-unity-line {
+      position: absolute;
+      left: 6px;
+      right: 6px;
+      height: 1px;
+      background: rgba(255,255,255,0.28);
+      pointer-events: none;
+    }
+    .fader-fill {
+      position: absolute;
+      left: 50%;
+      bottom: 15px;
+      width: 6px;
+      transform: translateX(-50%);
+      border-radius: 999px;
+      background: var(--ch-color, var(--cue));
+      pointer-events: none;
+    }
+    .channel-strip.is-muted .fader-fill {
+      background: rgba(255,255,255,0.24);
+    }
+    .fader-thumb {
+      position: absolute;
+      left: 50%;
+      width: 42px;
+      height: 30px;
+      transform: translate(-50%, -50%);
+      border-radius: 8px;
+      background: linear-gradient(180deg, #4b5568 0%, #2d3544 50%, #3b4456 100%);
+      border: 1px solid rgba(255,255,255,0.36);
+      box-shadow: 0 3px 8px rgba(0,0,0,0.55);
+      pointer-events: none;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .fader-thumb::after {
+      content: "";
+      width: 24px;
+      height: 2.5px;
+      border-radius: 2px;
+      background: var(--ch-color, #ffffff);
+      box-shadow: 0 0 4px rgba(0,0,0,0.6);
+    }
+    .channel-strip.is-dragging .fader-thumb {
+      border-color: var(--cue);
+      box-shadow: 0 0 0 2px rgba(51,194,235,0.38), 0 4px 10px rgba(0,0,0,0.65);
+    }
+    .channel-strip.is-muted .fader-thumb::after {
+      background: rgba(255,255,255,0.45);
+    }
+    .ch-mute-btn {
+      appearance: none;
       width: 100%;
-      height: 36px;
-      accent-color: var(--cue);
+      min-height: 44px;
+      border-radius: 9px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface-dark);
+      color: var(--text-sec);
+      font-size: 14px;
+      font-weight: 900;
+      letter-spacing: 0.04em;
       cursor: pointer;
+      touch-action: manipulation;
     }
-    .bus-foot { display: flex; justify-content: space-between; font-size: 11px; color: var(--text-muted); margin-top: 4px; }
-    .muted-tag { color: var(--danger); font-weight: 800; }
+    .ch-mute-btn:active { transform: scale(0.97); }
+    .ch-mute-btn.is-muted {
+      background: var(--danger);
+      border-color: var(--danger);
+      color: #ffffff;
+    }
+    .ch-master-slot {
+      min-height: 44px;
+      border-radius: 9px;
+      border: 1px solid rgba(36,199,115,0.32);
+      background: rgba(36,199,115,0.12);
+      color: var(--play);
+      font-size: 10px;
+      font-weight: 900;
+      letter-spacing: 0.05em;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      padding: 4px;
+    }
+    .ch-footer {
+      border-radius: 8px;
+      padding: 6px 4px;
+      min-height: 50px;
+      background: var(--ch-color, #758599);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 2px;
+      text-align: center;
+      transition: opacity 0.15s ease;
+    }
+    .channel-strip.is-muted .ch-footer {
+      opacity: 0.45;
+    }
+    .ch-name {
+      font-size: 11px;
+      font-weight: 800;
+      color: #ffffff;
+      line-height: 1.15;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      word-break: break-word;
+      text-shadow: 0 1px 2px rgba(0,0,0,0.45);
+    }
+    .ch-cat {
+      font-size: 9px;
+      font-weight: 700;
+      color: rgba(255,255,255,0.92);
+      background: rgba(0,0,0,0.24);
+      border-radius: 4px;
+      padding: 1px 5px;
+      max-width: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
     .feedback { font-size: 13px; color: var(--cue); min-height: 18px; margin-top: 8px; }
     .feedback.error { color: var(--danger); }
     .live-controls-area { transition: opacity 0.2s ease, filter 0.2s ease; }
@@ -349,20 +615,28 @@ public enum RemoteWebClientHTML {
         <div id="commandFeedback" class="feedback"></div>
       </section>
 
+      <section id="mixerSection" class="card">
+        <div class="mixer-header">
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span class="label-xs">Consola por pista</span>
+            <span id="mixerTrackCount" class="label-xs" style="color:var(--text-sec);">0 pistas</span>
+          </div>
+          <span class="mixer-hint">Desliza horizontal para ver pistas • Arrastra vertical en el fader</span>
+        </div>
+        <div class="mixer-console">
+          <div id="mixerTracksScroll" class="mixer-tracks-scroll">
+            <div id="mixerTracksRow" class="mixer-tracks-row"></div>
+          </div>
+          <div id="mixerMasterDock" class="mixer-master-dock"></div>
+        </div>
+      </section>
+
       <section class="card">
         <div style="display:flex;justify-content:space-between;align-items:center;">
           <span class="label-xs">Setlist activo</span>
           <span class="label-xs">Solo selección</span>
         </div>
         <div id="setlistList" class="setlist-list"></div>
-      </section>
-
-      <section id="busVolumeSection" class="card hidden" aria-hidden="true">
-        <div style="display:flex;justify-content:space-between;align-items:center;">
-          <span class="label-xs">Volumen de buses</span>
-          <span class="label-xs">No disponible temporalmente</span>
-        </div>
-        <div id="busGrid" class="bus-grid"></div>
       </section>
       </div>
     </main>
@@ -378,6 +652,35 @@ public enum RemoteWebClientHTML {
       const COMMAND_TIMEOUT_MS = 5000;
       const OFFLINE_THRESHOLD_MS = 3000;
       const MAX_CONCURRENT_VOLUME_REQUESTS = 3;
+      const MAX_LINEAR_GAIN = Math.pow(10, 6 / 20);
+      const FADER_CAP_PX = 30;
+      const MASTER_KEY = "__master__";
+
+      const CATEGORY_META = {
+        click:      { label: "Click",      color: "#29bdeb" },
+        guide:      { label: "Guía",       color: "#3d94f5" },
+        drums:      { label: "Batería",    color: "#e65c47" },
+        percussion: { label: "Percusión",  color: "#eb803d" },
+        loops:      { label: "Loops",      color: "#b861d6" },
+        bass:       { label: "Bajo",       color: "#945ceb" },
+        piano:      { label: "Piano",      color: "#29bd80" },
+        keys:       { label: "Teclas",     color: "#24ad99" },
+        guitars:    { label: "Guitarras",  color: "#e6ad2e" },
+        strings:    { label: "Cuerdas",    color: "#70ad52" },
+        brass:      { label: "Metales",    color: "#d68f42" },
+        pads:       { label: "Pads",       color: "#42a8bd" },
+        vocals:     { label: "Voces",      color: "#e05794" },
+        effects:    { label: "Efectos",    color: "#758adb" },
+        other:      { label: "Otros",      color: "#758599" }
+      };
+
+      const SCALE_TICKS = [
+        { label: "+6",  pos: 1.00, unity: false },
+        { label: "0",   pos: 0.80, unity: true  },
+        { label: "-12", pos: 0.56, unity: false },
+        { label: "-24", pos: 0.34, unity: false },
+        { label: "-48", pos: 0.12, unity: false }
+      ];
 
       let activeVolumeRequests = 0;
       let volumeDispatchQueue = [];
@@ -403,7 +706,12 @@ public enum RemoteWebClientHTML {
       let renderedSetlistSignature = "";
       let songRowMap = new Map();
       let renderedAlertsSignature = "";
-      let busControllers = {};
+      let renderedTracksSongId = null;
+      let renderedTracksSignature = "";
+      let trackDomMap = new Map();
+      let faderControllers = {};
+      let muteControllers = {};
+      let masterDom = null;
 
       const pairView = document.getElementById("pairView");
       const controlView = document.getElementById("controlView");
@@ -442,7 +750,10 @@ public enum RemoteWebClientHTML {
       const fadeBtnSub = document.getElementById("fadeBtnSub");
       const commandFeedback = document.getElementById("commandFeedback");
       const setlistList = document.getElementById("setlistList");
-      const busGrid = document.getElementById("busGrid");
+      const mixerTrackCount = document.getElementById("mixerTrackCount");
+      const mixerTracksScroll = document.getElementById("mixerTracksScroll");
+      const mixerTracksRow = document.getElementById("mixerTracksRow");
+      const mixerMasterDock = document.getElementById("mixerMasterDock");
       const unpairBtn = document.getElementById("unpairBtn");
 
       try {
@@ -472,13 +783,50 @@ public enum RemoteWebClientHTML {
         return "-" + formatMMSS(Math.ceil(clamped));
       }
 
-      function formatGain(vol) {
-        const g = Math.max(0, Math.min(1.5, Number(vol) || 0));
-        const pct = Math.round(g * 100);
-        if (g <= 0.0005) return pct + "% (-∞ dB)";
+      function clampLinearGain(val) {
+        const n = Number(val);
+        if (!Number.isFinite(n) || n <= 0) return 0;
+        return Math.min(MAX_LINEAR_GAIN, n);
+      }
+
+      function linearToFaderPos(linear) {
+        const g = clampLinearGain(linear);
+        if (g <= 0.0001) return 0;
         const db = 20 * Math.log10(g);
-        const dbText = Math.abs(db) < 0.05 ? "0.0 dB" : (db > 0 ? "+" : "") + db.toFixed(1) + " dB";
-        return pct + "% (" + dbText + ")";
+        if (db >= 6.0) return 1.0;
+        if (db >= 0.0) return 0.80 + (db / 6.0) * 0.20;
+        if (db >= -12.0) return 0.56 + ((db + 12.0) / 12.0) * 0.24;
+        if (db >= -24.0) return 0.34 + ((db + 24.0) / 12.0) * 0.22;
+        if (db >= -48.0) return 0.12 + ((db + 48.0) / 24.0) * 0.22;
+        if (db >= -72.0) return Math.max(0, ((db + 72.0) / 24.0) * 0.12);
+        return 0;
+      }
+
+      function faderPosToLinear(pos) {
+        const t = Math.max(0, Math.min(1, Number(pos) || 0));
+        if (t <= 0.004) return 0;
+        let db;
+        if (t >= 0.80) db = ((t - 0.80) / 0.20) * 6.0;
+        else if (t >= 0.56) db = -12.0 + ((t - 0.56) / 0.24) * 12.0;
+        else if (t >= 0.34) db = -24.0 + ((t - 0.34) / 0.22) * 12.0;
+        else if (t >= 0.12) db = -48.0 + ((t - 0.12) / 0.22) * 24.0;
+        else db = -72.0 + (t / 0.12) * 24.0;
+        return clampLinearGain(Math.pow(10, db / 20));
+      }
+
+      function formatDecibels(linear) {
+        const g = clampLinearGain(linear);
+        if (g <= 0.0005) return "-∞ dB";
+        const db = 20 * Math.log10(g);
+        if (Math.abs(db) < 0.05) return "0.0 dB";
+        return (db > 0 ? "+" : "") + db.toFixed(1) + " dB";
+      }
+
+      function categoryStyle(track) {
+        if (track.isCueTrack) {
+          return { label: "Guía • Indic.", color: "#33c2eb" };
+        }
+        return CATEGORY_META[track.category] || CATEGORY_META.other;
       }
 
       function setFeedback(text, isError) {
@@ -494,6 +842,36 @@ public enum RemoteWebClientHTML {
         } catch (_) {}
       }
 
+      function clearAllFaderTimers() {
+        Object.keys(faderControllers).forEach((key) => {
+          const ctrl = faderControllers[key];
+          if (ctrl && ctrl.coalesceTimer) {
+            clearTimeout(ctrl.coalesceTimer);
+            ctrl.coalesceTimer = null;
+          }
+        });
+      }
+
+      function resetSongMixerQueues() {
+        clearAllFaderTimers();
+        volumeDispatchQueue = [];
+        Object.keys(faderControllers).forEach((key) => {
+          const ctrl = faderControllers[key];
+          if (!ctrl) return;
+          ctrl.isDragging = false;
+          ctrl.pendingValue = null;
+          ctrl.pendingSongId = null;
+          ctrl.holdUntilMs = 0;
+        });
+        Object.keys(muteControllers).forEach((key) => {
+          const mc = muteControllers[key];
+          if (!mc) return;
+          mc.pendingMuted = null;
+          mc.pendingSongId = null;
+          mc.holdUntilMs = 0;
+        });
+      }
+
       function resetClientCaches() {
         pendingSwitch = null;
         latestState = null;
@@ -503,13 +881,14 @@ public enum RemoteWebClientHTML {
         renderedSetlistSignature = "";
         songRowMap.clear();
         renderedAlertsSignature = "";
+        renderedTracksSongId = null;
+        renderedTracksSignature = "";
+        trackDomMap.clear();
+        clearAllFaderTimers();
         activeVolumeRequests = 0;
         volumeDispatchQueue = [];
-        Object.keys(busControllers).forEach((id) => {
-          const ctrl = busControllers[id];
-          if (ctrl && ctrl.coalesceTimer) clearTimeout(ctrl.coalesceTimer);
-        });
-        busControllers = {};
+        faderControllers = {};
+        muteControllers = {};
       }
 
       function showPairScreen(message) {
@@ -532,6 +911,7 @@ public enum RemoteWebClientHTML {
         pairView.classList.add("hidden");
         controlView.classList.remove("hidden");
         setOffline(false);
+        ensureMasterStrip();
         startPolling();
       }
 
@@ -680,17 +1060,20 @@ public enum RemoteWebClientHTML {
               return null;
             }
             markGoodResponse();
-            if (res.data.state) {
-              applyStateIfFresh(res.data.state, reqSeq, epoch);
-            }
-            if (res.data.status === "confirmation_required") {
+            if (res.data.status === "rejected") {
+              setFeedback(res.data.message || "Orden rechazada.", true);
+              if (typeof opts.onRejected === "function") {
+                opts.onRejected(res.data);
+              }
+            } else if (res.data.status === "confirmation_required") {
               pendingSwitch = res.data.pendingSongSwitch || null;
               renderPendingSwitch();
               setFeedback(res.data.message || "Confirma el cambio de canción.", false);
-            } else if (res.data.status === "rejected") {
-              setFeedback(res.data.message || "Orden rechazada.", true);
             } else if (!opts.silentSuccess) {
               setFeedback(res.data.message || "", false);
+            }
+            if (res.data.state) {
+              applyStateIfFresh(res.data.state, reqSeq, epoch);
             }
             return res.data;
           } catch (_) {
@@ -720,40 +1103,61 @@ public enum RemoteWebClientHTML {
         confirmBanner.classList.remove("hidden");
       }
 
-      function getBusController(busId) {
-        if (!busControllers[busId]) {
-          busControllers[busId] = {
+      // MARK: - Cola serializada 1-a-1 por pista y maestro (último valor siempre gana)
+
+      function getFaderController(channelKey) {
+        if (!faderControllers[channelKey]) {
+          faderControllers[channelKey] = {
             isDragging: false,
             inFlight: false,
             pendingValue: null,
+            pendingSongId: null,
+            displayValue: 1.0,
             lastConfirmedValue: null,
             coalesceTimer: null,
             holdUntilMs: 0
           };
         }
-        return busControllers[busId];
+        return faderControllers[channelKey];
       }
 
-      function scheduleVolumeQueueDrain(busId) {
-        if (!volumeDispatchQueue.includes(busId)) {
-          volumeDispatchQueue.push(busId);
+      function getMuteController(trackId) {
+        if (!muteControllers[trackId]) {
+          muteControllers[trackId] = {
+            inFlight: false,
+            pendingMuted: null,
+            pendingSongId: null,
+            displayMuted: false,
+            holdUntilMs: 0
+          };
+        }
+        return muteControllers[trackId];
+      }
+
+      function scheduleVolumeQueueDrain(channelKey) {
+        if (!volumeDispatchQueue.includes(channelKey)) {
+          volumeDispatchQueue.push(channelKey);
         }
         pumpVolumeDispatchQueue();
       }
 
       function pumpVolumeDispatchQueue() {
         while (activeVolumeRequests < MAX_CONCURRENT_VOLUME_REQUESTS && volumeDispatchQueue.length > 0) {
-          const nextBusId = volumeDispatchQueue.shift();
-          const ctrl = getBusController(nextBusId);
+          const nextKey = volumeDispatchQueue.shift();
+          const ctrl = getFaderController(nextKey);
           if (ctrl.inFlight || ctrl.pendingValue === null) continue;
-          drainBusVolumeQueue(nextBusId);
+          drainFaderVolumeQueue(nextKey);
         }
       }
 
-      function enqueueBusVolume(busId, rawValue, immediate) {
-        const clamped = Math.max(0, Math.min(2.0, Number(rawValue) || 0));
-        const ctrl = getBusController(busId);
+      function enqueueFaderVolume(channelKey, rawValue, immediate) {
+        const songId = latestState && latestState.currentSongID;
+        if (!songId) return;
+        const clamped = clampLinearGain(rawValue);
+        const ctrl = getFaderController(channelKey);
+        ctrl.displayValue = clamped;
         ctrl.pendingValue = clamped;
+        ctrl.pendingSongId = songId;
         ctrl.holdUntilMs = Date.now() + 500;
 
         if (ctrl.coalesceTimer) {
@@ -768,20 +1172,20 @@ public enum RemoteWebClientHTML {
         if (!immediate && ctrl.isDragging) {
           ctrl.coalesceTimer = setTimeout(() => {
             ctrl.coalesceTimer = null;
-            scheduleVolumeQueueDrain(busId);
+            scheduleVolumeQueueDrain(channelKey);
           }, 40);
           return;
         }
 
-        scheduleVolumeQueueDrain(busId);
+        scheduleVolumeQueueDrain(channelKey);
       }
 
-      async function drainBusVolumeQueue(busId) {
-        const ctrl = getBusController(busId);
+      async function drainFaderVolumeQueue(channelKey) {
+        const ctrl = getFaderController(channelKey);
         if (ctrl.inFlight || !sessionToken) return;
         if (activeVolumeRequests >= MAX_CONCURRENT_VOLUME_REQUESTS) {
-          if (!volumeDispatchQueue.includes(busId)) {
-            volumeDispatchQueue.push(busId);
+          if (!volumeDispatchQueue.includes(channelKey)) {
+            volumeDispatchQueue.push(channelKey);
           }
           return;
         }
@@ -791,31 +1195,506 @@ public enum RemoteWebClientHTML {
         try {
           while (ctrl.pendingValue !== null && epoch === sessionEpoch && sessionToken) {
             const valueToSend = ctrl.pendingValue;
+            const songIdToSend = ctrl.pendingSongId;
             ctrl.pendingValue = null;
-            const res = await sendCommand(
-              { action: "setBusVolume", busId: busId, volume: valueToSend },
-              {
-                silentSuccess: true,
-                silentRetry: true,
-                shouldRetry: () => ctrl.pendingValue === null && epoch === sessionEpoch
+            ctrl.pendingSongId = null;
+            if (!songIdToSend) break;
+
+            const payload = channelKey === MASTER_KEY
+              ? { action: "setMasterVolume", songId: songIdToSend, volume: valueToSend }
+              : { action: "setTrackVolume", songId: songIdToSend, trackId: channelKey, volume: valueToSend };
+
+            let wasRejected = false;
+            const res = await sendCommand(payload, {
+              silentSuccess: true,
+              silentRetry: true,
+              shouldRetry: () => ctrl.pendingValue === null && epoch === sessionEpoch,
+              onRejected: () => {
+                wasRejected = true;
+                ctrl.pendingValue = null;
+                ctrl.pendingSongId = null;
+                ctrl.holdUntilMs = 0;
               }
-            );
+            });
             if (epoch !== sessionEpoch) return;
             if (res && res.status === "ok") {
               ctrl.lastConfirmedValue = valueToSend;
-            } else if (ctrl.pendingValue === null) {
-              // No encolar ni reintentar valores viejos al recuperar conexión.
+            } else if (wasRejected || ctrl.pendingValue === null) {
               break;
             }
           }
         } finally {
           ctrl.inFlight = false;
           activeVolumeRequests = Math.max(0, activeVolumeRequests - 1);
-          if (!ctrl.isDragging && ctrl.pendingValue === null) {
-            ctrl.holdUntilMs = Date.now() + 300;
+          if (!ctrl.isDragging && ctrl.pendingValue === null && ctrl.holdUntilMs > 0) {
+            ctrl.holdUntilMs = Date.now() + 250;
           }
           pumpVolumeDispatchQueue();
         }
+      }
+
+      function enqueueTrackMute(trackId, desiredMuted) {
+        const songId = latestState && latestState.currentSongID;
+        if (!songId) return;
+        const mc = getMuteController(trackId);
+        mc.displayMuted = Boolean(desiredMuted);
+        mc.pendingMuted = Boolean(desiredMuted);
+        mc.pendingSongId = songId;
+        mc.holdUntilMs = Date.now() + 500;
+
+        const dom = trackDomMap.get(trackId);
+        if (dom) {
+          applyMuteVisual(dom, mc.displayMuted);
+        }
+
+        if (!mc.inFlight) {
+          drainTrackMuteQueue(trackId);
+        }
+      }
+
+      async function drainTrackMuteQueue(trackId) {
+        const mc = getMuteController(trackId);
+        if (mc.inFlight || !sessionToken) return;
+        const epoch = sessionEpoch;
+        mc.inFlight = true;
+        try {
+          while (mc.pendingMuted !== null && epoch === sessionEpoch && sessionToken) {
+            const mutedToSend = mc.pendingMuted;
+            const songIdToSend = mc.pendingSongId;
+            mc.pendingMuted = null;
+            mc.pendingSongId = null;
+            if (!songIdToSend) break;
+
+            let wasRejected = false;
+            const res = await sendCommand(
+              { action: "setTrackMuted", songId: songIdToSend, trackId: trackId, muted: mutedToSend },
+              {
+                silentSuccess: true,
+                silentRetry: true,
+                shouldRetry: () => mc.pendingMuted === null && epoch === sessionEpoch,
+                onRejected: () => {
+                  wasRejected = true;
+                  mc.pendingMuted = null;
+                  mc.pendingSongId = null;
+                  mc.holdUntilMs = 0;
+                }
+              }
+            );
+            if (epoch !== sessionEpoch) return;
+            if (!res || wasRejected) {
+              break;
+            }
+          }
+        } finally {
+          mc.inFlight = false;
+          if (mc.pendingMuted === null && mc.holdUntilMs > 0) {
+            mc.holdUntilMs = Date.now() + 250;
+          }
+        }
+      }
+
+      // MARK: - Fader vertical táctil sin falsos movimientos ni desplazamiento accidental de página
+
+      function updateFaderVisual(dom, linearValue) {
+        const clamped = clampLinearGain(linearValue);
+        const pos = linearToFaderPos(clamped);
+        const usableExpr = "calc(100% - " + FADER_CAP_PX + "px)";
+        const topExpr = "calc(" + (FADER_CAP_PX / 2) + "px + (1 - " + pos.toFixed(5) + ") * " + usableExpr + ")";
+        const fillExpr = "calc(" + pos.toFixed(5) + " * " + usableExpr + ")";
+        dom.thumbEl.style.top = topExpr;
+        dom.fillEl.style.height = fillExpr;
+        const dbText = formatDecibels(clamped);
+        if (dom.dbEl.textContent !== dbText) {
+          dom.dbEl.textContent = dbText;
+        }
+        dom.railEl.setAttribute("aria-valuenow", String(Math.round(pos * 100)));
+        dom.railEl.setAttribute("aria-valuetext", dbText);
+      }
+
+      function applyMuteVisual(dom, isMuted) {
+        const muted = Boolean(isMuted);
+        if (muted) {
+          dom.stripEl.classList.add("is-muted");
+          dom.muteBtn.classList.add("is-muted");
+        } else {
+          dom.stripEl.classList.remove("is-muted");
+          dom.muteBtn.classList.remove("is-muted");
+        }
+        dom.muteBtn.setAttribute("aria-pressed", muted ? "true" : "false");
+      }
+
+      function attachVerticalFaderGestures(railEl, stripEl, channelKey, isMaster) {
+        let activePointerId = null;
+        let mode = "idle";
+        let startX = 0;
+        let startY = 0;
+        let startPos = 0;
+        let currentPos = 0;
+        let usableHeight = 150;
+
+        railEl._cancelPendingFaderGesture = () => {
+          if (mode === "pending") {
+            mode = "scroll";
+            activePointerId = null;
+          }
+        };
+
+        function getDomForKey() {
+          return isMaster ? masterDom : trackDomMap.get(channelKey);
+        }
+
+        railEl.addEventListener("pointerdown", (e) => {
+          if (railEl.classList.contains("is-disabled")) return;
+          if (e.pointerType === "mouse" && e.button !== 0) return;
+          if (!latestState || !latestState.currentSongID) return;
+          const ctrl = getFaderController(channelKey);
+          activePointerId = e.pointerId;
+          mode = "pending";
+          startX = e.clientX;
+          startY = e.clientY;
+          startPos = linearToFaderPos(ctrl.displayValue);
+          currentPos = startPos;
+          const rect = railEl.getBoundingClientRect();
+          usableHeight = Math.max(40, rect.height - FADER_CAP_PX);
+        });
+
+        railEl.addEventListener("pointermove", (e) => {
+          if (activePointerId === null || e.pointerId !== activePointerId) return;
+          const dx = e.clientX - startX;
+          const dy = e.clientY - startY;
+
+          if (mode === "pending") {
+            const deadzone = e.pointerType === "mouse" ? 2 : 7;
+            if (Math.hypot(dx, dy) < deadzone) return;
+
+            if (!isMaster && Math.abs(dx) > Math.abs(dy) * 1.1) {
+              mode = "scroll";
+              activePointerId = null;
+              return;
+            }
+
+            if (isMaster || Math.abs(dy) >= Math.abs(dx) * 1.05) {
+              mode = "fader";
+              const ctrl = getFaderController(channelKey);
+              ctrl.isDragging = true;
+              ctrl.holdUntilMs = Date.now() + 1000;
+              stripEl.classList.add("is-dragging");
+              startY = e.clientY;
+              try { railEl.setPointerCapture(e.pointerId); } catch (_) {}
+              return;
+            }
+            return;
+          }
+
+          if (mode === "fader") {
+            const deltaPos = -(e.clientY - startY) / usableHeight;
+            currentPos = Math.max(0, Math.min(1, startPos + deltaPos));
+            const nextLinear = faderPosToLinear(currentPos);
+            const ctrl = getFaderController(channelKey);
+            ctrl.displayValue = nextLinear;
+            const dom = getDomForKey();
+            if (dom) updateFaderVisual(dom, nextLinear);
+            enqueueFaderVolume(channelKey, nextLinear, false);
+          }
+        });
+
+        function finishPointer(e, commitFinal) {
+          if (activePointerId === null || e.pointerId !== activePointerId) return;
+          const wasFader = (mode === "fader");
+          activePointerId = null;
+          mode = "idle";
+          stripEl.classList.remove("is-dragging");
+          try {
+            if (railEl.hasPointerCapture && railEl.hasPointerCapture(e.pointerId)) {
+              railEl.releasePointerCapture(e.pointerId);
+            }
+          } catch (_) {}
+          if (wasFader) {
+            const ctrl = getFaderController(channelKey);
+            ctrl.isDragging = false;
+            const finalLinear = faderPosToLinear(currentPos);
+            ctrl.displayValue = finalLinear;
+            const dom = getDomForKey();
+            if (dom) updateFaderVisual(dom, finalLinear);
+            if (commitFinal) {
+              enqueueFaderVolume(channelKey, finalLinear, true);
+            }
+          }
+        }
+
+        railEl.addEventListener("pointerup", (e) => finishPointer(e, true));
+        railEl.addEventListener("pointercancel", (e) => finishPointer(e, true));
+
+        railEl.addEventListener("touchmove", (e) => {
+          if (mode === "fader") {
+            e.preventDefault();
+          }
+        }, { passive: false });
+
+        railEl.addEventListener("keydown", (e) => {
+          if (railEl.classList.contains("is-disabled")) return;
+          if (!latestState || !latestState.currentSongID) return;
+          let delta = 0;
+          if (e.key === "ArrowUp") delta = 0.04;
+          else if (e.key === "ArrowDown") delta = -0.04;
+          else if (e.key === "PageUp") delta = 0.1;
+          else if (e.key === "PageDown") delta = -0.1;
+          else return;
+          e.preventDefault();
+          const ctrl = getFaderController(channelKey);
+          const nextPos = Math.max(0, Math.min(1, linearToFaderPos(ctrl.displayValue) + delta));
+          const nextLinear = faderPosToLinear(nextPos);
+          ctrl.displayValue = nextLinear;
+          const dom = getDomForKey();
+          if (dom) updateFaderVisual(dom, nextLinear);
+          enqueueFaderVolume(channelKey, nextLinear, true);
+        });
+      }
+
+      mixerTracksScroll.addEventListener("scroll", () => {
+        trackDomMap.forEach((dom) => {
+          if (dom && dom.railEl && typeof dom.railEl._cancelPendingFaderGesture === "function") {
+            dom.railEl._cancelPendingFaderGesture();
+          }
+        });
+      }, { passive: true });
+
+      function buildFaderBox(channelKey, stripEl, ariaLabel, isMaster) {
+        const box = document.createElement("div");
+        box.className = "fader-box";
+
+        const scale = document.createElement("div");
+        scale.className = "fader-scale";
+        scale.setAttribute("aria-hidden", "true");
+        SCALE_TICKS.forEach((tick) => {
+          const el = document.createElement("span");
+          el.className = tick.unity ? "fader-tick unity" : "fader-tick";
+          el.textContent = tick.label;
+          el.style.top = "calc(" + (FADER_CAP_PX / 2) + "px + (1 - " + tick.pos.toFixed(2) + ") * (100% - " + FADER_CAP_PX + "px))";
+          scale.appendChild(el);
+        });
+
+        const rail = document.createElement("div");
+        rail.className = "fader-rail";
+        rail.setAttribute("role", "slider");
+        rail.setAttribute("tabindex", "0");
+        rail.setAttribute("aria-orientation", "vertical");
+        rail.setAttribute("aria-valuemin", "0");
+        rail.setAttribute("aria-valuemax", "100");
+        rail.setAttribute("aria-label", ariaLabel);
+
+        const groove = document.createElement("div");
+        groove.className = "fader-groove";
+
+        const unityLine = document.createElement("div");
+        unityLine.className = "fader-unity-line";
+        unityLine.style.top = "calc(" + (FADER_CAP_PX / 2) + "px + 0.20 * (100% - " + FADER_CAP_PX + "px))";
+
+        const fill = document.createElement("div");
+        fill.className = "fader-fill";
+
+        const thumb = document.createElement("div");
+        thumb.className = "fader-thumb";
+
+        rail.appendChild(groove);
+        rail.appendChild(unityLine);
+        rail.appendChild(fill);
+        rail.appendChild(thumb);
+
+        box.appendChild(scale);
+        box.appendChild(rail);
+
+        attachVerticalFaderGestures(rail, stripEl, channelKey, isMaster);
+        return { boxEl: box, railEl: rail, fillEl: fill, thumbEl: thumb };
+      }
+
+      function ensureMasterStrip() {
+        if (masterDom) return masterDom;
+        mixerMasterDock.replaceChildren();
+
+        const strip = document.createElement("div");
+        strip.className = "channel-strip master-strip";
+        strip.style.setProperty("--ch-color", "#24c773");
+
+        const dbEl = document.createElement("div");
+        dbEl.className = "ch-db";
+        dbEl.textContent = "0.0 dB";
+
+        const fader = buildFaderBox(MASTER_KEY, strip, "Fader maestro", true);
+
+        const slot = document.createElement("div");
+        slot.className = "ch-master-slot";
+        slot.textContent = "TODAS";
+
+        const footer = document.createElement("div");
+        footer.className = "ch-footer";
+        const nameEl = document.createElement("div");
+        nameEl.className = "ch-name";
+        nameEl.textContent = "MAESTRO";
+        const catEl = document.createElement("div");
+        catEl.className = "ch-cat";
+        catEl.textContent = "General";
+        footer.appendChild(nameEl);
+        footer.appendChild(catEl);
+
+        strip.appendChild(dbEl);
+        strip.appendChild(fader.boxEl);
+        strip.appendChild(slot);
+        strip.appendChild(footer);
+        mixerMasterDock.appendChild(strip);
+
+        masterDom = {
+          stripEl: strip,
+          dbEl: dbEl,
+          railEl: fader.railEl,
+          fillEl: fader.fillEl,
+          thumbEl: fader.thumbEl
+        };
+        updateFaderVisual(masterDom, 1.0);
+        return masterDom;
+      }
+
+      function renderMixerInPlace(state) {
+        const songId = state.currentSongID || null;
+        const tracks = Array.isArray(state.tracks) ? state.tracks : [];
+        const masterVol = typeof state.masterVolume === "number" ? state.masterVolume : 1.0;
+        const nowMs = Date.now();
+
+        mixerTrackCount.textContent = tracks.length === 1 ? "1 pista" : tracks.length + " pistas";
+
+        if (songId !== renderedTracksSongId) {
+          renderedTracksSongId = songId;
+          renderedTracksSignature = "";
+          resetSongMixerQueues();
+          mixerTracksScroll.scrollLeft = 0;
+        }
+
+        // Maestro
+        const mDom = ensureMasterStrip();
+        if (!songId || state.isBusyLoadingSong) {
+          mDom.railEl.classList.add("is-disabled");
+        } else {
+          mDom.railEl.classList.remove("is-disabled");
+        }
+        const mCtrl = getFaderController(MASTER_KEY);
+        const masterProtected = mCtrl.isDragging || mCtrl.inFlight || mCtrl.pendingValue !== null || nowMs < mCtrl.holdUntilMs;
+        if (!masterProtected) {
+          mCtrl.displayValue = clampLinearGain(masterVol);
+          mCtrl.lastConfirmedValue = mCtrl.displayValue;
+          updateFaderVisual(mDom, mCtrl.displayValue);
+        }
+
+        // Pistas de la canción actual
+        if (!songId || tracks.length === 0) {
+          if (renderedTracksSignature !== "__EMPTY__") {
+            mixerTracksRow.replaceChildren();
+            trackDomMap.clear();
+            const empty = document.createElement("div");
+            empty.className = "mixer-empty";
+            empty.textContent = songId
+              ? "Esta canción no tiene pistas disponibles."
+              : "Selecciona una canción para mezclar sus pistas.";
+            mixerTracksRow.appendChild(empty);
+            renderedTracksSignature = "__EMPTY__";
+          }
+          return;
+        }
+
+        const sig = songId + ":" + tracks.map((t) => t.id).join("|");
+        if (sig !== renderedTracksSignature) {
+          mixerTracksRow.replaceChildren();
+          trackDomMap.clear();
+          tracks.forEach((t) => {
+            const style = categoryStyle(t);
+            const strip = document.createElement("div");
+            strip.className = "channel-strip";
+            strip.dataset.trackId = t.id;
+            strip.style.setProperty("--ch-color", style.color);
+
+            const dbEl = document.createElement("div");
+            dbEl.className = "ch-db";
+
+            const fader = buildFaderBox(t.id, strip, "Volumen de " + t.name, false);
+
+            const muteBtn = document.createElement("button");
+            muteBtn.type = "button";
+            muteBtn.className = "ch-mute-btn";
+            muteBtn.textContent = "M";
+            muteBtn.setAttribute("aria-label", "Silenciar " + t.name);
+            muteBtn.addEventListener("click", () => {
+              const mc = getMuteController(t.id);
+              const nextMuted = !mc.displayMuted;
+              enqueueTrackMute(t.id, nextMuted);
+            });
+
+            const footer = document.createElement("div");
+            footer.className = "ch-footer";
+            const nameEl = document.createElement("div");
+            nameEl.className = "ch-name";
+            nameEl.textContent = t.name;
+            const catEl = document.createElement("div");
+            catEl.className = "ch-cat";
+            catEl.textContent = style.label;
+            footer.appendChild(nameEl);
+            footer.appendChild(catEl);
+
+            strip.appendChild(dbEl);
+            strip.appendChild(fader.boxEl);
+            strip.appendChild(muteBtn);
+            strip.appendChild(footer);
+            mixerTracksRow.appendChild(strip);
+
+            const dom = {
+              stripEl: strip,
+              dbEl: dbEl,
+              railEl: fader.railEl,
+              fillEl: fader.fillEl,
+              thumbEl: fader.thumbEl,
+              muteBtn: muteBtn,
+              nameEl: nameEl,
+              catEl: catEl
+            };
+            trackDomMap.set(t.id, dom);
+
+            const fCtrl = getFaderController(t.id);
+            fCtrl.displayValue = clampLinearGain(t.volume);
+            fCtrl.lastConfirmedValue = fCtrl.displayValue;
+            updateFaderVisual(dom, fCtrl.displayValue);
+
+            const mTrackCtrl = getMuteController(t.id);
+            mTrackCtrl.displayMuted = Boolean(t.isMuted);
+            applyMuteVisual(dom, mTrackCtrl.displayMuted);
+          });
+          renderedTracksSignature = sig;
+          return;
+        }
+
+        tracks.forEach((t) => {
+          const dom = trackDomMap.get(t.id);
+          if (!dom) return;
+          const style = categoryStyle(t);
+          dom.stripEl.style.setProperty("--ch-color", style.color);
+          if (dom.nameEl.textContent !== t.name) dom.nameEl.textContent = t.name;
+          if (dom.catEl.textContent !== style.label) dom.catEl.textContent = style.label;
+          if (state.isBusyLoadingSong) dom.railEl.classList.add("is-disabled");
+          else dom.railEl.classList.remove("is-disabled");
+          dom.muteBtn.disabled = Boolean(state.isBusyLoadingSong);
+
+          const fCtrl = getFaderController(t.id);
+          const faderProtected = fCtrl.isDragging || fCtrl.inFlight || fCtrl.pendingValue !== null || nowMs < fCtrl.holdUntilMs;
+          if (!faderProtected) {
+            fCtrl.displayValue = clampLinearGain(t.volume);
+            fCtrl.lastConfirmedValue = fCtrl.displayValue;
+            updateFaderVisual(dom, fCtrl.displayValue);
+          }
+
+          const mTrackCtrl = getMuteController(t.id);
+          const muteProtected = mTrackCtrl.inFlight || mTrackCtrl.pendingMuted !== null || nowMs < mTrackCtrl.holdUntilMs;
+          if (!muteProtected) {
+            mTrackCtrl.displayMuted = Boolean(t.isMuted);
+            applyMuteVisual(dom, mTrackCtrl.displayMuted);
+          }
+        });
       }
 
       function renderSetlistInPlace(items) {
@@ -909,7 +1788,6 @@ public enum RemoteWebClientHTML {
 
         renderPendingSwitch();
 
-        // Alertas operativas (solo lectura, sin reconstruir si no cambian)
         const alerts = s.alerts || [];
         const alertsSig = alerts.map((a) => (a.severity || "") + "|" + (a.title || "") + "|" + (a.message || "")).join("\\n");
         if (alertsSig !== renderedAlertsSignature) {
@@ -929,7 +1807,6 @@ public enum RemoteWebClientHTML {
           renderedAlertsSignature = alertsSig;
         }
 
-        // Estado de transporte
         if (s.transportState === "playing") {
           transportBadge.textContent = "REPRODUCIENDO";
           transportBadge.className = "badge badge-playing";
@@ -982,98 +1859,8 @@ public enum RemoteWebClientHTML {
           fadeBtnSub.textContent = "Bajar pistas • Click sigue";
         }
 
-        // Lista de canciones del setlist (actualizada en sitio sin destruir filas)
+        renderMixerInPlace(s);
         renderSetlistInPlace(s.setlistItems || []);
-
-        // Buses (envío serializado uno por uno por bus, conservando el último valor y sin saltos al soltar)
-        const buses = s.buses || [];
-        if (busGrid.childElementCount !== buses.length) {
-          busGrid.replaceChildren();
-          buses.forEach((b) => {
-            const ctrl = getBusController(b.busID);
-            const card = document.createElement("div");
-            card.className = "bus-card";
-            card.dataset.busId = b.busID;
-
-            const head = document.createElement("div");
-            head.className = "bus-head";
-            const nameEl = document.createElement("span");
-            nameEl.className = "bus-name";
-            nameEl.textContent = b.displayName;
-            const valEl = document.createElement("span");
-            valEl.className = "bus-val";
-            valEl.textContent = formatGain(b.volume);
-            head.appendChild(nameEl);
-            head.appendChild(valEl);
-
-            const slider = document.createElement("input");
-            slider.type = "range";
-            slider.className = "bus-slider";
-            slider.min = "0";
-            slider.max = "1.5";
-            slider.step = "0.01";
-            slider.value = String(b.volume);
-            slider.setAttribute("aria-label", "Volumen de " + b.displayName);
-
-            const foot = document.createElement("div");
-            foot.className = "bus-foot";
-            const outEl = document.createElement("span");
-            outEl.className = "bus-out";
-            outEl.textContent = b.outputLabel;
-            const muteEl = document.createElement("span");
-            muteEl.className = "muted-tag";
-            muteEl.textContent = b.isMuted ? "SILENCIADO EN MAC" : "";
-            foot.appendChild(outEl);
-            foot.appendChild(muteEl);
-
-            const startDrag = () => {
-              ctrl.isDragging = true;
-              ctrl.holdUntilMs = Date.now() + 1000;
-            };
-            const finishDrag = () => {
-              ctrl.isDragging = false;
-              const v = parseFloat(slider.value);
-              valEl.textContent = formatGain(v);
-              if (ctrl.inFlight || ctrl.pendingValue !== null || ctrl.lastConfirmedValue === null || Math.abs(v - ctrl.lastConfirmedValue) >= 0.0005) {
-                enqueueBusVolume(b.busID, v, true);
-              }
-            };
-
-            slider.addEventListener("pointerdown", startDrag);
-            slider.addEventListener("pointerup", finishDrag);
-            slider.addEventListener("pointercancel", finishDrag);
-            slider.addEventListener("input", () => {
-              const v = parseFloat(slider.value);
-              valEl.textContent = formatGain(v);
-              enqueueBusVolume(b.busID, v, !ctrl.isDragging);
-            });
-            slider.addEventListener("change", finishDrag);
-
-            card.appendChild(head);
-            card.appendChild(slider);
-            card.appendChild(foot);
-            busGrid.appendChild(card);
-          });
-        } else {
-          const nowMs = Date.now();
-          buses.forEach((b) => {
-            const card = busGrid.querySelector('[data-bus-id="' + b.busID + '"]');
-            if (!card) return;
-            const ctrl = getBusController(b.busID);
-            const slider = card.querySelector(".bus-slider");
-            const valEl = card.querySelector(".bus-val");
-            const outEl = card.querySelector(".bus-out");
-            const muteEl = card.querySelector(".muted-tag");
-            if (outEl) outEl.textContent = b.outputLabel;
-            if (muteEl) muteEl.textContent = b.isMuted ? "SILENCIADO EN MAC" : "";
-            const isProtected = ctrl.isDragging || ctrl.inFlight || ctrl.pendingValue !== null || nowMs < ctrl.holdUntilMs;
-            if (!isProtected && slider && valEl) {
-              slider.value = String(b.volume);
-              valEl.textContent = formatGain(b.volume);
-              ctrl.lastConfirmedValue = b.volume;
-            }
-          });
-        }
       }
 
       async function pollLoop() {

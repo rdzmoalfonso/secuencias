@@ -48,6 +48,7 @@ public final class RemoteControlRouter: @unchecked Sendable {
     private var sessions: [SessionRecord] = []
     private var completedCommands: [CommandCacheKey: CachedCommandEntry] = [:]
     private var inFlightCommands: [CommandCacheKey: Task<CommandTaskResult, Never>] = [:]
+    private var activeBridgeCommandCounter: Int = 0
     private var onStateDidChangeHandler: (@Sendable () -> Void)?
 
     public init(
@@ -134,8 +135,14 @@ public final class RemoteControlRouter: @unchecked Sendable {
         }
     }
 
-    /// Revoca una sesión vinculada específica desde la Mac.
-    public func revokeSession(id: UUID) async {
+    /// Número de órdenes actualmente despachadas hacia el puente (`RemoteControlBridge`).
+    public var activeBridgeCommandCount: Int {
+        lock.withLock { activeBridgeCommandCounter }
+    }
+
+    /// Revoca una sesión vinculada específica de forma síncrona sin ceder el actor del llamador.
+    @discardableResult
+    public func revokeSessionSync(id: UUID) -> Bool {
         let (removed, tasksToCancel, callback) = lock.withLock { () -> (Bool, [Task<CommandTaskResult, Never>], (@Sendable () -> Void)?) in
             let before = sessions.count
             sessions.removeAll { $0.id == id }
@@ -151,13 +158,25 @@ public final class RemoteControlRouter: @unchecked Sendable {
             task.cancel()
         }
         if removed {
-            await bridge?.clearPendingConfirmation(forSession: id)
             callback?()
+        }
+        return removed
+    }
+
+    /// Revoca una sesión vinculada específica desde la Mac.
+    /// Hereda el aislamiento del llamador para invalidar la sesión de forma síncrona antes de ceder el actor.
+    public func revokeSession(
+        id: UUID,
+        isolation: isolated (any Actor)? = #isolation
+    ) async {
+        let removed = revokeSessionSync(id: id)
+        if removed {
+            await bridge?.clearPendingConfirmation(forSession: id)
         }
     }
 
-    /// Revoca todas las sesiones activas y opcionalmente invalida el código de vinculación.
-    public func revokeAllSessions(invalidatePairingCode: Bool = false) async {
+    /// Revoca todas las sesiones activas de forma síncrona sin ceder el actor del llamador.
+    public func revokeAllSessionsSync(invalidatePairingCode: Bool = false) {
         let (tasksToCancel, callback) = lock.withLock { () -> ([Task<CommandTaskResult, Never>], (@Sendable () -> Void)?) in
             sessions.removeAll()
             completedCommands.removeAll()
@@ -171,8 +190,17 @@ public final class RemoteControlRouter: @unchecked Sendable {
         for task in tasksToCancel {
             task.cancel()
         }
-        await bridge?.clearAllPendingConfirmations()
         callback?()
+    }
+
+    /// Revoca todas las sesiones activas y opcionalmente invalida el código de vinculación.
+    /// Hereda el aislamiento del llamador para revocar las sesiones de forma síncrona antes de ceder el actor.
+    public func revokeAllSessions(
+        invalidatePairingCode: Bool = false,
+        isolation: isolated (any Actor)? = #isolation
+    ) async {
+        revokeAllSessionsSync(invalidatePairingCode: invalidatePairingCode)
+        await bridge?.clearAllPendingConfirmations()
     }
 
     /// Limpieza síncrona para apagado inmediato del servidor o cierre de la app.
@@ -716,6 +744,11 @@ public final class RemoteControlRouter: @unchecked Sendable {
                     return .unauthorized
                 }
 
+                self.lock.withLock { self.activeBridgeCommandCounter += 1 }
+                defer {
+                    self.lock.withLock { self.activeBridgeCommandCounter = max(0, self.activeBridgeCommandCounter - 1) }
+                }
+
                 let outcome = await bridge.executeRemoteCommand(
                     action,
                     sessionID: sessionID,
@@ -859,8 +892,10 @@ public final class RemoteControlRouter: @unchecked Sendable {
             let active: Bool?
             let itemId: String?
             let confirmationToken: String?
-            let busId: String?
-            let volume: Float?
+            let songId: String?
+            let trackId: String?
+            let volume: Double?
+            let muted: Bool?
         }
 
         guard let raw = try? JSONDecoder().decode(RawCommandBody.self, from: data) else {
@@ -892,6 +927,8 @@ public final class RemoteControlRouter: @unchecked Sendable {
                 messageES: "Falta la acción a ejecutar."
             ))
         }
+
+        let maxAllowedVolume = Double(MixerGainBounds.maximum) + 1e-4
 
         switch actionName {
         case "play":
@@ -929,17 +966,89 @@ public final class RemoteControlRouter: @unchecked Sendable {
         case "cancelSongSwitch":
             return .success((rawCommandID, .cancelSongSwitch))
 
-        case "setBusVolume":
-            // Transición Entrega 3B (E11): los grupos/buses dejaron de intervenir en el sonido.
-            return .failure(.error(
-                statusCode: 410,
-                reasonPhrase: "Gone",
-                code: "bus_volume_unavailable",
-                messageES: "El volumen por grupo ya no está disponible; la mezcla ahora es por pista en la Mac."
-            ))
+        case "setTrackVolume":
+            guard let songIdText = raw.songId, let songUUID = UUID(uuidString: songIdText) else {
+                return .failure(.error(
+                    statusCode: 400,
+                    reasonPhrase: "Bad Request",
+                    code: "invalid_song_id",
+                    messageES: "Identificador de canción (songId) no válido."
+                ))
+            }
+            guard let trackIdText = raw.trackId, let trackUUID = UUID(uuidString: trackIdText) else {
+                return .failure(.error(
+                    statusCode: 400,
+                    reasonPhrase: "Bad Request",
+                    code: "invalid_track_id",
+                    messageES: "Identificador de pista (trackId) no válido."
+                ))
+            }
+            guard let rawVolume = raw.volume,
+                  rawVolume.isFinite,
+                  rawVolume >= Double(MixerGainBounds.minimum),
+                  rawVolume <= maxAllowedVolume else {
+                return .failure(.error(
+                    statusCode: 400,
+                    reasonPhrase: "Bad Request",
+                    code: "invalid_volume",
+                    messageES: "El volumen de pista debe ser un número finito entre 0 (-∞ dB) y +6 dB."
+                ))
+            }
+            let clampedVolume = MixerGainBounds.clamp(Float(rawVolume))
+            return .success((rawCommandID, .setTrackVolume(songID: songUUID, trackID: trackUUID, volume: clampedVolume)))
+
+        case "setTrackMuted":
+            guard let songIdText = raw.songId, let songUUID = UUID(uuidString: songIdText) else {
+                return .failure(.error(
+                    statusCode: 400,
+                    reasonPhrase: "Bad Request",
+                    code: "invalid_song_id",
+                    messageES: "Identificador de canción (songId) no válido."
+                ))
+            }
+            guard let trackIdText = raw.trackId, let trackUUID = UUID(uuidString: trackIdText) else {
+                return .failure(.error(
+                    statusCode: 400,
+                    reasonPhrase: "Bad Request",
+                    code: "invalid_track_id",
+                    messageES: "Identificador de pista (trackId) no válido."
+                ))
+            }
+            guard let muted = raw.muted else {
+                return .failure(.error(
+                    statusCode: 400,
+                    reasonPhrase: "Bad Request",
+                    code: "missing_muted_state",
+                    messageES: "La orden de silencio debe indicar explícitamente el estado deseado (muted: true o false)."
+                ))
+            }
+            return .success((rawCommandID, .setTrackMuted(songID: songUUID, trackID: trackUUID, muted: muted)))
+
+        case "setMasterVolume":
+            guard let songIdText = raw.songId, let songUUID = UUID(uuidString: songIdText) else {
+                return .failure(.error(
+                    statusCode: 400,
+                    reasonPhrase: "Bad Request",
+                    code: "invalid_song_id",
+                    messageES: "Identificador de canción (songId) no válido."
+                ))
+            }
+            guard let rawVolume = raw.volume,
+                  rawVolume.isFinite,
+                  rawVolume >= Double(MixerGainBounds.minimum),
+                  rawVolume <= maxAllowedVolume else {
+                return .failure(.error(
+                    statusCode: 400,
+                    reasonPhrase: "Bad Request",
+                    code: "invalid_volume",
+                    messageES: "El volumen maestro debe ser un número finito entre 0 (-∞ dB) y +6 dB."
+                ))
+            }
+            let clampedVolume = MixerGainBounds.clamp(Float(rawVolume))
+            return .success((rawCommandID, .setMasterVolume(songID: songUUID, volume: clampedVolume)))
 
         default:
-            // Cualquier otra acción (edición de setlist, biblioteca, rutas, interfaz, modo en vivo, alternar) está prohibida.
+            // Cualquier otra acción (gain, solo, salida, tipo, setBusVolume, edición de setlist, biblioteca, interfaz, modo en vivo, alternar) está prohibida.
             return .failure(.error(
                 statusCode: 403,
                 reasonPhrase: "Forbidden",
