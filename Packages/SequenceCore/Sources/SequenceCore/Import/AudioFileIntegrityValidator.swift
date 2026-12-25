@@ -14,6 +14,13 @@ struct PreDecodeAudioExpectation: Sendable {
     let expectedSourceSampleRate: Double?
     /// Duración declarada en segundos (por ejemplo, `mvhd` en M4A), cuando está disponible.
     let expectedDurationSeconds: Double?
+    /// Escala de tiempo (`timescale`) de `mvhd` en M4A, para detectar contenedores HE-AAC con frecuencia base a la mitad.
+    let m4aContainerTimescale: UInt32?
+    /// Retardo de codificador declarado en etiqueta LAME/Lavc de MP3 (en muestras de la frecuencia original).
+    /// Es `nil` cuando el MP3 no incluye etiqueta LAME/Lavc, para nunca inventar un recorte.
+    let mp3DeclaredEncoderDelay: Int?
+    /// Relleno final declarado en etiqueta LAME/Lavc de MP3 (en muestras de la frecuencia original).
+    let mp3DeclaredEncoderPadding: Int?
     /// Tolerancia máxima permitida de audio faltante al comparar con lo decodificado (en muestras a 48 kHz).
     let frameToleranceAt48k: Int64
     /// Indica si la cabecera usa marcadores de tamaño desconocido propios de grabación en streaming (0 o 0xFFFFFFFF).
@@ -27,6 +34,9 @@ struct PreDecodeAudioExpectation: Sendable {
         expectedSourceFrames: Int64? = nil,
         expectedSourceSampleRate: Double? = nil,
         expectedDurationSeconds: Double? = nil,
+        m4aContainerTimescale: UInt32? = nil,
+        mp3DeclaredEncoderDelay: Int? = nil,
+        mp3DeclaredEncoderPadding: Int? = nil,
         frameToleranceAt48k: Int64 = 1_024,
         isStreamingUnknownLength: Bool = false,
         fileSize: UInt64 = 0,
@@ -35,6 +45,9 @@ struct PreDecodeAudioExpectation: Sendable {
         self.expectedSourceFrames = expectedSourceFrames
         self.expectedSourceSampleRate = expectedSourceSampleRate
         self.expectedDurationSeconds = expectedDurationSeconds
+        self.m4aContainerTimescale = m4aContainerTimescale
+        self.mp3DeclaredEncoderDelay = mp3DeclaredEncoderDelay
+        self.mp3DeclaredEncoderPadding = mp3DeclaredEncoderPadding
         self.frameToleranceAt48k = frameToleranceAt48k
         self.isStreamingUnknownLength = isStreamingUnknownLength
         self.fileSize = fileSize
@@ -65,7 +78,7 @@ enum AudioFileIntegrityValidator {
         case .flac:
             return try inspectFLAC(url: url, fileName: fileName)
         case .opus:
-            return .none
+            return try inspectOpus(url: url, fileName: fileName)
         }
     }
 
@@ -539,8 +552,10 @@ enum AudioFileIntegrityValidator {
 
     private struct MP3MetadataHeader {
         let declaredFrameCount: UInt32?
-        let encoderDelay: Int
-        let encoderPadding: Int
+        /// Presente únicamente cuando existe etiqueta LAME/Lavc/Lavf/GOGO explícita.
+        let encoderDelay: Int?
+        /// Presente únicamente cuando existe etiqueta LAME/Lavc/Lavf/GOGO explícita.
+        let encoderPadding: Int?
     }
 
     private static func inspectMP3(url: URL, fileName: String) throws -> PreDecodeAudioExpectation {
@@ -548,7 +563,10 @@ enum AudioFileIntegrityValidator {
         defer { try? handle.close() }
 
         guard fileSize >= 4 else {
-            return .none
+            throw SequenceCoreError.corruptOrUnreadableAudioFile(
+                fileName: fileName,
+                detail: "el archivo MP3 es demasiado pequeño (\(fileSize) bytes) y no contiene tramas de audio válidas"
+            )
         }
 
         // 1. Saltar etiquetas ID3v2 al inicio (puede haber más de una).
@@ -581,50 +599,73 @@ enum AudioFileIntegrityValidator {
             audioStart = nextStart
         }
 
+        let hadLeadingID3v2 = (audioStart > 0)
+
         // 2. Descontar etiquetas de metadatos al final (ID3v1, Enhanced ID3v1, APEv2, Lyrics3v2).
         var audioEnd = fileSize
         audioEnd = try stripTrailingMP3Tags(handle: handle, audioStart: audioStart, audioEnd: audioEnd)
 
         guard audioEnd > audioStart else {
-            return .none
+            throw SequenceCoreError.corruptOrUnreadableAudioFile(
+                fileName: fileName,
+                detail: "el archivo MP3 no contiene datos de audio fuera de sus etiquetas de metadatos"
+            )
         }
 
         let reader = BufferedFileReader(handle: handle, fileSize: audioEnd, chunkSize: 65_536)
 
         // 3. Localizar la primera trama MPEG válida (confirmada por la siguiente trama o EOF).
+        // Si no se encuentra ninguna trama confirmada, rechazar siempre en lugar de delegar basura a Core Audio.
         guard let (firstFrameOffset, streamHeader) = try findConfirmedMPEGFrame(
             reader: reader,
             from: audioStart,
             limit: audioEnd,
             matching: nil
         ) else {
-            // No se encontró ninguna trama MPEG válida; dejar que Core Audio devuelva su error o reportar corrupción.
-            return .none
-        }
-
-        let leadingSkipped = firstFrameOffset - audioStart
-        if leadingSkipped > 4_096 {
             throw SequenceCoreError.corruptOrUnreadableAudioFile(
                 fileName: fileName,
-                detail: "el archivo MP3 contiene \(leadingSkipped) bytes dañados o vacíos antes de la primera trama de audio"
+                detail: "no se encontró ninguna trama de audio MPEG confirmada en el archivo MP3"
             )
+        }
+
+        // Decisión de seguridad: solo se tolera relleno inicial de hasta 4096 bytes a cero (0x00)
+        // inmediatamente después de una etiqueta ID3v2 real. Cualquier otro byte previo (basura al inicio
+        // o ceros sin ID3v2) podría corresponder a tramas iniciales perdidas y adelantaría la pista en vivo.
+        let leadingSkipped = firstFrameOffset - audioStart
+        if leadingSkipped > 0 {
+            let isHarmlessID3Padding: Bool
+            if hadLeadingID3v2 && leadingSkipped <= 4_096 {
+                isHarmlessID3Padding = try isAllZeroBytes(reader: reader, from: audioStart, count: leadingSkipped)
+            } else {
+                isHarmlessID3Padding = false
+            }
+            if !isHarmlessID3Padding {
+                throw SequenceCoreError.corruptOrUnreadableAudioFile(
+                    fileName: fileName,
+                    detail: "el inicio del archivo MP3 está dañado: existen \(leadingSkipped) bytes inválidos antes de la primera trama de audio, lo que dejaría la pista adelantada fuera de tiempo"
+                )
+            }
         }
 
         // 4. Inspeccionar la primera trama en busca de cabecera Xing / Info / VBRI (+ retardo LAME si existe).
         var pos = firstFrameOffset
         var metadataHeader: MP3MetadataHeader?
+        var metadataFrameBytes: UInt64 = 0
         if let firstFrameBytes = try reader.readBytes(at: firstFrameOffset, count: streamHeader.frameSize) {
             metadataHeader = parseXingInfoOrVBRI(frameData: firstFrameBytes, header: streamHeader)
             if metadataHeader != nil {
-                pos += UInt64(streamHeader.frameSize)
+                metadataFrameBytes = UInt64(streamHeader.frameSize)
+                pos += metadataFrameBytes
             }
         }
 
         // 5. Recorrer en streaming todas las tramas MPEG del archivo sin cargar el audio en RAM.
         var validAudioFrames: Int64 = 0
+        var validAudioFrameBytes: UInt64 = 0
         var corruptGapBytes: UInt64 = 0
         var corruptGapCount = 0
         var truncatedTailBytes: UInt64 = 0
+        var trailingUncoveredBytes: UInt64 = 0
 
         while pos < audioEnd {
             if pos + 4 <= audioEnd,
@@ -634,6 +675,7 @@ enum AudioFileIntegrityValidator {
                 let frameLen = UInt64(header.frameSize)
                 if pos + frameLen <= audioEnd {
                     validAudioFrames += 1
+                    validAudioFrameBytes += frameLen
                     pos += frameLen
                     continue
                 } else {
@@ -653,9 +695,9 @@ enum AudioFileIntegrityValidator {
                 corruptGapCount += 1
                 pos = resyncPos
             } else {
-                let trailingBytes = audioEnd - pos
-                if trailingBytes > 128 {
-                    corruptGapBytes += trailingBytes
+                trailingUncoveredBytes = audioEnd - pos
+                if trailingUncoveredBytes > 128 {
+                    corruptGapBytes += trailingUncoveredBytes
                     corruptGapCount += 1
                 }
                 break
@@ -677,6 +719,28 @@ enum AudioFileIntegrityValidator {
             )
         }
 
+        guard validAudioFrames > 0 else {
+            throw SequenceCoreError.corruptOrUnreadableAudioFile(
+                fileName: fileName,
+                detail: "el archivo MP3 no contiene tramas de audio válidas"
+            )
+        }
+
+        // Exigir que las tramas MPEG válidas cubran prácticamente todo el cuerpo de audio del archivo
+        // (descontando ID3v2, relleno a cero tras ID3v2, Xing/Info/VBRI y etiquetas finales ID3v1/APE/Lyrics).
+        // Se tolera como máximo 128 bytes residuales al final y >= 98 % de cobertura para aceptar rellenos
+        // finales diminutos de codificadores reales sin aceptar archivos de basura con falsos positivos.
+        let expectedStreamBytes = audioEnd - audioStart - leadingSkipped - metadataFrameBytes
+        let uncoveredBytes = expectedStreamBytes > validAudioFrameBytes ? (expectedStreamBytes - validAudioFrameBytes) : 0
+        let coverageRatio = expectedStreamBytes > 0 ? (Double(validAudioFrameBytes) / Double(expectedStreamBytes)) : 0.0
+        if expectedStreamBytes == 0 || uncoveredBytes > 128 || coverageRatio < 0.98 {
+            let coveragePercent = Int((coverageRatio * 100.0).rounded())
+            throw SequenceCoreError.corruptOrUnreadableAudioFile(
+                fileName: fileName,
+                detail: "el archivo MP3 es inválido o está dañado: las tramas MPEG válidas solo cubren el \(coveragePercent)% del archivo (\(validAudioFrameBytes) de \(expectedStreamBytes) bytes)"
+            )
+        }
+
         if let declaredFrames = metadataHeader?.declaredFrameCount, declaredFrames > 0 {
             // Algunas herramientas cuentan la propia trama Xing/Info dentro de `declaredFrames` (+1).
             if Int64(declaredFrames) > validAudioFrames + 3 {
@@ -685,10 +749,6 @@ enum AudioFileIntegrityValidator {
                     detail: "el archivo MP3 está incompleto o dañado: su cabecera declara \(declaredFrames) tramas de audio, pero solo contiene \(validAudioFrames) tramas válidas"
                 )
             }
-        }
-
-        guard validAudioFrames > 0 else {
-            return .none
         }
 
         let declaredCount = metadataHeader?.declaredFrameCount.map(Int64.init) ?? 0
@@ -705,9 +765,32 @@ enum AudioFileIntegrityValidator {
             expectedSourceFrames: expectedSamples,
             expectedSourceSampleRate: Double(streamHeader.sampleRate),
             expectedDurationSeconds: nil,
+            mp3DeclaredEncoderDelay: metadataHeader?.encoderDelay,
+            mp3DeclaredEncoderPadding: metadataHeader?.encoderPadding,
             frameToleranceAt48k: toleranceAt48k,
             isStreamingUnknownLength: false
         )
+    }
+
+    private static func isAllZeroBytes(
+        reader: BufferedFileReader,
+        from start: UInt64,
+        count: UInt64
+    ) throws -> Bool {
+        var remaining = count
+        var offset = start
+        while remaining > 0 {
+            let chunkCount = Int(min(remaining, 4_096))
+            guard let chunk = try reader.readBytes(at: offset, count: chunkCount) else {
+                return false
+            }
+            if chunk.contains(where: { $0 != 0 }) {
+                return false
+            }
+            offset += UInt64(chunkCount)
+            remaining -= UInt64(chunkCount)
+        }
+        return true
     }
 
     private static func stripTrailingMP3Tags(
@@ -836,16 +919,20 @@ enum AudioFileIntegrityValidator {
                 }
 
                 // Leer retardo/relleno LAME/Lavc opcional (3 bytes en offset +21 desde el inicio de la etiqueta LAME).
-                var encoderDelay = 0
-                var encoderPadding = 0
-                if cursor + 24 <= frameData.count {
-                    let vendor = ascii(frameData, cursor, 4)
+                // Se comprueba tanto el desplazamiento exacto tras los campos presentes (`cursor`) como el
+                // desplazamiento estándar fijo `xingOffset + 120` usado por algunos codificadores.
+                var encoderDelay: Int?
+                var encoderPadding: Int?
+                let lameCandidates = (xingOffset + 120 == cursor) ? [cursor] : [cursor, xingOffset + 120]
+                for lameOffset in lameCandidates where lameOffset + 24 <= frameData.count {
+                    let vendor = ascii(frameData, lameOffset, 4)
                     if vendor == "LAME" || vendor == "Lavc" || vendor == "Lavf" || vendor == "GOGO" {
-                        let d0 = Int(frameData[frameData.startIndex + cursor + 21])
-                        let d1 = Int(frameData[frameData.startIndex + cursor + 22])
-                        let d2 = Int(frameData[frameData.startIndex + cursor + 23])
+                        let d0 = Int(frameData[frameData.startIndex + lameOffset + 21])
+                        let d1 = Int(frameData[frameData.startIndex + lameOffset + 22])
+                        let d2 = Int(frameData[frameData.startIndex + lameOffset + 23])
                         encoderDelay = (d0 << 4) | (d1 >> 4)
                         encoderPadding = ((d1 & 0x0F) << 8) | d2
+                        break
                     }
                 }
 
@@ -863,8 +950,8 @@ enum AudioFileIntegrityValidator {
             let declaredFrames = readUInt32BE(frameData, vbriOffset + 14)
             return MP3MetadataHeader(
                 declaredFrameCount: declaredFrames,
-                encoderDelay: 0,
-                encoderPadding: 0
+                encoderDelay: nil,
+                encoderPadding: nil
             )
         }
 
@@ -884,6 +971,7 @@ enum AudioFileIntegrityValidator {
         var offset: UInt64 = 0
         var sawFtypOrMoov = false
         var mvhdDurationSeconds: Double?
+        var mvhdTimescale: UInt32?
 
         while offset < fileSize {
             guard offset + 8 <= fileSize,
@@ -949,31 +1037,38 @@ enum AudioFileIntegrityValidator {
             }
 
             if boxType == "moov" {
-                mvhdDurationSeconds = try parseMoovDurationSeconds(
+                if let mvhdInfo = try parseMoovDurationInfo(
                     handle: handle,
                     start: offset + headerSize,
                     end: offset + boxSize
-                )
+                ) {
+                    mvhdDurationSeconds = mvhdInfo.durationSeconds
+                    mvhdTimescale = mvhdInfo.timescale
+                }
             }
 
             offset += boxSize
         }
 
-        // Tolerancia de 100 ms (4800 muestras a 48 kHz) para cubrir priming/padding AAC respecto a `mvhd`.
+        // Tolerancia base de 100 ms (4800 muestras a 48 kHz) para priming/padding LC-AAC respecto a `mvhd`.
+        // Para HE-AAC (donde `mvhd` usa la frecuencia base a la mitad y el priming/padding equivale al doble
+        // en tiempo real), `StreamingAudioDecoder` ajusta la tolerancia de `mvhd` usando la escala base y
+        // `AudioFilePacketTableInfo` sin relajar la detección de cajas truncadas ni de audio faltante.
         return PreDecodeAudioExpectation(
             expectedSourceFrames: nil,
             expectedSourceSampleRate: nil,
             expectedDurationSeconds: mvhdDurationSeconds,
+            m4aContainerTimescale: mvhdTimescale,
             frameToleranceAt48k: 4_800,
             isStreamingUnknownLength: false
         )
     }
 
-    private static func parseMoovDurationSeconds(
+    private static func parseMoovDurationInfo(
         handle: FileHandle,
         start: UInt64,
         end: UInt64
-    ) throws -> Double? {
+    ) throws -> (durationSeconds: Double, timescale: UInt32)? {
         var offset = start
         while offset + 8 <= end {
             guard let header = try readExact(handle, at: offset, count: 8) else { break }
@@ -1009,13 +1104,13 @@ enum AudioFileIntegrityValidator {
                         let timescale = readUInt32BE(body, 12)
                         let duration = readUInt32BE(body, 16)
                         if timescale > 0 && duration > 0 && duration != 0xFFFF_FFFF {
-                            return Double(duration) / Double(timescale)
+                            return (Double(duration) / Double(timescale), timescale)
                         }
                     } else if version == 1 && body.count >= 32 {
                         let timescale = readUInt32BE(body, 20)
                         let duration = readUInt64BE(body, 24)
                         if timescale > 0 && duration > 0 && duration != UInt64.max {
-                            return Double(duration) / Double(timescale)
+                            return (Double(duration) / Double(timescale), timescale)
                         }
                     }
                 }
@@ -1024,6 +1119,276 @@ enum AudioFileIntegrityValidator {
             offset += boxSize
         }
         return nil
+    }
+
+    // MARK: - Ogg Opus (RFC 3533 / RFC 7845, recorrido en streaming por páginas)
+
+    /// Tabla CRC-32 directa (MSB-first, polinomio 0x04C11DB7, sin inversión ni XOR final) usada por páginas Ogg.
+    private static let oggCRCTable: [UInt32] = {
+        var table = [UInt32](repeating: 0, count: 256)
+        for i in 0..<256 {
+            var r = UInt32(i) << 24
+            for _ in 0..<8 {
+                if (r & 0x8000_0000) != 0 {
+                    r = (r << 1) ^ 0x04C1_1DB7
+                } else {
+                    r <<= 1
+                }
+            }
+            table[i] = r
+        }
+        return table
+    }()
+
+    private static func updateOggCRC(_ crc: UInt32, bytes: Data) -> UInt32 {
+        var value = crc
+        for byte in bytes {
+            let idx = Int(((value >> 24) ^ UInt32(byte)) & 0xFF)
+            value = (value << 8) ^ oggCRCTable[idx]
+        }
+        return value
+    }
+
+    private static func inspectOpus(url: URL, fileName: String) throws -> PreDecodeAudioExpectation {
+        let (handle, fileSize) = try openHandle(url: url, fileName: fileName)
+        defer { try? handle.close() }
+
+        // Un contenedor Ogg Opus válido requiere al menos una cabecera de página de 27 bytes + OpusHead.
+        // Si el archivo ni siquiera comienza como página Ogg válida, informar como Opus no legible/incompatible.
+        guard fileSize >= 27 else {
+            throw SequenceCoreError.unsupportedOpusFile(
+                fileName: fileName,
+                detail: "el archivo es demasiado pequeño (\(fileSize) bytes) para contener un flujo Ogg Opus válido"
+            )
+        }
+
+        var offset: UInt64 = 0
+        var pageIndex: UInt64 = 0
+        var sawOpusHead = false
+        var activeExpectedSeqBySerial: [UInt32: UInt32] = [:]
+        var closedSerials: Set<UInt32> = []
+        var lastPageHadEOS = false
+        var primarySerial: UInt32?
+        var primaryPreSkip: UInt16 = 0
+        var primaryFinalGranule: UInt64?
+        var streamCount = 0
+
+        while offset < fileSize {
+            let remaining = fileSize - offset
+            guard remaining >= 27, let header = try readExact(handle, at: offset, count: 27) else {
+                if !sawOpusHead {
+                    throw SequenceCoreError.unsupportedOpusFile(
+                        fileName: fileName,
+                        detail: "cabecera Ogg incompleta al inicio del archivo"
+                    )
+                }
+                throw SequenceCoreError.corruptOrUnreadableAudioFile(
+                    fileName: fileName,
+                    detail: "el archivo Opus está truncado: la página Ogg #\(pageIndex) quedó incompleta (solo quedan \(remaining) bytes)"
+                )
+            }
+
+            // 1. Verificar firma mágica `OggS` y versión de estructura (0).
+            guard ascii(header, 0, 4) == "OggS" else {
+                if !sawOpusHead {
+                    throw SequenceCoreError.unsupportedOpusFile(
+                        fileName: fileName,
+                        detail: "no comienza con una cabecera Ogg válida ('OggS')"
+                    )
+                }
+                throw SequenceCoreError.corruptOrUnreadableAudioFile(
+                    fileName: fileName,
+                    detail: "el archivo Opus está dañado o tiene un hueco en el byte \(offset): se esperaba firma de página 'OggS'"
+                )
+            }
+
+            let structureVersion = header[header.startIndex + 4]
+            guard structureVersion == 0 else {
+                if !sawOpusHead {
+                    throw SequenceCoreError.unsupportedOpusFile(
+                        fileName: fileName,
+                        detail: "versión de estructura Ogg no soportada (\(structureVersion))"
+                    )
+                }
+                throw SequenceCoreError.corruptOrUnreadableAudioFile(
+                    fileName: fileName,
+                    detail: "el archivo Opus tiene una versión de página Ogg inválida (\(structureVersion)) en la página #\(pageIndex)"
+                )
+            }
+
+            let headerType = header[header.startIndex + 5]
+            let isContinuation = (headerType & 0x01) != 0
+            let isBOS = (headerType & 0x02) != 0
+            let isEOS = (headerType & 0x04) != 0
+            let granulePosition = readUInt64LE(header, 6)
+            let serialNumber = readUInt32LE(header, 14)
+            let pageSequenceNumber = readUInt32LE(header, 18)
+            let storedCRC = readUInt32LE(header, 22)
+            let segmentCount = Int(header[header.startIndex + 26])
+
+            // 2. Leer tabla de segmentos y cuerpo de la página (máx. ~65 KB por página, siempre en streaming).
+            let segTableOffset = offset + 27
+            guard segTableOffset + UInt64(segmentCount) <= fileSize,
+                  let segmentTable = try readExact(handle, at: segTableOffset, count: segmentCount) else {
+                if !sawOpusHead {
+                    throw SequenceCoreError.unsupportedOpusFile(
+                        fileName: fileName,
+                        detail: "la tabla de segmentos Ogg inicial está truncada"
+                    )
+                }
+                throw SequenceCoreError.corruptOrUnreadableAudioFile(
+                    fileName: fileName,
+                    detail: "el archivo Opus está truncado en la tabla de segmentos de la página Ogg #\(pageIndex)"
+                )
+            }
+
+            var bodyLength: Int = 0
+            for segLen in segmentTable {
+                bodyLength += Int(segLen)
+            }
+
+            let bodyOffset = segTableOffset + UInt64(segmentCount)
+            guard bodyOffset + UInt64(bodyLength) <= fileSize,
+                  let body = try readExact(handle, at: bodyOffset, count: bodyLength) else {
+                if !sawOpusHead {
+                    throw SequenceCoreError.unsupportedOpusFile(
+                        fileName: fileName,
+                        detail: "la página inicial Ogg está truncada"
+                    )
+                }
+                let availableBody = fileSize > bodyOffset ? (fileSize - bodyOffset) : 0
+                throw SequenceCoreError.corruptOrUnreadableAudioFile(
+                    fileName: fileName,
+                    detail: "el archivo Opus está truncado en la página Ogg #\(pageIndex): declara \(bodyLength) bytes pero solo quedan \(availableBody) bytes"
+                )
+            }
+
+            // 3. Verificar CRC-32 de la página (con los 4 bytes del campo CRC a cero).
+            var headerForCRC = header
+            headerForCRC[headerForCRC.startIndex + 22] = 0
+            headerForCRC[headerForCRC.startIndex + 23] = 0
+            headerForCRC[headerForCRC.startIndex + 24] = 0
+            headerForCRC[headerForCRC.startIndex + 25] = 0
+            var computedCRC: UInt32 = 0
+            computedCRC = updateOggCRC(computedCRC, bytes: headerForCRC)
+            computedCRC = updateOggCRC(computedCRC, bytes: segmentTable)
+            computedCRC = updateOggCRC(computedCRC, bytes: body)
+
+            guard computedCRC == storedCRC else {
+                if !sawOpusHead {
+                    throw SequenceCoreError.unsupportedOpusFile(
+                        fileName: fileName,
+                        detail: "CRC de página Ogg inválido en la cabecera inicial"
+                    )
+                }
+                throw SequenceCoreError.corruptOrUnreadableAudioFile(
+                    fileName: fileName,
+                    detail: "el archivo Opus está dañado: error de comprobación CRC en la página Ogg #\(pageIndex)"
+                )
+            }
+
+            // 4. Verificar BOS/EOS y secuencia consecutiva de páginas por flujo lógico.
+            if isBOS {
+                guard !isContinuation, pageSequenceNumber == 0 else {
+                    throw SequenceCoreError.corruptOrUnreadableAudioFile(
+                        fileName: fileName,
+                        detail: "la página de inicio (BOS) del archivo Opus tiene secuencia inválida (\(pageSequenceNumber))"
+                    )
+                }
+                guard activeExpectedSeqBySerial[serialNumber] == nil else {
+                    throw SequenceCoreError.corruptOrUnreadableAudioFile(
+                        fileName: fileName,
+                        detail: "el archivo Opus contiene una página BOS duplicada para el flujo \(serialNumber)"
+                    )
+                }
+                // Si el flujo anterior terminó con EOS, permitir encadenamiento válido si trae otra cabecera OpusHead.
+                if body.count >= 19 && ascii(body, 0, 8) == "OpusHead" {
+                    sawOpusHead = true
+                    streamCount += 1
+                    if primarySerial == nil {
+                        primarySerial = serialNumber
+                        primaryPreSkip = readUInt16LE(body, 10)
+                    }
+                } else if !sawOpusHead {
+                    throw SequenceCoreError.unsupportedOpusFile(
+                        fileName: fileName,
+                        detail: "el flujo Ogg no contiene una cabecera 'OpusHead' válida"
+                    )
+                }
+                activeExpectedSeqBySerial[serialNumber] = 1
+            } else {
+                if !sawOpusHead {
+                    throw SequenceCoreError.unsupportedOpusFile(
+                        fileName: fileName,
+                        detail: "la primera página Ogg no tiene marca de inicio de flujo (BOS)"
+                    )
+                }
+                guard let expectedSeq = activeExpectedSeqBySerial[serialNumber] else {
+                    let detail = closedSerials.contains(serialNumber)
+                        ? "el archivo Opus contiene datos inesperados después de la marca de fin de flujo (EOS)"
+                        : "el archivo Opus contiene una página Ogg (#\(pageIndex)) perteneciente a un flujo no iniciado"
+                    throw SequenceCoreError.corruptOrUnreadableAudioFile(
+                        fileName: fileName,
+                        detail: detail
+                    )
+                }
+                guard pageSequenceNumber == expectedSeq else {
+                    throw SequenceCoreError.corruptOrUnreadableAudioFile(
+                        fileName: fileName,
+                        detail: "el archivo Opus está incompleto o tiene páginas faltantes: se esperaba secuencia Ogg #\(expectedSeq) pero llegó #\(pageSequenceNumber)"
+                    )
+                }
+                activeExpectedSeqBySerial[serialNumber] = expectedSeq &+ 1
+            }
+
+            if serialNumber == primarySerial && granulePosition != UInt64.max && granulePosition > 0 {
+                primaryFinalGranule = granulePosition
+            }
+
+            if isEOS {
+                activeExpectedSeqBySerial.removeValue(forKey: serialNumber)
+                closedSerials.insert(serialNumber)
+            }
+
+            lastPageHadEOS = isEOS
+            offset = bodyOffset + UInt64(bodyLength)
+            pageIndex += 1
+        }
+
+        guard sawOpusHead else {
+            throw SequenceCoreError.unsupportedOpusFile(
+                fileName: fileName,
+                detail: "no se encontró una cabecera 'OpusHead' válida"
+            )
+        }
+
+        // 5. Exigir marca de fin de flujo (EOS) en la última página y ningún flujo lógico sin cerrar.
+        guard lastPageHadEOS && activeExpectedSeqBySerial.isEmpty else {
+            throw SequenceCoreError.corruptOrUnreadableAudioFile(
+                fileName: fileName,
+                detail: "el archivo Opus está incompleto o truncado: falta la marca de fin de flujo (EOS) en la última página Ogg"
+            )
+        }
+
+        // Para un flujo único estándar, el `granule_position` final menos `pre_skip` declara las muestras a 48 kHz.
+        var expectedSamplesAt48k: Int64?
+        if streamCount == 1, let finalGranule = primaryFinalGranule {
+            let skip = UInt64(primaryPreSkip)
+            if finalGranule > skip {
+                let valid = finalGranule - skip
+                if valid <= UInt64(Int64.max) {
+                    expectedSamplesAt48k = Int64(valid)
+                }
+            }
+        }
+
+        return PreDecodeAudioExpectation(
+            expectedSourceFrames: expectedSamplesAt48k,
+            expectedSourceSampleRate: LibraryAudioFormat.sampleRate,
+            expectedDurationSeconds: nil,
+            frameToleranceAt48k: 2_400,
+            isStreamingUnknownLength: false
+        )
     }
 
     // MARK: - FLAC (STREAMINFO)

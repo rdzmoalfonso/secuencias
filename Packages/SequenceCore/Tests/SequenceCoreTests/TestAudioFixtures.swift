@@ -391,6 +391,364 @@ enum TestAudioFixtures {
         try data.write(to: url)
     }
 
+    // MARK: - Corrección 2: Generadores sintéticos para MP3 con LAME/Lavc, Opus (Core Audio) y M4A HE-AAC
+
+    enum SyntheticMP3TagMode {
+        case none
+        case infoTag(vendor: String, encoderDelay: Int, encoderPadding: Int)
+    }
+
+    /// Construye a mano en Swift puro un MP3 MPEG-1 Layer III mono (128 kbps, 44.1 o 48 kHz) con ráfagas
+    /// audibles deterministas en tramas concretas y etiqueta Info/LAME/Lavc opcional.
+    /// Nota: macOS no incluye codificador MP3 de sistema, por lo que las tramas y la cabecera Info/LAME/Lavc
+    /// se construyen manualmente según ISO/IEC 11172-3 para probar el recorte real frente a Core Audio.
+    static func writeSyntheticImpulseMP3(
+        to url: URL,
+        sampleRate: Int = 48_000,
+        audioFrameCount: Int = 60,
+        impulseFrameIndices: Set<Int> = [10, 30, 50],
+        tagMode: SyntheticMP3TagMode = .none,
+        prependID3v2WithZeroPadding: Int? = nil
+    ) throws {
+        precondition(sampleRate == 48_000 || sampleRate == 44_100, "Solo 44.1 kHz o 48 kHz")
+
+        func makeMonoFrame(active: Bool) -> Data {
+            let srBits: UInt8 = (sampleRate == 48_000) ? 0x04 : 0x00
+            let frameSize = (144 * 128_000) / sampleRate
+            var bytes = [UInt8](repeating: 0, count: frameSize)
+            bytes[0] = 0xFF
+            bytes[1] = 0xFB
+            bytes[2] = 0x90 | srBits // 128 kbps, 48k o 44.1k, padding=0
+            bytes[3] = 0xC0          // mono (channelMode = 3)
+
+            if active {
+                var bitPos = 32
+                func writeBits(_ value: UInt32, count: Int) {
+                    for i in stride(from: count - 1, through: 0, by: -1) {
+                        if ((value >> i) & 1) != 0 {
+                            bytes[bitPos / 8] |= UInt8(1 << (7 - (bitPos % 8)))
+                        }
+                        bitPos += 1
+                    }
+                }
+                // Side info mono (17 bytes = 136 bits): main_data_begin(9)=0, private(5)=0, scfsi(4)=0
+                writeBits(0, count: 9)
+                writeBits(0, count: 5)
+                writeBits(0, count: 4)
+                // Granule 0 (59 bits): part2_3_length=16, big_values=0, global_gain=200, scalefac_compress=0,
+                // window_switching=0, table_select=0, region0/1=0, preflag=0, scalefac_scale=0, count1table_select=1
+                writeBits(16, count: 12)
+                writeBits(0, count: 9)
+                writeBits(200, count: 8)
+                writeBits(0, count: 4)
+                writeBits(0, count: 1)
+                writeBits(0, count: 15)
+                writeBits(0, count: 4)
+                writeBits(0, count: 3)
+                writeBits(0, count: 1)
+                writeBits(0, count: 1)
+                writeBits(1, count: 1)
+                // Granule 1 (59 bits): silencio
+                writeBits(0, count: 59)
+                // Main data en byte 21: 16 bits a cero producen 2 cuádruplas (+1,+1,+1,+1) en tabla B.
+            }
+            return Data(bytes)
+        }
+
+        var output = Data()
+        if let zeroPad = prependID3v2WithZeroPadding {
+            // Cabecera ID3v2.3 mínima válida (10 bytes + 16 bytes de payload = 26 bytes).
+            let payloadSize = 16
+            output.append(contentsOf: "ID3".utf8)
+            output.append(contentsOf: [0x03, 0x00, 0x00]) // v2.3, sin flags
+            output.append(contentsOf: [
+                UInt8((payloadSize >> 21) & 0x7F),
+                UInt8((payloadSize >> 14) & 0x7F),
+                UInt8((payloadSize >> 7) & 0x7F),
+                UInt8(payloadSize & 0x7F)
+            ])
+            output.append(Data(count: payloadSize))
+            if zeroPad > 0 {
+                output.append(Data(count: zeroPad))
+            }
+        }
+
+        if case .infoTag(let vendor, let delay, let padding) = tagMode {
+            var infoFrame = makeMonoFrame(active: false)
+            let xingOffset = 4 + 17 // MPEG-1 mono side info = 17 bytes
+            infoFrame.replaceSubrange(xingOffset..<(xingOffset + 4), with: "Info".utf8)
+            var flags = UInt32(0x0F).bigEndian
+            withUnsafeBytes(of: &flags) { infoFrame.replaceSubrange((xingOffset + 4)..<(xingOffset + 8), with: $0) }
+            var framesBE = UInt32(audioFrameCount).bigEndian
+            withUnsafeBytes(of: &framesBE) { infoFrame.replaceSubrange((xingOffset + 8)..<(xingOffset + 12), with: $0) }
+            var bytesBE = UInt32(infoFrame.count * (audioFrameCount + 1)).bigEndian
+            withUnsafeBytes(of: &bytesBE) { infoFrame.replaceSubrange((xingOffset + 12)..<(xingOffset + 16), with: $0) }
+            let lameOffset = xingOffset + 120
+            let vendorBytes = Array(vendor.utf8.prefix(9))
+            infoFrame.replaceSubrange(lameOffset..<(lameOffset + vendorBytes.count), with: vendorBytes)
+            infoFrame[lameOffset + 21] = UInt8((delay >> 4) & 0xFF)
+            infoFrame[lameOffset + 22] = UInt8(((delay & 0x0F) << 4) | ((padding >> 8) & 0x0F))
+            infoFrame[lameOffset + 23] = UInt8(padding & 0xFF)
+            output.append(infoFrame)
+        }
+
+        for idx in 0..<audioFrameCount {
+            output.append(makeMonoFrame(active: impulseFrameIndices.contains(idx)))
+        }
+        try output.write(to: url)
+    }
+
+    /// Genera un archivo WAV mono con impulsos en muestras exactas para comparar alineación contra MP3.
+    static func writeImpulseWAV(
+        to url: URL,
+        sampleRate: Double = 48_000,
+        channels: Int = 1,
+        frameCount: Int,
+        impulseFrames: [Int],
+        amplitude: Float = 0.8
+    ) throws {
+        let format = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: sampleRate,
+            channels: AVAudioChannelCount(channels),
+            interleaved: false
+        )!
+        var settings = format.settings
+        settings[AVLinearPCMIsNonInterleaved] = false
+        let file = try AVAudioFile(
+            forWriting: url,
+            settings: settings,
+            commonFormat: .pcmFormatFloat32,
+            interleaved: false
+        )
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frameCount))!
+        buffer.frameLength = AVAudioFrameCount(frameCount)
+        for ch in 0..<channels {
+            guard let ptr = buffer.floatChannelData?[ch] else { continue }
+            for i in 0..<frameCount { ptr[i] = 0 }
+            for idx in impulseFrames where idx >= 0 && idx < frameCount {
+                ptr[idx] = amplitude
+            }
+        }
+        try file.write(from: buffer)
+    }
+
+    /// Genera un archivo M4A HE-AAC (`aach`) real usando `afconvert` del sistema (Core Audio).
+    static func writeHEAACM4A(
+        to url: URL,
+        sampleRate: Double = 48_000,
+        channels: Int = 2,
+        frameCount: Int = 144_000,
+        frequency: Double = 440.0
+    ) throws {
+        let tempWAV = url.deletingLastPathComponent().appendingPathComponent("src-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: tempWAV) }
+        try writeWAV(to: tempWAV, sampleRate: sampleRate, channels: channels, frameCount: frameCount, frequency: frequency)
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/afconvert")
+        process.arguments = ["-f", "m4af", "-d", "aach", tempWAV.path, url.path]
+        let pipe = Pipe()
+        process.standardError = pipe
+        try process.run()
+        process.waitUntilExit()
+        if process.terminationStatus != 0 {
+            let errText = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            throw NSError(domain: "TestAudioFixtures", code: Int(process.terminationStatus), userInfo: [
+                NSLocalizedDescriptionKey: "afconvert HE-AAC falló: \(errText)"
+            ])
+        }
+    }
+
+    /// Genera un archivo Ogg Opus (`.opus`, RFC 7845) real codificando los paquetes Opus con Core Audio (`afconvert -f caff -d opus`)
+    /// y empaquetándolos en páginas Ogg válidas con CRC-32, secuencia consecutiva y marca EOS.
+    static func writeValidOpus(
+        to url: URL,
+        channels: Int = 2,
+        frameCount: Int = 240_000, // 5 s a 48 kHz
+        frequency: Double = 440.0,
+        packetsPerPage: Int = 4
+    ) throws {
+        let workDir = url.deletingLastPathComponent()
+        let tempWAV = workDir.appendingPathComponent("opus-src-\(UUID().uuidString).wav")
+        let tempCAF = workDir.appendingPathComponent("opus-src-\(UUID().uuidString).caf")
+        defer {
+            try? FileManager.default.removeItem(at: tempWAV)
+            try? FileManager.default.removeItem(at: tempCAF)
+        }
+
+        try writeWAV(to: tempWAV, sampleRate: 48_000, channels: channels, frameCount: frameCount, frequency: frequency, amplitude: 0.35)
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/afconvert")
+        process.arguments = ["-f", "caff", "-d", "opus", "-b", "96000", tempWAV.path, tempCAF.path]
+        let pipe = Pipe()
+        process.standardError = pipe
+        try process.run()
+        process.waitUntilExit()
+        if process.terminationStatus != 0 {
+            let errText = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            throw NSError(domain: "TestAudioFixtures", code: Int(process.terminationStatus), userInfo: [
+                NSLocalizedDescriptionKey: "afconvert CAF Opus falló: \(errText)"
+            ])
+        }
+
+        var audioFileID: AudioFileID?
+        let openStatus = AudioFileOpenURL(tempCAF as CFURL, .readPermission, 0, &audioFileID)
+        guard openStatus == noErr, let audioFileID else {
+            throw NSError(domain: "TestAudioFixtures", code: Int(openStatus), userInfo: [
+                NSLocalizedDescriptionKey: "No se pudo abrir CAF Opus temporal (\(openStatus))"
+            ])
+        }
+        defer { AudioFileClose(audioFileID) }
+
+        var packetTableInfo = AudioFilePacketTableInfo()
+        var ptiSize = UInt32(MemoryLayout<AudioFilePacketTableInfo>.size)
+        _ = AudioFileGetProperty(audioFileID, kAudioFilePropertyPacketTableInfo, &ptiSize, &packetTableInfo)
+
+        var totalPackets: UInt64 = 0
+        var countSize = UInt32(MemoryLayout<UInt64>.size)
+        _ = AudioFileGetProperty(audioFileID, kAudioFilePropertyAudioDataPacketCount, &countSize, &totalPackets)
+
+        var maxPacketSize: UInt32 = 4_096
+        var maxSizeProp = UInt32(MemoryLayout<UInt32>.size)
+        _ = AudioFileGetProperty(audioFileID, kAudioFilePropertyMaximumPacketSize, &maxSizeProp, &maxPacketSize)
+
+        let batchSize = 32
+        let readBuf = UnsafeMutableRawPointer.allocate(byteCount: Int(maxPacketSize) * batchSize, alignment: 8)
+        defer { readBuf.deallocate() }
+
+        var opusPackets: [Data] = []
+        opusPackets.reserveCapacity(Int(totalPackets))
+        var packetIndex: Int64 = 0
+        while packetIndex < Int64(totalPackets) {
+            var ioBytes = maxPacketSize * UInt32(batchSize)
+            var ioPackets = UInt32(batchSize)
+            var descs = Array(repeating: AudioStreamPacketDescription(), count: batchSize)
+            let readStatus = AudioFileReadPacketData(audioFileID, false, &ioBytes, &descs, packetIndex, &ioPackets, readBuf)
+            if readStatus != noErr || ioPackets == 0 {
+                break
+            }
+            for i in 0..<Int(ioPackets) {
+                let d = descs[i]
+                let ptr = readBuf.advanced(by: Int(d.mStartOffset))
+                opusPackets.append(Data(bytes: ptr, count: Int(d.mDataByteSize)))
+            }
+            packetIndex += Int64(ioPackets)
+        }
+
+        // Construir páginas Ogg Opus válidas (RFC 3533 / RFC 7845).
+        let crcTable: [UInt32] = {
+            var t = [UInt32](repeating: 0, count: 256)
+            for i in 0..<256 {
+                var r = UInt32(i) << 24
+                for _ in 0..<8 {
+                    r = (r & 0x8000_0000) != 0 ? ((r << 1) ^ 0x04C1_1DB7) : (r << 1)
+                }
+                t[i] = r
+            }
+            return t
+        }()
+
+        func makeOggPage(headerType: UInt8, granule: UInt64, serial: UInt32, seq: UInt32, packets: [Data]) -> Data {
+            var segTable: [UInt8] = []
+            var body = Data()
+            for pkt in packets {
+                var rem = pkt.count
+                while rem >= 255 {
+                    segTable.append(255)
+                    rem -= 255
+                }
+                segTable.append(UInt8(rem))
+                body.append(pkt)
+            }
+            var page = Data()
+            page.append(contentsOf: "OggS".utf8)
+            page.append(0)
+            page.append(headerType)
+            appendLE(&page, granule)
+            appendLE(&page, serial)
+            appendLE(&page, seq)
+            page.append(contentsOf: [0, 0, 0, 0])
+            page.append(UInt8(segTable.count))
+            page.append(contentsOf: segTable)
+            page.append(body)
+            var crc: UInt32 = 0
+            for byte in page {
+                crc = (crc << 8) ^ crcTable[Int(((crc >> 24) ^ UInt32(byte)) & 0xFF)]
+            }
+            var crcLE = crc.littleEndian
+            withUnsafeBytes(of: &crcLE) { page.replaceSubrange(22..<26, with: $0) }
+            return page
+        }
+
+        let serial: UInt32 = 0x5EC0_0001
+        let preSkip = UInt16(max(0, packetTableInfo.mPrimingFrames))
+
+        var opusHead = Data("OpusHead".utf8)
+        opusHead.append(1) // versión
+        opusHead.append(UInt8(channels))
+        appendLE(&opusHead, preSkip)
+        appendLE(&opusHead, UInt32(48_000))
+        appendLE(&opusHead, UInt16(0)) // output gain
+        opusHead.append(0)             // channel mapping family 0
+
+        var opusTags = Data("OpusTags".utf8)
+        let vendor = Data("SecuenciasCoreAudioTest".utf8)
+        appendLE(&opusTags, UInt32(vendor.count))
+        opusTags.append(vendor)
+        appendLE(&opusTags, UInt32(0)) // sin comentarios
+
+        var ogg = Data()
+        ogg.append(makeOggPage(headerType: 0x02, granule: 0, serial: serial, seq: 0, packets: [opusHead]))
+        ogg.append(makeOggPage(headerType: 0x00, granule: 0, serial: serial, seq: 1, packets: [opusTags]))
+
+        let finalGranule = UInt64(max(0, packetTableInfo.mNumberValidFrames) + Int64(preSkip))
+        var seq: UInt32 = 2
+        var granule: UInt64 = 0
+        var cursor = 0
+        let safePerPage = max(1, packetsPerPage)
+        while cursor < opusPackets.count {
+            let end = min(cursor + safePerPage, opusPackets.count)
+            let slice = Array(opusPackets[cursor..<end])
+            let isLast = (end == opusPackets.count)
+            granule += UInt64(slice.count * 960) // 20 ms a 48 kHz
+            let pageGranule = isLast ? finalGranule : granule
+            ogg.append(
+                makeOggPage(
+                    headerType: isLast ? 0x04 : 0x00,
+                    granule: pageGranule,
+                    serial: serial,
+                    seq: seq,
+                    packets: slice
+                )
+            )
+            seq += 1
+            cursor = end
+        }
+
+        try ogg.write(to: url)
+    }
+
+    /// Genera bytes pseudoaleatorios deterministas a partir de una semilla fija (SplitMix64).
+    static func deterministicRandomBytes(count: Int, seed: UInt64) -> [UInt8] {
+        var state = seed
+        var bytes = [UInt8](repeating: 0, count: count)
+        var i = 0
+        while i < count {
+            state &+= 0x9E37_79B9_7F4A_7C15
+            var z = state
+            z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+            z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+            z = z ^ (z >> 31)
+            for shift in stride(from: 0, to: 64, by: 8) where i < count {
+                bytes[i] = UInt8((z >> shift) & 0xFF)
+                i += 1
+            }
+        }
+        return bytes
+    }
+
     private static func appendLE<T: FixedWidthInteger>(_ data: inout Data, _ value: T) {
         var little = value.littleEndian
         withUnsafeBytes(of: &little) { data.append(contentsOf: $0) }

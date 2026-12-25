@@ -126,6 +126,34 @@ struct StreamingAudioDecoder: Sendable {
             ? coreAudioFileLengthFrames
             : nil
 
+        // Consultar qué priming y remainder reconoce realmente Core Audio en `AudioFilePacketTableInfo`.
+        // Esto permite saber si Core Audio ya recorta el retardo/relleno LAME en MP3 (para no recortar dos veces)
+        // y conocer el priming/remainder real en M4A HE-AAC (expresado en la frecuencia base a la mitad).
+        let packetTableInfo = queryPacketTableInfo(extFile: extFile)
+
+        // Calcular recorte adicional necesario para MP3 con etiqueta LAME/Lavc:
+        // Core Audio siempre descuenta internamente las 529 muestras del decodificador MP3 y, cuando
+        // reconoce la etiqueta LAME, puebla `PacketTableInfo` y recorta `mPrimingFrames` / `mRemainderFrames`.
+        // Cuando no la reconoce (p. ej. mono con Lavc, Lavf o ciertas banderas Xing/Info), `PacketTableInfo`
+        // no trae esos valores y la pista quedaría `encoderDelay` muestras tarde. Solo recortamos la diferencia
+        // que falte; si el MP3 no tiene etiqueta LAME/Lavc, no se inventa ningún recorte.
+        var leadingTrimFramesAt48k: Int64 = 0
+        var trailingTrimFramesAt48k: Int64 = 0
+        if sourceFormat == .mp3,
+           let declaredDelay = expectation.mp3DeclaredEncoderDelay,
+           let declaredPadding = expectation.mp3DeclaredEncoderPadding {
+            let sourceRate = expectation.expectedSourceSampleRate ?? fileASBD.mSampleRate
+            if sourceRate > 0 {
+                let coreAudioPriming = max(0, Int(packetTableInfo?.mPrimingFrames ?? 0))
+                let coreAudioRemainder = max(0, Int(packetTableInfo?.mRemainderFrames ?? 0))
+                let extraLeadingSource = max(0, declaredDelay - coreAudioPriming)
+                let extraTrailingSource = max(0, declaredPadding - coreAudioRemainder)
+                let ratio = LibraryAudioFormat.sampleRate / sourceRate
+                leadingTrimFramesAt48k = Int64((Double(extraLeadingSource) * ratio).rounded())
+                trailingTrimFramesAt48k = Int64((Double(extraTrailingSource) * ratio).rounded())
+            }
+        }
+
         let outputChannels = sourceChannels
         let bytesPerFrame = UInt32(outputChannels * MemoryLayout<Float>.size)
 
@@ -163,6 +191,88 @@ struct StreamingAudioDecoder: Sendable {
 
         let bufferByteSize = UInt32(sampleCapacity * MemoryLayout<Float>.size)
         var totalFrames: Int64 = 0
+        var remainingLeadingTrim = leadingTrimFramesAt48k
+
+        // Buffer circular pequeño en streaming para retener únicamente las `trailingTrimFramesAt48k`
+        // muestras finales de relleno MP3 y descartarlas al llegar a EOF sin cargar el archivo en RAM.
+        let holdbackCapacityFrames = Int(max(0, trailingTrimFramesAt48k))
+        var holdbackSamples = [Float](repeating: 0, count: holdbackCapacityFrames * outputChannels)
+        var holdbackHeadFrame = 0
+        var holdbackCountFrames = 0
+
+        func emitFrames(from pointer: UnsafePointer<Float>, count frameCount: Int) throws {
+            guard frameCount > 0 else { return }
+            if holdbackCapacityFrames == 0 {
+                let slice = UnsafeBufferPointer(start: pointer, count: frameCount * outputChannels)
+                try writer.write(samples: slice, frameCount: frameCount)
+                totalFrames += Int64(frameCount)
+                return
+            }
+
+            let totalAvailable = holdbackCountFrames + frameCount
+            if totalAvailable <= holdbackCapacityFrames {
+                // Todo el bloque cabe en la cola de retención final.
+                appendToHoldback(from: pointer, frameCount: frameCount)
+                return
+            }
+
+            let framesToFlush = totalAvailable - holdbackCapacityFrames
+            let flushFromHoldback = min(framesToFlush, holdbackCountFrames)
+            if flushFromHoldback > 0 {
+                try flushHoldback(frameCount: flushFromHoldback)
+            }
+
+            let flushFromIncoming = framesToFlush - flushFromHoldback
+            if flushFromIncoming > 0 {
+                let slice = UnsafeBufferPointer(start: pointer, count: flushFromIncoming * outputChannels)
+                try writer.write(samples: slice, frameCount: flushFromIncoming)
+                totalFrames += Int64(flushFromIncoming)
+            }
+
+            let keepFromIncoming = frameCount - flushFromIncoming
+            if keepFromIncoming > 0 {
+                let tailPtr = pointer.advanced(by: flushFromIncoming * outputChannels)
+                appendToHoldback(from: tailPtr, frameCount: keepFromIncoming)
+            }
+        }
+
+        func appendToHoldback(from pointer: UnsafePointer<Float>, frameCount: Int) {
+            var srcOffsetFrames = 0
+            var remainingFrames = frameCount
+            while remainingFrames > 0 {
+                let tailFrame = (holdbackHeadFrame + holdbackCountFrames) % holdbackCapacityFrames
+                let contiguousSpace = holdbackCapacityFrames - tailFrame
+                let copyFrames = min(remainingFrames, contiguousSpace)
+                holdbackSamples.withUnsafeMutableBufferPointer { dst in
+                    guard let dstBase = dst.baseAddress else { return }
+                    let dstPtr = dstBase.advanced(by: tailFrame * outputChannels)
+                    let srcPtr = pointer.advanced(by: srcOffsetFrames * outputChannels)
+                    dstPtr.update(from: srcPtr, count: copyFrames * outputChannels)
+                }
+                holdbackCountFrames += copyFrames
+                srcOffsetFrames += copyFrames
+                remainingFrames -= copyFrames
+            }
+        }
+
+        func flushHoldback(frameCount: Int) throws {
+            var remainingFrames = frameCount
+            while remainingFrames > 0 {
+                let contiguousFrames = min(remainingFrames, holdbackCapacityFrames - holdbackHeadFrame)
+                try holdbackSamples.withUnsafeBufferPointer { src in
+                    guard let srcBase = src.baseAddress else { return }
+                    let slice = UnsafeBufferPointer(
+                        start: srcBase.advanced(by: holdbackHeadFrame * outputChannels),
+                        count: contiguousFrames * outputChannels
+                    )
+                    try writer.write(samples: slice, frameCount: contiguousFrames)
+                }
+                totalFrames += Int64(contiguousFrames)
+                holdbackHeadFrame = (holdbackHeadFrame + contiguousFrames) % holdbackCapacityFrames
+                holdbackCountFrames -= contiguousFrames
+                remainingFrames -= contiguousFrames
+            }
+        }
 
         while true {
             try checkCancellation?()
@@ -192,9 +302,16 @@ struct StreamingAudioDecoder: Sendable {
             }
 
             let framesRead = Int(ioFrames)
-            let sampleSlice = UnsafeBufferPointer(start: buffer, count: framesRead * outputChannels)
-            try writer.write(samples: sampleSlice, frameCount: framesRead)
-            totalFrames += Int64(framesRead)
+            if remainingLeadingTrim >= Int64(framesRead) {
+                remainingLeadingTrim -= Int64(framesRead)
+                continue
+            }
+
+            let skipFrames = Int(remainingLeadingTrim)
+            remainingLeadingTrim = 0
+            let effectiveFrames = framesRead - skipFrames
+            let startPtr = UnsafePointer(buffer).advanced(by: skipFrames * outputChannels)
+            try emitFrames(from: startPtr, count: effectiveFrames)
         }
 
         guard totalFrames > 0 else {
@@ -206,26 +323,57 @@ struct StreamingAudioDecoder: Sendable {
             decodedFramesAt48k: totalFrames,
             fileName: fileName,
             sourceFormat: sourceFormat,
-            fileSampleRate: fileASBD.mSampleRate,
+            fileASBD: fileASBD,
             expectation: expectation,
-            coreAudioFileLengthFrames: declaredCoreAudioFrames
+            coreAudioFileLengthFrames: declaredCoreAudioFrames,
+            packetTableInfo: packetTableInfo
         )
 
         try writer.finalize()
         return DecodedTrackResult(channelCount: outputChannels, frameCount: totalFrames)
     }
 
+    private func queryPacketTableInfo(extFile: ExtAudioFileRef) -> AudioFilePacketTableInfo? {
+        var audioFileID: AudioFileID?
+        var audioFileIDSize = UInt32(MemoryLayout<AudioFileID?>.size)
+        let idStatus = ExtAudioFileGetProperty(
+            extFile,
+            kExtAudioFileProperty_AudioFile,
+            &audioFileIDSize,
+            &audioFileID
+        )
+        guard idStatus == noErr, let audioFileID else {
+            return nil
+        }
+
+        var packetTableInfo = AudioFilePacketTableInfo()
+        var infoSize = UInt32(MemoryLayout<AudioFilePacketTableInfo>.size)
+        let infoStatus = AudioFileGetProperty(
+            audioFileID,
+            kAudioFilePropertyPacketTableInfo,
+            &infoSize,
+            &packetTableInfo
+        )
+        guard infoStatus == noErr else {
+            return nil
+        }
+        return packetTableInfo
+    }
+
     private func validateDecodedLength(
         decodedFramesAt48k: Int64,
         fileName: String,
         sourceFormat: AudioFileFormat,
-        fileSampleRate: Double,
+        fileASBD: AudioStreamBasicDescription,
         expectation: PreDecodeAudioExpectation,
-        coreAudioFileLengthFrames: Int64?
+        coreAudioFileLengthFrames: Int64?,
+        packetTableInfo: AudioFilePacketTableInfo?
     ) throws {
         guard !expectation.isStreamingUnknownLength else {
             return
         }
+
+        let fileSampleRate = fileASBD.mSampleRate
 
         if let expectedSourceFrames = expectation.expectedSourceFrames, expectedSourceFrames > 0 {
             let sourceRate = expectation.expectedSourceSampleRate ?? fileSampleRate
@@ -242,7 +390,13 @@ struct StreamingAudioDecoder: Sendable {
 
         if let expectedDurationSeconds = expectation.expectedDurationSeconds, expectedDurationSeconds > 0 {
             let expectedAt48k = Int64((expectedDurationSeconds * LibraryAudioFormat.sampleRate).rounded())
-            if expectedAt48k - decodedFramesAt48k > expectation.frameToleranceAt48k {
+            let durationTolerance = effectiveDurationToleranceAt48k(
+                sourceFormat: sourceFormat,
+                fileASBD: fileASBD,
+                expectation: expectation,
+                packetTableInfo: packetTableInfo
+            )
+            if expectedAt48k - decodedFramesAt48k > durationTolerance {
                 throw SequenceCoreError.corruptOrUnreadableAudioFile(
                     fileName: fileName,
                     detail: "el archivo está dañado o incompleto: su duración declarada equivale a aproximadamente \(expectedAt48k) muestras a 48 kHz pero solo se decodificaron \(decodedFramesAt48k)"
@@ -263,6 +417,63 @@ struct StreamingAudioDecoder: Sendable {
                 )
             }
         }
+    }
+
+    /// Calcula la tolerancia exacta para comparar `mvhd` contra las muestras decodificadas en M4A.
+    /// En HE-AAC (`aach` / `aacp`), el núcleo AAC y el reloj del contenedor (`mvhd` y `PacketTableInfo`)
+    /// operan a la mitad de la frecuencia real de salida (p. ej. 24 kHz para 48 kHz o 22.05 kHz para 44.1 kHz),
+    /// por lo que el `priming` + `remainder` incluido en `mvhd` equivale al doble de tiempo (hasta ~160–220 ms).
+    /// Acotamos la tolerancia exactamente a ese priming+remainder (tope de seguridad de 8192 muestras núcleo)
+    /// para aceptar HE-AAC sanos sin debilitar la detección de M4A truncados o dañados.
+    private func effectiveDurationToleranceAt48k(
+        sourceFormat: AudioFileFormat,
+        fileASBD: AudioStreamBasicDescription,
+        expectation: PreDecodeAudioExpectation,
+        packetTableInfo: AudioFilePacketTableInfo?
+    ) -> Int64 {
+        let baseTolerance = expectation.frameToleranceAt48k
+        guard sourceFormat == .m4a, fileASBD.mSampleRate > 0 else {
+            return baseTolerance
+        }
+
+        let halfRateMVHD: Bool
+        if let ts = expectation.m4aContainerTimescale, ts > 0 {
+            let ratio = fileASBD.mSampleRate / Double(ts)
+            halfRateMVHD = abs(ratio - 2.0) < 0.05
+        } else {
+            halfRateMVHD = false
+        }
+
+        let isHEAAC = (fileASBD.mFormatID == kAudioFormatMPEG4AAC_HE)
+            || (fileASBD.mFormatID == kAudioFormatMPEG4AAC_HE_V2)
+            || (fileASBD.mFramesPerPacket == 2_048)
+            || halfRateMVHD
+
+        guard isHEAAC else {
+            return baseTolerance
+        }
+
+        let coreSampleRate: Double
+        if halfRateMVHD, let ts = expectation.m4aContainerTimescale, ts > 0 {
+            coreSampleRate = Double(ts)
+        } else {
+            coreSampleRate = fileASBD.mSampleRate / 2.0
+        }
+        guard coreSampleRate > 0 else {
+            return baseTolerance
+        }
+
+        if let pti = packetTableInfo {
+            let priming = max(0, Int64(pti.mPrimingFrames))
+            let remainder = max(0, Int64(pti.mRemainderFrames))
+            let declaredOverheadCore = min(priming + remainder, 8_192)
+            let overheadAt48k = Int64(ceil(Double(declaredOverheadCore) * LibraryAudioFormat.sampleRate / coreSampleRate))
+            return max(baseTolerance, overheadAt48k + 1_024)
+        }
+
+        // Si un HE-AAC válido no trae `PacketTableInfo`, contemplar hasta 4096 muestras núcleo de priming+remainder.
+        let fallbackOverheadAt48k = Int64(ceil(4_096.0 * LibraryAudioFormat.sampleRate / coreSampleRate))
+        return max(baseTolerance, fallbackOverheadAt48k + 1_024)
     }
 
     private func mapReadError(
