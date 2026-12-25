@@ -30,6 +30,8 @@
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
     <string>Secuencias usa la red local únicamente cuando enciendes el Control remoto para que un iPad o teléfono en el mismo Wi-Fi controle la reproducción y el volumen de buses sin internet.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Secuencias usa el micrófono únicamente cuando pulsas Grabar para crear indicaciones personalizadas o reemplazar voces de indicaciones.</string>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
     <key>NSSupportsAutomaticGraphicsSwitching</key>

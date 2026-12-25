@@ -2,7 +2,33 @@
 
 Aplicación nativa para reproducción en vivo de secuencias multipista en macOS, con núcleo multiplataforma (`SequenceCore`) preparado para macOS 14+ y iPadOS 17+, sin dependencias externas ni conexión a internet.
 
-## Estado actual: Entrega 3B, Parte 1 (Salidas por pista y consola vertical por instrumento)
+## Estado actual: Entrega 3C (Indicaciones, conteos y pulso)
+
+Sobre la consola vertical por instrumento y salidas por pista de la Entrega 3B, Secuencias añade **indicaciones musicales propias y universales, conteos alineados al pulso del click y generación atómica de la pista «Indicaciones»** sin tocar el callback en C ni cortar jamás la música en vivo:
+
+- **Indicaciones y conteos (`CueModels`, `CueStore`, `CueSchedulePlanner`, `CueEditorSheet`)**:
+  - Alta en la posición actual (detenida o sonando, fuera del Modo en vivo), más mover, copiar, duplicar, editar y borrar sobre la forma de onda con **deshacer / rehacer**. En **Modo en vivo** toda edición de indicaciones queda bloqueada con explicación.
+  - Lista base de **22 indicaciones universales** (*Intro, Verso, Precoro, Coro, Puente, Instrumental, Solo, Interludio, Vamp, Acapella, Final, Repetir, Última vez, Otra vez, Entra batería, Sale batería, Entra banda, Solo voces, Suave, Sube, Corte, Todos*), **conteos del 1 al 8** según el compás de la canción (1 o 2 compases, solos o tras la indicación, p. ej. *«Coro, 2, 3, 4»*) y **textos propios reutilizables** entre canciones.
+  - Cada indicación guarda por separado su `id`, punto musical objetivo (`targetFrame`), anticipación (`leadIn`, 1 compás por defecto, ajustable) y conteo (`countIn`), desacoplados del audio para futuras repeticiones y saltos.
+  - Avisa cuando una indicación o conteo no cabe antes de la muestra 0 (ofreciendo menor anticipación sin recortar la voz en silencio) y cuando dos voces se enciman contando su duración real.
+- **Detección de pulso (`ClickPulseDetector`, `BeatTimelineResolver`, `PulseSetupSheet`)**:
+  - Analiza la pista de Click fuera del hilo principal sin suponer tempo constante: soporta cambios de tempo, golpes faltantes y clicks con **subdivisiones alternando dos tonos** (p. ej. golpes cada 416.67 ms: propone 72 BPM en corcheas o 144 BPM y deja elegir cuál golpe es tiempo y cuál subdivisión).
+  - Nunca adivina el tiempo **«1»** del compás sin confirmación del usuario y permite añadir varios marcadores **«1»** si cambia el compás. Si no hay click o la detección no es confiable, ofrece tempo y primer pulso a mano; el ajuste al pulso se puede apagar.
+- **Voces universales y personalizadas (`UniversalCuePack`, `CueAudioIO`, `CueVoiceRecorder`, `VoiceManagerSheet`)**:
+  - Usa los 30 audios definitivos en `App/Resources/Indicaciones/` (WAV mono 48 kHz 16-bit + `indicaciones.json`). El script `App/Packaging/build_release_app.sh` valida todos los archivos del índice y los copia dentro de `Secuencias.app`.
+  - Detecta automáticamente por versión y suma SHA-256 cuando los audios universales cambian sin tocar código, regenerando las pistas desactualizadas al estar detenido y fuera del Modo en vivo mientras la anterior sigue sirviendo.
+  - Permite grabar (pidiendo permiso de micrófono solo al pulsar Grabar, eligiendo entrada, convirtiendo sin cambiar la frecuencia del dispositivo en un tap fuera de `@MainActor` y escuchando solo por la salida de Indicaciones mediante un callback de render no aislado con bandera atómica de finalización tras sonar el último bloque, bloqueado mientras suena música) o importar voces propias, recortar silencio, nivelar sin saturar y ajustar `golpe_ms`.
+  - Protege `Cues/<id>.json` (con `schemaVersion`) y `Voices/library.json` ante corrupción/truncado/archivo vacío (conservando copia con fecha en `migration-backups/` sin sobrescribir copias previas ni borrar WAVs y avisando), ante versiones futuras del esquema (solo lectura con aviso mientras la música sigue cargando) y ante errores temporales de lectura (sin tratarlos como vacíos ni sobrescribir).
+  - Cualquier voz universal (incluidos los números 1–8) puede reemplazarse por una grabación propia y restaurarse sin recolocar indicaciones. Las personalizadas sin audio quedan como **«Falta grabar»** (se ven en pantalla, no suenan y avisan antes de entrar al Modo en vivo sin impedirlo).
+- **Pista de indicaciones y canal en consola (`CueTrackRenderer`, `CueTrackSupport`, `LiveMixerView`)**:
+  - Al guardar genera fuera del hilo principal y con escritura atómica (`temp` + `fsync` + `rename`) la pista mono PCM Float32 de 48 kHz del largo de la canción (`Cues/<songID>/indicaciones.wav`), reproducida por el motor como una pista más sin modificar pistas importadas ni mezclar en el callback C.
+  - Editar mientras suena guarda al momento, muestra **«Se oirá al detener y volver a reproducir»** sin cortar la música y aplica la pista nueva automáticamente al detener. En Modo en vivo nunca se regenera nada: al cambiar a la siguiente canción se usa la precargada tal como está aunque su pista de indicaciones haya quedado vieja; fuera del Modo en vivo se regenera antes de cargar.
+  - Canal **«Indicaciones»** en la consola con salida propia (hereda por defecto la de la pista de Guía de esa canción o la predeterminada de Guía), cuenta como guía para el fade y se silencia aparte de la guía original. El fader **MAESTRO** queda fijado a la derecha fuera del desplazamiento horizontal de las pistas.
+- **Pantalla en vivo y barras fijas (`WaveformTimelineView`, `LiveLayoutMetrics`)**:
+  - Marcadores con nombre escalonados y acotados con puntos suspensivos sobre la forma de onda (sin taparse entre sí, con nombre completo en `help`) e indicación actual (26–30 pt) y siguiente con cuenta regresiva (20–24 pt) en Modo en vivo entre TRANSCURRIDO y RESTANTE sin aumentar la altura total.
+  - `LiveLayoutMetrics` reserva altura para barras de desplazamiento horizontales fijas (`NSScroller.Style.legacy` con ratón conectado), verificada con 17 canales (incluyendo «Indicaciones») y maestro fijo visible por completo a `1440 × 790` y `1120 × 700`, con 2 avisos y sin avisos.
+
+## Base de la Entrega 3B, Parte 1 (Salidas por pista y consola vertical por instrumento)
 
 Sobre el núcleo `Packages/SequenceCore` y la app macOS en `App/`, Secuencias reemplaza la mezcla por buses por una **consola vertical por instrumento** y **salidas asignables directamente en cada pista**, sin cortes de audio en vivo:
 

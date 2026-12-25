@@ -290,7 +290,8 @@ public final class RoutingStore: @unchecked Sendable {
                 deviceUID: device.uid,
                 outputChannelCount: device.outputChannelCount
             )
-            let validTrackIDs = Set(song.tracks.map(\.id))
+            var validTrackIDs = Set(song.tracks.map(\.id))
+            validTrackIDs.insert(CueTrackSupport.trackID(forSongID: song.id))
             for trackID in trackIDs where validTrackIDs.contains(trackID) {
                 resolved[trackID] = assignment
             }
@@ -487,6 +488,23 @@ public final class RoutingStore: @unchecked Sendable {
 
     // MARK: - Internos
 
+    /// Resuelve la salida efectiva del canal «Indicaciones» de una canción en `device` (D4):
+    /// 1) Salida propia guardada explícitamente para «Indicaciones» en esta canción y dispositivo.
+    /// 2) Si no tiene salida propia, hereda la salida de la pista de Guía de esa canción si existe.
+    /// 3) Si tampoco hay pista de Guía, usa la salida predeterminada de Guía (plantilla o `DefaultRoutingFactory`).
+    public func resolvedCueTrackRoute(
+        for song: Song,
+        device: AudioOutputDeviceInfo
+    ) -> OutputChannelAssignment {
+        lock.withLock {
+            resolvedCueTrackRouteLocked(
+                for: song,
+                deviceUID: device.uid,
+                outputChannelCount: device.outputChannelCount
+            )
+        }
+    }
+
     private func resolvedRoutesLocked(
         for song: Song,
         deviceUID: String,
@@ -494,10 +512,12 @@ public final class RoutingStore: @unchecked Sendable {
     ) -> [UUID: OutputChannelAssignment] {
         let savedByTrackID = songRoutesByDeviceUID[deviceUID]?[song.id.uuidString]
         let template = devicesByUID[deviceUID]?.templateByCategory
+        let cueTrackID = CueTrackSupport.trackID(forSongID: song.id)
         var result: [UUID: OutputChannelAssignment] = [:]
         result.reserveCapacity(song.tracks.count)
 
-        for track in song.tracks {
+        // Primera pasada: resolver todas las pistas importadas.
+        for track in song.tracks where track.id != cueTrackID {
             if let explicit = savedByTrackID?[track.id.uuidString] {
                 result[track.id] = explicit
             } else if let fromTemplate = template?[track.category] {
@@ -509,7 +529,57 @@ public final class RoutingStore: @unchecked Sendable {
                 )
             }
         }
+
+        // Segunda pasada: resolver el canal «Indicaciones» si está presente en `song.tracks` (D4).
+        if song.tracks.contains(where: { $0.id == cueTrackID }) {
+            if let explicit = savedByTrackID?[cueTrackID.uuidString] {
+                result[cueTrackID] = explicit
+            } else if let importedGuide = song.tracks.first(where: { $0.id != cueTrackID && $0.category == .guide }),
+                      let guideRoute = result[importedGuide.id] {
+                result[cueTrackID] = guideRoute
+            } else if let fromTemplate = template?[.guide] {
+                result[cueTrackID] = fromTemplate
+            } else {
+                result[cueTrackID] = DefaultRoutingFactory.defaultAssignment(
+                    for: TrackCategory.guide,
+                    outputChannelCount: outputChannelCount
+                )
+            }
+        }
         return result
+    }
+
+    private func resolvedCueTrackRouteLocked(
+        for song: Song,
+        deviceUID: String,
+        outputChannelCount: Int
+    ) -> OutputChannelAssignment {
+        let savedByTrackID = songRoutesByDeviceUID[deviceUID]?[song.id.uuidString]
+        let template = devicesByUID[deviceUID]?.templateByCategory
+        let cueTrackID = CueTrackSupport.trackID(forSongID: song.id)
+
+        if let explicit = savedByTrackID?[cueTrackID.uuidString] {
+            return explicit
+        }
+        if let importedGuide = song.tracks.first(where: { $0.id != cueTrackID && $0.category == .guide }) {
+            if let explicitGuide = savedByTrackID?[importedGuide.id.uuidString] {
+                return explicitGuide
+            }
+            if let fromTemplate = template?[.guide] {
+                return fromTemplate
+            }
+            return DefaultRoutingFactory.defaultAssignment(
+                for: TrackCategory.guide,
+                outputChannelCount: outputChannelCount
+            )
+        }
+        if let fromTemplate = template?[.guide] {
+            return fromTemplate
+        }
+        return DefaultRoutingFactory.defaultAssignment(
+            for: TrackCategory.guide,
+            outputChannelCount: outputChannelCount
+        )
     }
 
     private func saveSongRoutesLocked(

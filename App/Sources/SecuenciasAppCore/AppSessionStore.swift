@@ -21,6 +21,9 @@ public struct OperationalAlert: Identifiable, Equatable, Sendable {
         case diskReadError
         case loadSongError
         case importError
+        case cuePendingReload
+        case cueWarning
+        case cueRenderError
         case generalError
     }
 
@@ -147,6 +150,28 @@ public final class AppSessionStore {
     public var pendingSetlistDeletion: SetlistDeleteConfirmation?
     public var pendingSongDeletion: Song?
 
+    // Indicaciones, conteos, pulso y voces (Entrega 3C)
+    public internal(set) var universalCuePack: UniversalCuePack?
+    public internal(set) var activeCueDocument: SongCueDocument?
+    public internal(set) var activeCuePlan: CueRenderPlan?
+    public internal(set) var voiceLibrary: CueVoiceLibrary
+    public internal(set) var isRenderingCueTrack = false
+    public internal(set) var isAnalyzingClickPulse = false
+    public internal(set) var hasPendingCueReloadOnStop = false
+    public internal(set) var copiedCueEvent: CueEvent?
+    public var selectedCueID: UUID?
+    public var editingCueEvent: CueEvent?
+    public var isAddingNewCuePresented = false
+    public var isPulseSetupSheetPresented = false
+    public var isVoiceManagerSheetPresented = false
+    public var pendingLiveModeMissingRecordings: [(songTitle: String, phraseNames: [String])]?
+    public let cueVoiceRecorder = CueVoiceRecorder()
+
+    internal var cueUndoStack: [[CueEvent]] = []
+    internal var cueRedoStack: [[CueEvent]] = []
+    internal var cueRenderTask: Task<Void, Never>?
+    internal var cueRenderQueued = false
+
     // Control remoto en red local (R6 — apagado de forma predeterminada)
     public private(set) var remoteStatus: RemoteServerStatusSnapshot = .stopped
     public private(set) var isStartingOrStoppingRemote = false
@@ -220,7 +245,8 @@ public final class AppSessionStore {
         engine: AudioEngine,
         simulatedBackend: SimulatedAudioOutputBackend? = nil,
         enableSimulatedRealtimeClock: Bool = true,
-        switchConfirmationTimeoutSeconds: TimeInterval = 5.0
+        switchConfirmationTimeoutSeconds: TimeInterval = 5.0,
+        universalCuePackDirectoryURL: URL? = nil
     ) {
         self.launchConfiguration = launchConfiguration
         self.workspace = workspace
@@ -229,6 +255,12 @@ public final class AppSessionStore {
         self.simulatedBackend = simulatedBackend
         self.enableSimulatedRealtimeClock = enableSimulatedRealtimeClock
         self.switchConfirmationTimeoutSeconds = switchConfirmationTimeoutSeconds
+        self.voiceLibrary = workspace.cues.currentVoiceLibrary()
+        if let dirURL = universalCuePackDirectoryURL ?? UniversalCuePack.defaultResourceDirectoryURL() {
+            self.universalCuePack = try? UniversalCuePack.load(from: dirURL)
+        } else {
+            self.universalCuePack = nil
+        }
         if let simulatedBackend, enableSimulatedRealtimeClock {
             self.simulatedClockDriver = SimulatedAudioClockDriver(backend: simulatedBackend)
         } else {
@@ -386,6 +418,10 @@ public final class AppSessionStore {
         pendingSwitchExpiryTask = nil
         waveformTask?.cancel()
         waveformTask = nil
+        cueRenderTask?.cancel()
+        cueRenderTask = nil
+        cueVoiceRecorder.stopPreview()
+        _ = cueVoiceRecorder.stopRecording()
 
         // Aplicar y guardar en disco cualquier cambio de volumen pendiente antes de cerrar (Punto 1).
         flushPendingMixerChangesSync()
@@ -432,7 +468,13 @@ public final class AppSessionStore {
             let pendingTracks = dirtyTrackVolumes
             dirtyTrackVolumes.removeAll()
             for (trackID, entry) in pendingTracks {
-                if let updated = try? workspace.library.updateTrackMix(
+                if trackID == CueTrackSupport.trackID(forSongID: entry.songID) {
+                    if let updatedDoc = try? workspace.cues.updateMixState(for: entry.songID, volume: entry.volume) {
+                        if currentSong?.id == entry.songID {
+                            activeCueDocument = updatedDoc
+                        }
+                    }
+                } else if let updated = try? workspace.library.updateTrackMix(
                     songID: entry.songID,
                     trackID: trackID,
                     volume: entry.volume
@@ -452,7 +494,13 @@ public final class AppSessionStore {
             let pendingGains = dirtyTrackGains
             dirtyTrackGains.removeAll()
             for (trackID, entry) in pendingGains {
-                if let updated = try? workspace.library.updateTrackMix(
+                if trackID == CueTrackSupport.trackID(forSongID: entry.songID) {
+                    if let updatedDoc = try? workspace.cues.updateMixState(for: entry.songID, gainDB: entry.gainDB) {
+                        if currentSong?.id == entry.songID {
+                            activeCueDocument = updatedDoc
+                        }
+                    }
+                } else if let updated = try? workspace.library.updateTrackMix(
                     songID: entry.songID,
                     trackID: trackID,
                     gainDB: entry.gainDB
@@ -677,6 +725,15 @@ public final class AppSessionStore {
                 failedTrackNames.formUnion(incomingFailed)
             }
         }
+
+        // D3: Cuando termina la rampa de detención y el motor queda detenido, aplicar la pista nueva de indicaciones.
+        if hasPendingCueReloadOnStop,
+           !isLiveModeActive,
+           !pendingPlaybackStart,
+           !isBusyLoadingSong,
+           result.snapshot.transportState == .stopped {
+            await applyPendingCueTrackReloadIfNeeded()
+        }
     }
 
     private static func hasOperationalDiagnosticsChange(
@@ -811,12 +868,14 @@ public final class AppSessionStore {
                nextItem.songID == nextSongID {
                 currentSetlistItemID = nextItem.id
                 loadWaveformForCurrentSong()
+                syncCueStateForCurrentSong(resetUndo: true)
                 Task { @MainActor [weak self] in
                     await self?.preloadUpcomingSongForCurrentItem()
                     await self?.refreshEnginePoll()
                 }
             } else {
                 Task { @MainActor [weak self] in
+                    await self?.applyPendingCueTrackReloadIfNeeded()
                     await self?.refreshEnginePoll()
                 }
             }
@@ -883,12 +942,31 @@ public final class AppSessionStore {
             pendingTemplateConflicts = nil
             isConfirmingRecommendedRoutes = false
             selectedTrackIDs.removeAll()
+            editingCueEvent = nil
+            isAddingNewCuePresented = false
+            isPulseSetupSheetPresented = false
+            isVoiceManagerSheetPresented = false
+            pendingLiveModeMissingRecordings = nil
+            cueVoiceRecorder.stopPreview()
+            _ = cueVoiceRecorder.stopRecording()
         }
         await engineController.setLiveMode(enabled)
         await refreshEnginePoll()
+        if !enabled {
+            // Al salir de Modo en vivo estando detenidos, regenerar si la pista estaba vieja o pendiente (C2, D3).
+            await applyPendingCueTrackReloadIfNeeded()
+            await regenerateCurrentCueTrackIfStaleWhenStopped()
+        }
     }
 
     public func toggleLiveMode() async {
+        if !isLiveModeActive {
+            let report = missingRecordingsInActiveSetlist()
+            if !report.isEmpty {
+                pendingLiveModeMissingRecordings = report
+                return
+            }
+        }
         await setLiveMode(!isLiveModeActive)
     }
 
@@ -987,6 +1065,7 @@ public final class AppSessionStore {
         remotePendingSongSwitches.removeAll()
         await engineController.stop(immediate: false)
         await refreshEnginePoll()
+        await applyPendingCueTrackReloadIfNeeded()
     }
 
     public func returnToStart() async {
@@ -995,6 +1074,7 @@ public final class AppSessionStore {
         clearPendingSongSwitch()
         await engineController.returnToStart(keepPlaying: false)
         await refreshEnginePoll()
+        await applyPendingCueTrackReloadIfNeeded()
     }
 
     public func seek(toFrame frame: Int64) async {
@@ -1164,14 +1244,30 @@ public final class AppSessionStore {
             && (nextSetlistItem?.id == itemID)
             && (snapshot.preloadedNextSongID == targetSong.id)
             && (snapshot.activeSongID != nil)
+            && (isLiveModeActive || !isCueTrackStale(for: targetSong))
 
         do {
+            // Si la pista de indicaciones quedó vieja (p. ej. cambio de audios universales) y estamos fuera de Modo en vivo,
+            // regenerarla antes de cargar (C2), salvo que el documento de indicaciones esté en solo lectura.
+            if !isLiveModeActive
+                && !workspace.cues.isSongCueReadOnly(for: targetSong.id)
+                && isCueTrackStale(for: targetSong) {
+                let doc = workspace.cues.document(for: targetSong.id)
+                _ = try? await CueTrackRenderer.renderTrackAsync(
+                    for: targetSong,
+                    document: doc,
+                    cueStore: workspace.cues,
+                    universalPack: universalCuePack
+                )
+            }
+
+            let playbackSong = workspace.playbackSong(for: targetSong)
             if canPromotePreloaded {
                 try await engineController.activatePreloadedNextSong()
                 await engineController.setActiveSongTransitionMode(item.transitionMode)
             } else {
                 try await engineController.loadSong(
-                    targetSong,
+                    playbackSong,
                     library: workspace.library,
                     transitionMode: item.transitionMode
                 )
@@ -1180,8 +1276,11 @@ public final class AppSessionStore {
             currentSetlistItemID = itemID
             needsEngineReloadForSelection = false
             failedTrackNames.removeAll()
+            hasPendingCueReloadOnStop = false
             removeAlert(kind: .loadSongError)
+            removeAlert(kind: .cuePendingReload)
             loadWaveformForCurrentSong()
+            syncCueStateForCurrentSong(resetUndo: true)
 
             // Si ya hay otra canción encolada detrás, omitir la precarga intermedia y pasar directo a la última elegida.
             if queuedLoadItemID == nil {
@@ -1208,11 +1307,23 @@ public final class AppSessionStore {
         }
     }
 
-    private func preloadUpcomingSongForCurrentItem() async {
+    internal func preloadUpcomingSongForCurrentItem() async {
         if let nextItem = nextSetlistItem, let nextSong = song(for: nextItem.songID) {
+            if !isLiveModeActive
+                && !workspace.cues.isSongCueReadOnly(for: nextSong.id)
+                && isCueTrackStale(for: nextSong) {
+                let doc = workspace.cues.document(for: nextSong.id)
+                _ = try? await CueTrackRenderer.renderTrackAsync(
+                    for: nextSong,
+                    document: doc,
+                    cueStore: workspace.cues,
+                    universalPack: universalCuePack
+                )
+            }
+            let playbackNext = workspace.playbackSong(for: nextSong)
             do {
                 try await engineController.preloadNextSong(
-                    nextSong,
+                    playbackNext,
                     library: workspace.library,
                     transitionMode: nextItem.transitionMode
                 )
@@ -1494,6 +1605,15 @@ public final class AppSessionStore {
         if let explicit = activeTrackRoutes[track.id] {
             return explicit
         }
+        if let song = currentSong, CueTrackSupport.isCueTrack(track, songID: song.id) {
+            if let device = snapshot.activeDevice {
+                return workspace.routing.resolvedCueTrackRoute(for: song, device: device)
+            }
+            if let importedGuide = song.tracks.first(where: { $0.category == .guide }),
+               let guideRoute = activeTrackRoutes[importedGuide.id] {
+                return guideRoute
+            }
+        }
         let channels = snapshot.activeDevice?.outputChannelCount ?? 10
         return DefaultRoutingFactory.defaultAssignment(for: track.category, outputChannelCount: channels)
     }
@@ -1545,7 +1665,9 @@ public final class AppSessionStore {
         if let idx = activeTracks.firstIndex(where: { $0.id == trackID }) {
             activeTracks[idx].volume = clamped
         }
-        if let sIdx = songs.firstIndex(where: { $0.id == songID }),
+        if trackID == CueTrackSupport.trackID(forSongID: songID) {
+            activeCueDocument?.mixState.volume = clamped
+        } else if let sIdx = songs.firstIndex(where: { $0.id == songID }),
            let tIdx = songs[sIdx].tracks.firstIndex(where: { $0.id == trackID }) {
             songs[sIdx].tracks[tIdx].volume = clamped
         }
@@ -1581,12 +1703,22 @@ public final class AppSessionStore {
             let revToPersist = self.trackVolumeEditRevision[trackID] ?? 0
             guard let entry = self.dirtyTrackVolumes[trackID] else { return }
             do {
-                let updated = try self.workspace.library.updateTrackMix(
-                    songID: entry.songID,
-                    trackID: trackID,
-                    volume: entry.volume
-                )
-                self.replaceSongInMemory(updated)
+                if trackID == CueTrackSupport.trackID(forSongID: entry.songID) {
+                    let updatedDoc = try self.workspace.cues.updateMixState(
+                        for: entry.songID,
+                        volume: entry.volume
+                    )
+                    if self.currentSong?.id == entry.songID {
+                        self.activeCueDocument = updatedDoc
+                    }
+                } else {
+                    let updated = try self.workspace.library.updateTrackMix(
+                        songID: entry.songID,
+                        trackID: trackID,
+                        volume: entry.volume
+                    )
+                    self.replaceSongInMemory(updated)
+                }
                 if (self.trackVolumeEditRevision[trackID] ?? 0) == revToPersist {
                     self.dirtyTrackVolumes.removeValue(forKey: trackID)
                 }
@@ -1610,7 +1742,9 @@ public final class AppSessionStore {
         if let idx = activeTracks.firstIndex(where: { $0.id == trackID }) {
             activeTracks[idx].gainDB = clamped
         }
-        if let sIdx = songs.firstIndex(where: { $0.id == songID }),
+        if trackID == CueTrackSupport.trackID(forSongID: songID) {
+            activeCueDocument?.mixState.gainDB = clamped
+        } else if let sIdx = songs.firstIndex(where: { $0.id == songID }),
            let tIdx = songs[sIdx].tracks.firstIndex(where: { $0.id == trackID }) {
             songs[sIdx].tracks[tIdx].gainDB = clamped
         }
@@ -1646,12 +1780,22 @@ public final class AppSessionStore {
             let revToPersist = self.trackGainEditRevision[trackID] ?? 0
             guard let entry = self.dirtyTrackGains[trackID] else { return }
             do {
-                let updated = try self.workspace.library.updateTrackMix(
-                    songID: entry.songID,
-                    trackID: trackID,
-                    gainDB: entry.gainDB
-                )
-                self.replaceSongInMemory(updated)
+                if trackID == CueTrackSupport.trackID(forSongID: entry.songID) {
+                    let updatedDoc = try self.workspace.cues.updateMixState(
+                        for: entry.songID,
+                        gainDB: entry.gainDB
+                    )
+                    if self.currentSong?.id == entry.songID {
+                        self.activeCueDocument = updatedDoc
+                    }
+                } else {
+                    let updated = try self.workspace.library.updateTrackMix(
+                        songID: entry.songID,
+                        trackID: trackID,
+                        gainDB: entry.gainDB
+                    )
+                    self.replaceSongInMemory(updated)
+                }
                 if (self.trackGainEditRevision[trackID] ?? 0) == revToPersist {
                     self.dirtyTrackGains.removeValue(forKey: trackID)
                 }
@@ -1670,17 +1814,25 @@ public final class AppSessionStore {
         if let idx = activeTracks.firstIndex(where: { $0.id == trackID }) {
             activeTracks[idx].isMuted = isMuted
         }
+        if trackID == CueTrackSupport.trackID(forSongID: songID) {
+            activeCueDocument?.mixState.isMuted = isMuted
+        }
         await engineController.setTrackMuted(isMuted, trackID: trackID)
         if nextRev > (trackMuteAppliedRevision[trackID] ?? 0) {
             trackMuteAppliedRevision[trackID] = nextRev
         }
         do {
-            let updated = try workspace.library.updateTrackMix(
-                songID: songID,
-                trackID: trackID,
-                isMuted: isMuted
-            )
-            replaceSongInMemory(updated)
+            if trackID == CueTrackSupport.trackID(forSongID: songID) {
+                let updatedDoc = try workspace.cues.updateMixState(for: songID, isMuted: isMuted)
+                activeCueDocument = updatedDoc
+            } else {
+                let updated = try workspace.library.updateTrackMix(
+                    songID: songID,
+                    trackID: trackID,
+                    isMuted: isMuted
+                )
+                replaceSongInMemory(updated)
+            }
             await refreshEnginePoll()
         } catch {
             presentErrorAlert(kind: .generalError, title: "No se pudo guardar silencio de pista", error: error)
@@ -1696,17 +1848,25 @@ public final class AppSessionStore {
         if let idx = activeTracks.firstIndex(where: { $0.id == trackID }) {
             activeTracks[idx].isSolo = isSolo
         }
+        if trackID == CueTrackSupport.trackID(forSongID: songID) {
+            activeCueDocument?.mixState.isSolo = isSolo
+        }
         await engineController.setTrackSolo(isSolo, trackID: trackID)
         if nextRev > (trackSoloAppliedRevision[trackID] ?? 0) {
             trackSoloAppliedRevision[trackID] = nextRev
         }
         do {
-            let updated = try workspace.library.updateTrackMix(
-                songID: songID,
-                trackID: trackID,
-                isSolo: isSolo
-            )
-            replaceSongInMemory(updated)
+            if trackID == CueTrackSupport.trackID(forSongID: songID) {
+                let updatedDoc = try workspace.cues.updateMixState(for: songID, isSolo: isSolo)
+                activeCueDocument = updatedDoc
+            } else {
+                let updated = try workspace.library.updateTrackMix(
+                    songID: songID,
+                    trackID: trackID,
+                    isSolo: isSolo
+                )
+                replaceSongInMemory(updated)
+            }
             await refreshEnginePoll()
         } catch {
             presentErrorAlert(kind: .generalError, title: "No se pudo guardar solo de pista", error: error)
@@ -2099,7 +2259,7 @@ public final class AppSessionStore {
         alerts.removeAll { $0.id == alert.id }
     }
 
-    private func upsertAlert(_ alert: OperationalAlert) {
+    internal func upsertAlert(_ alert: OperationalAlert) {
         if let index = alerts.firstIndex(where: { $0.kind == alert.kind }) {
             alerts[index] = alert
         } else {
@@ -2107,11 +2267,11 @@ public final class AppSessionStore {
         }
     }
 
-    private func removeAlert(kind: OperationalAlert.Kind) {
+    internal func removeAlert(kind: OperationalAlert.Kind) {
         alerts.removeAll { $0.kind == kind }
     }
 
-    private func presentErrorAlert(kind: OperationalAlert.Kind, title: String, error: Error) {
+    internal func presentErrorAlert(kind: OperationalAlert.Kind, title: String, error: Error) {
         let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
         upsertAlert(
             OperationalAlert(
@@ -2126,7 +2286,7 @@ public final class AppSessionStore {
 
     // MARK: - Helpers de sincronización interna
 
-    private func ensureEditingAllowed(action: String) -> Bool {
+    internal func ensureEditingAllowed(action: String) -> Bool {
         if isLiveModeActive {
             upsertAlert(
                 OperationalAlert(

@@ -1,14 +1,19 @@
 import CoreGraphics
 import Foundation
 
-/// Métricas adaptativas de altura y ancho para la pantalla principal y la consola (Punto 2).
+/// Métricas adaptativas de altura y ancho para la pantalla principal y la consola (Punto 2 y Entrega 3C punto F).
 /// Comprime primero la forma de onda, los márgenes, las tarjetas de canción/siguiente y los botones de transporte;
 /// por último comprime el fader respetando un mínimo de al menos 90 puntos de recorrido útil.
+/// Reserva altura para la barra de desplazamiento horizontal fija de macOS (`NSScroller.Style.legacy`, ~15-17 pt)
+/// y para la barra compacta de indicaciones sobre la forma de onda.
 public struct LiveLayoutMetrics: Equatable, Sendable {
     public static let minimumWindowWidth: CGFloat = 1120
     public static let minimumWindowHeight: CGFloat = 700
     public static let defaultWindowWidth: CGFloat = 1440
     public static let defaultWindowHeight: CGFloat = 790
+
+    /// Altura reservada para barras de desplazamiento fijas de macOS (`NSScroller.Style.legacy`, 15 pt + margen).
+    public static let legacyHorizontalScrollerAllowance: CGFloat = 18
 
     /// Altura mínima del fader para garantizar >= 90 pt de recorrido (`106 - 16 = 90 pt`).
     public static let minimumFaderHeight: CGFloat = 106
@@ -29,11 +34,14 @@ public struct LiveLayoutMetrics: Equatable, Sendable {
     public let songTitleFontSize: CGFloat
     public let nextTitleFontSize: CGFloat
 
-    // Forma de onda y relojes
+    // Forma de onda, relojes e indicaciones
     public let clockFontSize: CGFloat
     public let waveformHeight: CGFloat
     public let waveformCardPadding: CGFloat
     public let waveformInnerSpacing: CGFloat
+    public let cueToolbarHeight: CGFloat
+    public let liveCueTitleFontSize: CGFloat
+    public let liveCueNextFontSize: CGFloat
 
     // Botones de transporte
     public let transportButtonHeight: CGFloat
@@ -55,6 +63,8 @@ public struct LiveLayoutMetrics: Equatable, Sendable {
     public let msButtonHeight: CGFloat
     public let outputButtonHeight: CGFloat
     public let footerHeight: CGFloat
+    /// Margen reservado dentro del contenedor horizontal de la consola para barra fija (`legacy`).
+    public let consoleScrollerAllowance: CGFloat
 
     /// Recorrido útil del fader en puntos (`faderHeight - faderCapHeight`).
     public var faderUsableTravel: CGFloat {
@@ -71,22 +81,21 @@ public struct LiveLayoutMetrics: Equatable, Sendable {
         let effectiveWidth = max(minimumWindowWidth, availableWidth)
         let isNarrow = effectiveWidth < 1260
 
-        // Presupuesto aproximado de la app en su modo compacto mínimo (fader en 106 pt = 90 pt de recorrido)
-        // vs modo de transición (upper/waveform comprimidos, fader a tope 152 pt)
-        // vs modo holgado (todo a tamaño máximo).
         let noticeAllowance = CGFloat(clampedNotices) * 30.0
-        let availableWithoutNotices = availableHeight - noticeAllowance
+        // Reservar siempre la altura de la barra horizontal fija de macOS (`NSScroller.Style.legacy` ~15 pt)
+        // para que ni con 17+ canales (incluyendo «Indicaciones») ni a 1120×700 se recorten la barra superior o la base.
+        let availableWithoutNotices = availableHeight - noticeAllowance - legacyHorizontalScrollerAllowance
 
-        // 1) Altura real medida en AppKit/SwiftUI sin avisos:
-        //    - Con forma de onda, márgenes, tarjetas y transporte comprimidos + fader en mínimo (106 pt = 90 pt recorrido): ~580 pt.
-        //    - Con lo superior comprimido + fader a tope (216 pt = 200 pt recorrido): ~690 pt.
-        //    - En modo holgado total (forma de onda 86, transporte 60, fader 216): ~930 pt.
-        let compactBaseWithoutFaderDelta: CGFloat = 580.0
+        // Presupuesto real medido en AppKit/SwiftUI sin avisos (incluyendo barra compacta de indicaciones de ~22 pt):
+        // - Con forma de onda, márgenes, tarjetas y transporte comprimidos + fader en mínimo (106 pt = 90 pt recorrido): ~602 pt.
+        // - Con lo superior comprimido + fader a tope (216 pt = 200 pt recorrido): ~712 pt.
+        // - En modo holgado total (forma de onda 86, transporte 60, fader 216): ~952 pt.
+        let compactBaseWithoutFaderDelta: CGFloat = 602.0
         let faderDeltaMax = maximumFaderHeight - minimumFaderHeight // 110 pt
-        let stage1Threshold = compactBaseWithoutFaderDelta + faderDeltaMax // 690 pt
-        let spaciousThreshold: CGFloat = 930.0
+        let stage1Threshold = compactBaseWithoutFaderDelta + faderDeltaMax // 712 pt
+        let spaciousThreshold: CGFloat = 952.0
 
-        // Fase B (comprime ÚLTIMO el fader, solo si ni siquiera comprimido todo lo demás cabe con fader 152):
+        // Fase B (comprime ÚLTIMO el fader, manteniendo siempre >= 90 pt de recorrido útil):
         let faderRatio: CGFloat
         if availableWithoutNotices <= compactBaseWithoutFaderDelta {
             faderRatio = 0.0
@@ -115,26 +124,29 @@ public struct LiveLayoutMetrics: Equatable, Sendable {
         return LiveLayoutMetrics(
             topBarVerticalPadding: lerp(4, 8, upperRatio),
             outerHorizontalPadding: isNarrow ? 10 : 12,
-            sectionVerticalSpacing: lerp(5, 10, upperRatio),
-            noticeTopPadding: lerp(4, 6, upperRatio),
+            sectionVerticalSpacing: lerp(4, 10, upperRatio),
+            noticeTopPadding: lerp(3, 6, upperRatio),
             noticeVerticalPadding: lerp(3, 5, upperRatio),
             sidebarWidth: isNarrow ? 250 : 288,
             nextCardWidth: isNarrow ? 216 : 268,
-            cardPadding: lerp(7, 12, upperRatio),
+            cardPadding: lerp(6, 12, upperRatio),
             cardInnerSpacing: lerp(3, 7, upperRatio),
-            songTitleFontSize: lerp(17, 25, upperRatio),
-            nextTitleFontSize: lerp(14, 18, upperRatio),
-            clockFontSize: lerp(22, 34, upperRatio),
+            songTitleFontSize: lerp(16, 25, upperRatio),
+            nextTitleFontSize: lerp(13, 18, upperRatio),
+            clockFontSize: lerp(21, 34, upperRatio),
             waveformHeight: lerp(38, 86, upperRatio),
-            waveformCardPadding: lerp(7, 12, upperRatio),
-            waveformInnerSpacing: lerp(4, 9, upperRatio),
-            transportButtonHeight: lerp(42, 60, upperRatio),
+            waveformCardPadding: lerp(6, 12, upperRatio),
+            waveformInnerSpacing: lerp(3, 8, upperRatio),
+            cueToolbarHeight: lerp(22, 26, upperRatio),
+            liveCueTitleFontSize: isNarrow ? 26 : lerp(28, 30, upperRatio),
+            liveCueNextFontSize: isNarrow ? 20 : lerp(22, 24, upperRatio),
+            transportButtonHeight: lerp(40, 60, upperRatio),
             transportReturnWidth: isNarrow ? 90 : 114,
             transportFadeMinWidth: isNarrow ? 168 : 204,
             transportNextWidth: isNarrow ? 100 : 124,
             isCompactTransport: upperRatio < 0.35,
-            consoleOuterVerticalPadding: lerp(5, 9, upperRatio),
-            consoleCardPadding: lerp(6, 9, upperRatio),
+            consoleOuterVerticalPadding: lerp(4, 9, upperRatio),
+            consoleCardPadding: lerp(5, 9, upperRatio),
             consoleHeaderSpacing: lerp(4, 8, upperRatio),
             stripVerticalPadding: lerp(4, 6, upperRatio),
             stripSpacing: lerp(3, 5, upperRatio),
@@ -144,7 +156,8 @@ public struct LiveLayoutMetrics: Equatable, Sendable {
             dbLabelHeight: 12,
             msButtonHeight: lerp(20, 22, upperRatio),
             outputButtonHeight: lerp(21, 22, upperRatio),
-            footerHeight: lerp(38, 46, upperRatio)
+            footerHeight: lerp(38, 46, upperRatio),
+            consoleScrollerAllowance: legacyHorizontalScrollerAllowance
         )
     }
 

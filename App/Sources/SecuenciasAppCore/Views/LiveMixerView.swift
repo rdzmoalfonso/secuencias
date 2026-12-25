@@ -2,6 +2,18 @@ import AppKit
 import SequenceCore
 import SwiftUI
 
+/// Clave de preferencia para leer en pruebas el marco real de la tira MAESTRO dentro del contenido de la ventana.
+public struct MasterStripFramePreferenceKey: PreferenceKey {
+    public static let coordinateSpaceName = "SecuenciasMainLiveContent"
+    public static let defaultValue: CGRect = .zero
+    public static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        let next = nextValue()
+        if next != .zero {
+            value = next
+        }
+    }
+}
+
 /// Consola vertical por instrumento a todo el ancho de la ventana (Entrega 3B: puntos A, D, E).
 /// - Un canal vertical por pista + fader maestro al final de la fila, perfectamente alineados.
 /// - En una ventana de 1440 pt caben 16 pistas + maestro sin desplazamiento horizontal;
@@ -23,10 +35,7 @@ public struct LiveMixerView: View {
     }
 
     private var displayedTracks: [Track] {
-        if !store.activeTracks.isEmpty {
-            return store.activeTracks
-        }
-        return store.currentSong?.tracks ?? []
+        store.consoleTracksIncludingCues
     }
 
     public var body: some View {
@@ -53,34 +62,40 @@ public struct LiveMixerView: View {
                     masterChannelStrip(device: device)
                 }
             } else {
-                ScrollView(.horizontal, showsIndicators: true) {
-                    HStack(alignment: .top, spacing: Self.stripSpacing) {
-                        ForEach(Array(tracks.enumerated()), id: \.element.id) { index, track in
-                            TrackChannelStripView(
-                                store: store,
-                                meterStore: meterStore,
-                                metrics: metrics,
-                                track: track,
-                                trackIndex: index,
-                                anySolo: anySolo,
-                                device: device,
-                                assignment: store.outputAssignment(for: track),
-                                isInvalidRoute: invalidTrackIDs.contains(track.id),
-                                isSelected: store.selectedTrackIDs.contains(track.id),
-                                hasDiskError: store.failedTrackNames.contains(track.name),
-                                stripWidth: Self.trackStripWidth
-                            )
+                HStack(alignment: .top, spacing: Self.stripSpacing) {
+                    ScrollView(.horizontal, showsIndicators: true) {
+                        HStack(alignment: .top, spacing: Self.stripSpacing) {
+                            ForEach(Array(tracks.enumerated()), id: \.element.id) { index, track in
+                                TrackChannelStripView(
+                                    store: store,
+                                    meterStore: meterStore,
+                                    metrics: metrics,
+                                    track: track,
+                                    trackIndex: index,
+                                    anySolo: anySolo,
+                                    device: device,
+                                    assignment: store.outputAssignment(for: track),
+                                    isInvalidRoute: invalidTrackIDs.contains(track.id),
+                                    isSelected: store.selectedTrackIDs.contains(track.id),
+                                    hasDiskError: store.failedTrackNames.contains(track.name),
+                                    stripWidth: Self.trackStripWidth
+                                )
+                            }
                         }
-
-                        // Separador visual sutil antes del fader maestro
-                        Rectangle()
-                            .fill(LiveTheme.borderStrong)
-                            .frame(width: 1)
-                            .padding(.vertical, 6)
-
-                        masterChannelStrip(device: device)
+                        .padding(.bottom, 2)
                     }
-                    .padding(.bottom, 2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                    // Fader maestro fijo a la derecha fuera del ScrollView horizontal: siempre visible en vivo.
+                    masterChannelStrip(device: device)
+                        .padding(.leading, Self.stripSpacing + 1)
+                        .overlay(alignment: .leading) {
+                            Rectangle()
+                                .fill(LiveTheme.borderStrong)
+                                .frame(width: 1)
+                                .padding(.vertical, 6)
+                        }
                 }
             }
         }
@@ -259,8 +274,16 @@ struct TrackChannelStripView: View {
     @State private var showLiveModeGainPopover = false
     @State private var showLiveModeCategoryPopover = false
 
+    private var isCueChannel: Bool {
+        guard let songID = store.currentSong?.id else { return false }
+        return CueTrackSupport.isCueTrack(track, songID: songID)
+    }
+
     private var categoryColor: Color {
-        LiveTheme.categoryColor(for: track.category)
+        if isCueChannel {
+            return LiveTheme.accentCue
+        }
+        return LiveTheme.categoryColor(for: track.category)
     }
 
     private var isSilencedByOtherSolo: Bool {
@@ -608,7 +631,21 @@ struct TrackChannelStripView: View {
                 .minimumScaleFactor(0.8)
                 .frame(maxWidth: .infinity)
 
-            if store.isLiveModeActive {
+            if isCueChannel {
+                Text("Guía • Indic.")
+                    .font(.system(size: 7.5, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.95))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .padding(.horizontal, 3)
+                    .padding(.vertical, 1.5)
+                    .frame(maxWidth: .infinity)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(Color.black.opacity(0.24))
+                    )
+                    .help("Canal de Indicaciones: cuenta como Guía y sigue sonando durante el fade musical")
+            } else if store.isLiveModeActive {
                 Button {
                     showLiveModeCategoryPopover = true
                 } label: {
@@ -817,6 +854,16 @@ struct MasterChannelStripView: View {
             RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .strokeBorder(LiveTheme.accentPlay.opacity(0.55), lineWidth: 1.5)
         )
+        .background(
+            GeometryReader { proxy in
+                Color.clear.preference(
+                    key: MasterStripFramePreferenceKey.self,
+                    value: proxy.frame(in: .named(MasterStripFramePreferenceKey.coordinateSpaceName))
+                )
+            }
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("console-master-strip")
     }
 }
 

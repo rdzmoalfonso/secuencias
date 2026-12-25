@@ -55,6 +55,43 @@ chmod +x "$APP_BUNDLE/Contents/MacOS/Secuencias"
 cp "$SCRIPT_DIR/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 printf 'APPL????' > "$APP_BUNDLE/Contents/PkgInfo"
 
+INDICACIONES_SRC="$APP_DIR/Resources/Indicaciones"
+INDICACIONES_DST="$APP_BUNDLE/Contents/Resources/Indicaciones"
+echo "==> Validando y copiando audios universales de indicaciones..."
+if [[ ! -f "$INDICACIONES_SRC/indicaciones.json" ]]; then
+  echo "ERROR: Falta $INDICACIONES_SRC/indicaciones.json" >&2
+  exit 1
+fi
+TMPDIR=/tmp \
+CLANG_MODULE_CACHE_PATH=/tmp/clang-module-cache \
+swift -module-cache-path /tmp/clang-module-cache -e '
+import Foundation
+let dir = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+let indexURL = dir.appendingPathComponent("indicaciones.json")
+struct Entry: Decodable { let id: String; let archivo: String }
+struct Catalog: Decodable { let version: Int; let indicaciones: [Entry] }
+let data = try Data(contentsOf: indexURL)
+let catalog = try JSONDecoder().decode(Catalog.self, from: data)
+guard !catalog.indicaciones.isEmpty else {
+    fputs("ERROR: indicaciones.json no contiene entradas.\n", stderr)
+    exit(1)
+}
+var missing: [String] = []
+for entry in catalog.indicaciones {
+    let wavURL = dir.appendingPathComponent(entry.archivo)
+    if !FileManager.default.fileExists(atPath: wavURL.path) {
+        missing.append(entry.archivo)
+    }
+}
+if !missing.isEmpty {
+    fputs("ERROR: Faltan archivos WAV declarados en indicaciones.json: \(missing.joined(separator: ", "))\n", stderr)
+    exit(1)
+}
+print("Índice validado: versión \(catalog.version), \(catalog.indicaciones.count) archivos presentes.")
+' "$INDICACIONES_SRC"
+mkdir -p "$INDICACIONES_DST"
+cp -R "$INDICACIONES_SRC/." "$INDICACIONES_DST/"
+
 echo "==> Generando icono original AppIcon.icns..."
 TMPDIR=/tmp \
 CLANG_MODULE_CACHE_PATH=/tmp/clang-module-cache \

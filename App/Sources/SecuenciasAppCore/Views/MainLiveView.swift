@@ -41,6 +41,11 @@ private final class LiveKeyboardShortcutCoordinator {
                 || store.isDiagnosticsSheetPresented
                 || store.isRemoteControlSheetPresented
                 || store.editingMetadataSong != nil
+                || store.editingCueEvent != nil
+                || store.isAddingNewCuePresented
+                || store.isPulseSetupSheetPresented
+                || store.isVoiceManagerSheetPresented
+                || store.pendingLiveModeMissingRecordings != nil
                 || store.pendingSetlistDeletion != nil
                 || store.pendingSongDeletion != nil
                 || store.pendingTemplateConflicts != nil
@@ -184,10 +189,11 @@ public struct MainLiveView: View {
                 .padding(.top, metrics.sectionVerticalSpacing)
                 .frame(maxHeight: .infinity)
 
-                // Consola vertical por pista a todo el ancho de la ventana (E1: 16 pistas + maestro caben en 1440 pt)
+                // Consola vertical por pista a todo el ancho de la ventana (con maestro fijo a la derecha)
                 LiveMixerView(store: store, metrics: metrics)
                     .padding(.horizontal, metrics.outerHorizontalPadding)
                     .padding(.vertical, metrics.consoleOuterVerticalPadding)
+                    .layoutPriority(1)
             }
 
             // Superposición de progreso de importación (fuera del hilo principal)
@@ -195,6 +201,7 @@ public struct MainLiveView: View {
                 importProgressOverlay
             }
         }
+        .coordinateSpace(name: MasterStripFramePreferenceKey.coordinateSpaceName)
         .background(
             GeometryReader { proxy in
                 Color.clear
@@ -231,6 +238,45 @@ public struct MainLiveView: View {
                     device: store.engineState.activeDevice
                 )
             }
+        }
+        .sheet(isPresented: $store.isAddingNewCuePresented) {
+            CueEditorSheet(
+                store: store,
+                existingCue: nil,
+                initialFrame: store.playbackPosition.currentFrame
+            )
+        }
+        .sheet(item: $store.editingCueEvent) { cue in
+            CueEditorSheet(
+                store: store,
+                existingCue: cue,
+                initialFrame: cue.targetFrame
+            )
+        }
+        .sheet(isPresented: $store.isPulseSetupSheetPresented) {
+            PulseSetupSheet(store: store)
+        }
+        .sheet(isPresented: $store.isVoiceManagerSheetPresented) {
+            VoiceManagerSheet(store: store)
+        }
+        .alert(
+            "Indicaciones sin grabar en el setlist",
+            isPresented: Binding(
+                get: { store.pendingLiveModeMissingRecordings != nil },
+                set: { if !$0 { store.pendingLiveModeMissingRecordings = nil } }
+            )
+        ) {
+            Button("Cancelar", role: .cancel) {
+                store.pendingLiveModeMissingRecordings = nil
+            }
+            Button("Entrar al Modo en vivo") {
+                Task { await store.confirmEnterLiveModeWithMissingRecordings() }
+            }
+        } message: {
+            let lines = (store.pendingLiveModeMissingRecordings ?? []).map { entry in
+                "• \(entry.songTitle): \(entry.phraseNames.joined(separator: ", "))"
+            }.joined(separator: "\n")
+            Text("Las siguientes indicaciones están marcadas como «Falta grabar» (se verán en pantalla pero no sonarán):\n\n\(lines)")
         }
         .alert(
             "Resultado de la importación",

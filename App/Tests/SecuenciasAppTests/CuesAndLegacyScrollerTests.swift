@@ -1,0 +1,299 @@
+import AppKit
+import Foundation
+@testable import SecuenciasAppCore
+import SequenceCore
+import SwiftUI
+import XCTest
+
+/// Pruebas de Entrega 3C en la aplicación macOS:
+/// - Punto F: `LiveLayoutMetrics` y `MainLiveView` con `NSScroller.Style.legacy` (barras fijas de ratón),
+///   17 canales (16 pistas + canal «Indicaciones»), con 2 avisos y sin avisos, a 1440×790 y 1120×700.
+/// - Punto A1 / D3: editar indicaciones mientras suena NO interrumpe el audio, muestra
+///   «Se oirá al detener y volver a reproducir» y aplica la pista nueva al detener; deshacer/rehacer;
+///   bloqueo en Modo en vivo con explicación.
+/// - Punto C3 / E / D4: aviso antes de entrar al Modo en vivo si hay «Falta grabar» sin impedirlo,
+///   indicación actual y siguiente en vivo con compases/segundos, y canal «Indicaciones» en consola.
+@MainActor
+final class CuesAndLegacyScrollerTests: XCTestCase {
+    private var tempRoot: URL!
+
+    override func setUp() async throws {
+        try await super.setUp()
+        let baseTmp = ProcessInfo.processInfo.environment["TMPDIR"].flatMap { $0.isEmpty ? nil : $0 } ?? "/tmp"
+        tempRoot = URL(fileURLWithPath: baseTmp, isDirectory: true)
+            .appendingPathComponent("CuesAppTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+    }
+
+    override func tearDown() async throws {
+        if let tempRoot {
+            try? FileManager.default.removeItem(at: tempRoot)
+        }
+        try await super.tearDown()
+    }
+
+    private func writePCM48kWAV(to url: URL, channels: Int = 1, frameCount: Int = 24_000) throws {
+        var samples = [Float](repeating: 0, count: frameCount)
+        for f in 0..<frameCount {
+            samples[f] = 0.25 * Float(sin(2.0 * Double.pi * 440.0 * Double(f) / 48_000.0))
+        }
+        try CueAudioIO.writeMonoFloat48kAtomic(samples: samples, to: url)
+    }
+
+    private func makeSyntheticUniversalPackDir() throws -> URL {
+        let dir = tempRoot.appendingPathComponent("SyntheticPack", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var entries: [UniversalCueEntry] = []
+        for preset in UniversalCuePreset.all {
+            let frames = 12_000 // 250 ms
+            var samples = [Float](repeating: 0, count: frames)
+            samples[960] = 0.8 // golpe_ms = 20 ms
+            for i in 961..<2400 {
+                samples[i] = 0.4 * Float(sin(2.0 * Double.pi * 600.0 * Double(i) / 48_000.0))
+            }
+            try CueAudioIO.writeMonoFloat48kAtomic(samples: samples, to: dir.appendingPathComponent(preset.fileName))
+            entries.append(
+                UniversalCueEntry(
+                    id: preset.id,
+                    golpeMs: 20.0,
+                    nombre: preset.displayName,
+                    texto: preset.displayName,
+                    archivo: preset.fileName,
+                    tipo: preset.kind
+                )
+            )
+        }
+        let catalog = UniversalCueCatalog(version: 1, idioma: "es-MX", voz: "Prueba", indicaciones: entries)
+        let data = try JSONEncoder().encode(catalog)
+        try data.write(to: dir.appendingPathComponent("indicaciones.json"), options: .atomic)
+        return dir
+    }
+
+    private func make16TrackSongFolder(named name: String, frameCount: Int = 24_000) throws -> URL {
+        let folder = tempRoot.appendingPathComponent("Src/\(name)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let trackNames = [
+            "01_Click.wav", "02_Guia.wav", "03_Bateria.wav", "04_Perc.wav",
+            "05_Bajo.wav", "06_Loops.wav", "07_Piano.wav", "08_Keys.wav",
+            "09_Pad1.wav", "10_Pad2.wav", "11_EG1.wav", "12_EG2.wav",
+            "13_AG.wav", "14_BGVS.wav", "15_Strings.wav", "16_FX.wav"
+        ]
+        for file in trackNames {
+            try writePCM48kWAV(to: folder.appendingPathComponent(file), channels: 1, frameCount: frameCount)
+        }
+        return folder
+    }
+
+    private func makeSimulatedStore(
+        subdir: String,
+        channelCount: Int = 18,
+        packDir: URL
+    ) throws -> (store: AppSessionStore, backend: SimulatedAudioOutputBackend) {
+        let dataDir = tempRoot.appendingPathComponent(subdir, isDirectory: true)
+        let config = AppLaunchConfiguration(
+            useSimulatedAudio: true,
+            simulatedChannelCount: channelCount,
+            dataDirectoryURL: dataDir
+        )
+        let workspace = try SequenceWorkspace(rootURL: dataDir)
+        let backend = SimulatedAudioOutputBackend(devices: config.makeSimulatedDevices())
+        let engine = AudioEngine(
+            backend: backend,
+            routingStore: workspace.routing,
+            sleepController: MockSleepPreventionController()
+        )
+        let store = AppSessionStore(
+            launchConfiguration: config,
+            workspace: workspace,
+            engine: engine,
+            simulatedBackend: backend,
+            enableSimulatedRealtimeClock: false,
+            universalCuePackDirectoryURL: packDir
+        )
+        return (store, backend)
+    }
+
+    /// Recorre todos los `NSScrollView` de una jerarquía AppKit y fuerza `NSScroller.Style.legacy` (barra fija de ratón).
+    private func forceLegacyScrollbars(in view: NSView) -> Int {
+        var count = 0
+        if let scrollView = view as? NSScrollView {
+            scrollView.scrollerStyle = .legacy
+            scrollView.autohidesScrollers = false
+            scrollView.hasHorizontalScroller = true
+            scrollView.tile()
+            count += 1
+        }
+        for subview in view.subviews {
+            count += forceLegacyScrollbars(in: subview)
+        }
+        return count
+    }
+
+    // MARK: - Punto F: Layout con NSScroller.Style.legacy, 17 canales (incl. Indicaciones), 2 avisos y sin avisos, 1440×790 y 1120×700
+
+    func testF_MainLiveViewFitsWithLegacyScrollers17ChannelsIncludingIndicacionesAt1440x790And1120x700() async throws {
+        _ = NSApplication.shared
+        let packDir = try makeSyntheticUniversalPackDir()
+        let (store, _) = try makeSimulatedStore(subdir: "LegacyScroller17Ch", channelCount: 18, packDir: packDir)
+        defer { store.stopPollingAndShutdown() }
+        await store.startSession()
+
+        let folder = try make16TrackSongFolder(named: "Culto16MasIndicaciones")
+        await store.importSongFolders([folder], addToActiveSetlist: false)
+        _ = await store.createSetlist(name: "Domingo")
+        let song = try XCTUnwrap(store.songs.first)
+        await store.addSongToActiveSetlist(song.id)
+
+        // Agregar una indicación para probar también marcadores y barra en vivo.
+        _ = await store.addCue(atFrame: 12_000, phrase: .universal(id: "coro"), leadIn: .bars(0), countIn: .none)
+        await store.waitForPendingCueRender()
+
+        // Confirmar 17 canales en la consola (16 importadas + «Indicaciones»).
+        XCTAssertEqual(store.consoleTracksIncludingCues.count, 17, "Deben mostrarse los 17 canales incluyendo Indicaciones")
+        XCTAssertTrue(store.consoleTracksIncludingCues.contains(where: { $0.name == CueTrackSupport.displayName }))
+
+        func measureWithLegacyScrollers(width: CGFloat, targetHeight: CGFloat) -> (fittingHeight: CGFloat, scrollerCount: Int) {
+            let view = MainLiveView(
+                store: store,
+                layoutSizeOverride: CGSize(width: width, height: targetHeight),
+                enforceWindowMinimumFrame: false
+            )
+            let hosting = NSHostingView(rootView: view)
+            hosting.translatesAutoresizingMaskIntoConstraints = false
+            let wConstraint = hosting.widthAnchor.constraint(equalToConstant: width)
+            wConstraint.isActive = true
+            hosting.layoutSubtreeIfNeeded()
+            let scrollers = forceLegacyScrollbars(in: hosting)
+            hosting.layoutSubtreeIfNeeded()
+            let size = hosting.fittingSize
+            wConstraint.isActive = false
+            return (size.height, scrollers)
+        }
+
+        // 1) Con 2 avisos simultáneos (revisión de ruta + superposición Click/Guía con música)
+        let pianoTrack = try XCTUnwrap(store.activeTracks.first(where: { $0.category == .piano }))
+        await store.setTrackOutput(.mono(channel: 1), for: pianoTrack.id)
+        await store.refreshEnginePoll()
+        if store.alerts.isEmpty {
+            let second = try XCTUnwrap(store.availableDevices.last)
+            let first = try XCTUnwrap(store.availableDevices.first)
+            await store.selectOutputDevice(uid: second.uid)
+            await store.selectOutputDevice(uid: first.uid)
+            await store.setTrackOutput(.mono(channel: 1), for: pianoTrack.id)
+            await store.refreshEnginePoll()
+        }
+        let twoNoticesCount = store.alerts.count + (store.cueMusicOverlap != nil ? 1 : 0) + (store.pendingSongSwitch != nil ? 1 : 0)
+        XCTAssertGreaterThanOrEqual(twoNoticesCount, 2)
+
+        let res1440Two = measureWithLegacyScrollers(width: 1440, targetHeight: 790)
+        let res1120Two = measureWithLegacyScrollers(width: 1120, targetHeight: 700)
+        print("LEGACY_SCROLLER_2_NOTICES | 1440x790=\(res1440Two.fittingHeight) pt | 1120x700=\(res1120Two.fittingHeight) pt | scrollers=\(res1440Two.scrollerCount)")
+
+        XCTAssertGreaterThan(res1440Two.scrollerCount, 0, "Debe haber al menos un NSScrollView forzado a .legacy")
+        XCTAssertLessThanOrEqual(res1440Two.fittingHeight, 790.0, "Con NSScroller.Style.legacy, 17 canales y 2 avisos debe caber en 1440×790")
+        XCTAssertLessThanOrEqual(res1120Two.fittingHeight, 700.0, "Con NSScroller.Style.legacy, 17 canales y 2 avisos debe caber en 1120×700")
+
+        // 2) Sin avisos (0 avisos)
+        await store.setTrackOutput(.stereo(leftChannel: 7, rightChannel: 8), for: pianoTrack.id)
+        await store.acknowledgeRoutingReview()
+        for alert in store.alerts where alert.isDismissible {
+            store.dismissAlert(alert)
+        }
+        await store.refreshEnginePoll()
+
+        let res1440Zero = measureWithLegacyScrollers(width: 1440, targetHeight: 790)
+        let res1120Zero = measureWithLegacyScrollers(width: 1120, targetHeight: 700)
+        print("LEGACY_SCROLLER_0_NOTICES | 1440x790=\(res1440Zero.fittingHeight) pt | 1120x700=\(res1120Zero.fittingHeight) pt")
+
+        XCTAssertLessThanOrEqual(res1440Zero.fittingHeight, 790.0, "Sin avisos con NSScroller.Style.legacy y 17 canales debe caber en 1440×790")
+        XCTAssertLessThanOrEqual(res1120Zero.fittingHeight, 700.0, "Sin avisos con NSScroller.Style.legacy y 17 canales debe caber en 1120×700")
+
+        // Verificar que la reserva de barra legacy está aplicada y el fader mantiene >= 90 pt de recorrido útil
+        let m1120 = LiveLayoutMetrics.compute(availableWidth: 1120, availableHeight: 700, noticeCount: 2)
+        XCTAssertGreaterThanOrEqual(m1120.consoleScrollerAllowance, 15.0)
+        XCTAssertGreaterThanOrEqual(m1120.faderUsableTravel, 90.0)
+    }
+
+    // MARK: - Editar indicaciones mientras suena no corta el audio, avisa y aplica al detener + Modo en vivo bloquea + Falta grabar
+
+    func testEditingCuesWhilePlayingDoesNotInterruptAudioAppliesOnStopAndLiveModeLocks() async throws {
+        let packDir = try makeSyntheticUniversalPackDir()
+        let (store, backend) = try makeSimulatedStore(subdir: "EditWhilePlaying", channelCount: 10, packDir: packDir)
+        defer { store.stopPollingAndShutdown() }
+        await store.startSession()
+
+        let folder = try make16TrackSongFolder(named: "LiveEditSong", frameCount: 48_000)
+        await store.importSongFolders([folder], addToActiveSetlist: false)
+        _ = await store.createSetlist(name: "Culto")
+        let song = try XCTUnwrap(store.songs.first)
+        await store.addSongToActiveSetlist(song.id)
+
+        // Iniciar reproducción.
+        await store.play()
+        _ = backend.renderTotalFrames(4_096, blockSize: 512)
+        await store.refreshEnginePoll()
+        XCTAssertEqual(store.engineState.transportState, .playing)
+
+        // Agregar indicación mientras suena (fuera de Modo en vivo, A1 & D3):
+        let added = await store.addCueAtCurrentPosition(phrase: .universal(id: "coro"), leadIn: .bars(0), countIn: .none)
+        XCTAssertNotNil(added)
+        await store.waitForPendingCueRender()
+
+        // El audio NO debe haberse interrumpido; debe mostrarse el aviso «Se oirá al detener y volver a reproducir».
+        let midAudio = backend.renderTotalFrames(4_096, blockSize: 512)
+        await store.refreshEnginePoll()
+        XCTAssertEqual(store.engineState.transportState, .playing, "Editar una indicación mientras suena JAMÁS debe cortar la música")
+        XCTAssertEqual(store.diagnosticsUnderrunCount, 0)
+        XCTAssertTrue(store.hasPendingCueReloadOnStop, "Debe quedar pendiente aplicar la pista nueva al detener")
+        XCTAssertTrue(
+            store.alerts.contains(where: { $0.kind == .cuePendingReload && $0.message.contains("Se oirá al detener y volver a reproducir") }),
+            "Debe mostrar «Se oirá al detener y volver a reproducir»"
+        )
+        // Confirmar que las pistas musicales siguieron emitiendo audio continuo.
+        let musicPeak = midAudio[6].map { abs($0) }.max() ?? 0
+        XCTAssertGreaterThan(musicPeak, 0.05)
+
+        // Deshacer mientras suena también funciona sin cortar el audio y rehacer lo restaura (A1).
+        await store.undoCues()
+        await store.waitForPendingCueRender()
+        XCTAssertEqual(store.activeCueDocument?.cues.count, 0)
+        XCTAssertEqual(store.engineState.transportState, .playing)
+
+        await store.redoCues()
+        await store.waitForPendingCueRender()
+        XCTAssertEqual(store.activeCueDocument?.cues.count, 1)
+        XCTAssertEqual(store.engineState.transportState, .playing)
+
+        // Detener: la pista nueva de indicaciones se aplica automáticamente al detener (D3).
+        await store.stop()
+        _ = backend.renderTotalFrames(2_048, blockSize: 512)
+        await store.refreshEnginePoll()
+        XCTAssertFalse(store.hasPendingCueReloadOnStop, "Al detener debe haberse aplicado la pista nueva")
+        XCTAssertEqual(store.activeTracks.count, 17, "La pista «Indicaciones» generada ya está cargada en el motor")
+
+        // Comprobar estado en vivo de indicación actual y siguiente (E).
+        let liveBefore = store.liveCueDisplayState(at: 0)
+        XCTAssertEqual(liveBefore.nextCueLabel, "Coro")
+        XCTAssertNotNil(liveBefore.countdownText)
+
+        // Agregar frase personalizada «Falta grabar» (C3) -> intentar activar Modo en vivo avisa sin impedirlo.
+        let unrecorded = try XCTUnwrap(store.createCustomCuePhrase(name: "Espontáneo"))
+        _ = await store.addCue(atFrame: 24_000, phrase: .custom(phraseID: unrecorded.id), leadIn: .bars(0), countIn: .none)
+        await store.waitForPendingCueRender()
+
+        await store.toggleLiveMode()
+        XCTAssertFalse(store.isLiveModeActive, "Primero debe mostrar el aviso de «Falta grabar» antes de entrar")
+        XCTAssertEqual(store.pendingLiveModeMissingRecordings?.first?.phraseNames, ["Espontáneo"])
+
+        // Confirmar entrar a Modo en vivo a pesar del aviso (sin impedirlo, C3).
+        await store.confirmEnterLiveModeWithMissingRecordings()
+        XCTAssertTrue(store.isLiveModeActive)
+
+        // En Modo en vivo toda edición de indicaciones queda bloqueada con explicación (A1).
+        let countBeforeBlocked = store.activeCueDocument?.cues.count ?? 0
+        let blockedAdd = await store.addCueAtCurrentPosition(phrase: .universal(id: "puente"))
+        XCTAssertNil(blockedAdd)
+        XCTAssertEqual(store.activeCueDocument?.cues.count, countBeforeBlocked)
+        XCTAssertTrue(store.alerts.contains(where: { $0.title.contains("Modo en vivo") }))
+    }
+}

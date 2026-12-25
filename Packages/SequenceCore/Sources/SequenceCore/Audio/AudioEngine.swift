@@ -240,7 +240,8 @@ public final class AudioEngine: @unchecked Sendable {
                 return (activeDevice, nil, [:], fallback, eventHandler)
             }
             var routes = resolveRoutesLocked(for: song, device: activeDevice)
-            let validIDs = Set(song.tracks.map(\.id))
+            var validIDs = Set(song.tracks.map(\.id))
+            validIDs.insert(CueTrackSupport.trackID(forSongID: song.id))
             for tid in trackIDs where validIDs.contains(tid) {
                 routes[tid] = assignment
             }
@@ -1636,9 +1637,10 @@ public final class AudioEngine: @unchecked Sendable {
 
         let explicitMap = inMemorySongRoutesByDeviceUID[device.uid]?[song.id]
         let template = inMemoryTemplatesByDeviceUID[device.uid]
+        let cueTrackID = CueTrackSupport.trackID(forSongID: song.id)
         var result: [UUID: OutputChannelAssignment] = [:]
         result.reserveCapacity(song.tracks.count)
-        for track in song.tracks {
+        for track in song.tracks where track.id != cueTrackID {
             if let explicit = explicitMap?[track.id] {
                 result[track.id] = explicit
             } else if let fromTemplate = template?[track.category] {
@@ -1646,6 +1648,21 @@ public final class AudioEngine: @unchecked Sendable {
             } else {
                 result[track.id] = DefaultRoutingFactory.defaultAssignment(
                     for: track.category,
+                    outputChannelCount: device.outputChannelCount
+                )
+            }
+        }
+        if song.tracks.contains(where: { $0.id == cueTrackID }) {
+            if let explicit = explicitMap?[cueTrackID] {
+                result[cueTrackID] = explicit
+            } else if let importedGuide = song.tracks.first(where: { $0.id != cueTrackID && $0.category == .guide }),
+                      let guideRoute = result[importedGuide.id] {
+                result[cueTrackID] = guideRoute
+            } else if let fromTemplate = template?[.guide] {
+                result[cueTrackID] = fromTemplate
+            } else {
+                result[cueTrackID] = DefaultRoutingFactory.defaultAssignment(
+                    for: TrackCategory.guide,
                     outputChannelCount: device.outputChannelCount
                 )
             }
