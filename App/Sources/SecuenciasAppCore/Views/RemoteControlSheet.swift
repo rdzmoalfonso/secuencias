@@ -36,7 +36,7 @@ public struct RemoteControlSheet: View {
                             )
                             .foregroundStyle(status.isRunning ? LiveTheme.accentPlay : LiveTheme.textSecondary)
                     }
-                    Text("Controla reproducción, pausa, inicio, fade, selección de canción y volumen de buses desde un iPad o teléfono en el mismo Wi-Fi, sin internet.")
+                    Text("Controla reproducción, pausa, inicio, fade y selección de canción desde un iPad o teléfono en el mismo Wi-Fi, sin internet.")
                         .font(.system(size: 12))
                         .foregroundStyle(LiveTheme.textSecondary)
                 }
@@ -316,7 +316,7 @@ public struct RemoteControlSheet: View {
                 .foregroundStyle(LiveTheme.textMuted)
             Text("• El servidor remoto corre en su propia cola de red y nunca comparte hilo con el motor de audio: si un teléfono se desconecta o falla el Wi-Fi, el audio sigue sin interrupciones.")
             Text("• Cada equipo requiere vinculación con código temporal y sesión revocable. Cambiar de canción mientras otra suena pide confirmación individual en ese mismo teléfono.")
-            Text("• Desde el remoto solo se permiten reproducir, pausar, volver al inicio, fade, elegir canción y volumen de buses; nunca editar setlists, biblioteca, salidas, interfaz ni Modo en vivo.")
+            Text("• Desde el remoto solo se permiten reproducir, pausar, volver al inicio, fade y elegir canción; nunca editar setlists, biblioteca, salidas, interfaz ni Modo en vivo.")
         }
         .font(.system(size: 12))
         .foregroundStyle(LiveTheme.textSecondary)

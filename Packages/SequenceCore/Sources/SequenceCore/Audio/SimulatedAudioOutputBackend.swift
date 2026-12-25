@@ -29,6 +29,7 @@ public final class SimulatedAudioOutputBackend: AudioOutputBackend, @unchecked S
         uid: String = "sim-interface-10ch",
         name: String = "Interfaz Simulada",
         outputChannelCount: Int = 10,
+        channelNames: [String]? = nil,
         nominalSampleRate: Double = LibraryAudioFormat.sampleRate,
         supportedSampleRates: [Double] = [LibraryAudioFormat.sampleRate]
     ) {
@@ -37,6 +38,7 @@ public final class SimulatedAudioOutputBackend: AudioOutputBackend, @unchecked S
             name: name,
             manufacturer: "Simulación",
             outputChannelCount: outputChannelCount,
+            channelNames: channelNames,
             nominalSampleRate: nominalSampleRate,
             supportedSampleRates: supportedSampleRates,
             isBuiltIn: false
@@ -279,7 +281,7 @@ public final class SimulatedAudioOutputBackend: AudioOutputBackend, @unchecked S
     }
 
     /// Simula un cambio en el número de canales expuestos por la interfaz activa (p. ej. cambio de modo ADAT).
-    public func simulateChannelCountChange(to newChannelCount: Int) {
+    public func simulateChannelCountChange(to newChannelCount: Int, channelNames: [String]? = nil) {
         let (updated, handler): (AudioOutputDeviceInfo?, (@Sendable (AudioBackendEvent) -> Void)?) = lock.withLock {
             guard let uid = selectedUID, let existing = devicesByUID[uid] else {
                 return (nil, eventHandler)
@@ -289,6 +291,7 @@ public final class SimulatedAudioOutputBackend: AudioOutputBackend, @unchecked S
                 name: existing.name,
                 manufacturer: existing.manufacturer,
                 outputChannelCount: newChannelCount,
+                channelNames: channelNames,
                 nominalSampleRate: existing.nominalSampleRate,
                 supportedSampleRates: existing.supportedSampleRates,
                 isBuiltIn: existing.isBuiltIn

@@ -363,7 +363,7 @@ struct SecuenciasMacApp: App {
             }
         }
         .windowStyle(.titleBar)
-        .defaultSize(width: 1280, height: 800)
+        .defaultSize(width: LiveLayoutMetrics.defaultWindowWidth, height: LiveLayoutMetrics.defaultWindowHeight)
         .commands {
             // Eliminar «Nueva ventana» (Cmd+N) para mantener una sola instancia de ventana.
             CommandGroup(replacing: .newItem) {}

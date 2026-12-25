@@ -350,35 +350,35 @@ final class AudioEngineCorrectionTests: XCTestCase {
         // Límite muy por debajo de un corte seco de 0.5 (señal 100 Hz ≈ 0.0066 + rampa 5 ms ≈ 0.0021 = ~0.0087).
         let maxAllowedStep: Float = 0.015
 
-        // A) setTrackBus durante la reproducción
+        // A) Cambio de salida de pista (7-8 -> 5-6) durante la reproducción
         try engine.loadSong(songA, audioURLResolver: { urlMap[$0.id]! })
         try engine.play()
         let beforeTrackBus = renderPacedFrames(backend: backend, totalFrames: 512, blockSize: 256)
-        engine.setTrackBus(.bassAndLoops, trackID: trackA.id)
+        _ = try engine.setTrackOutputs(.stereo(leftChannel: 5, rightChannel: 6), forTrackIDs: [trackA.id])
         let afterTrackBus = renderPacedFrames(backend: backend, totalFrames: 1_024, blockSize: 256)
 
-        assertMaxSampleStep(beforeTrackBus[6] + afterTrackBus[6], maxAllowed: maxAllowedStep, context: "setTrackBus canal antiguo L")
-        assertMaxSampleStep(beforeTrackBus[7] + afterTrackBus[7], maxAllowed: maxAllowedStep, context: "setTrackBus canal antiguo R")
-        assertMaxSampleStep(beforeTrackBus[4] + afterTrackBus[4], maxAllowed: maxAllowedStep, context: "setTrackBus canal nuevo L")
-        assertMaxSampleStep(beforeTrackBus[5] + afterTrackBus[5], maxAllowed: maxAllowedStep, context: "setTrackBus canal nuevo R")
-        // Tras la rampa (240 baja + 240 sube = 480 muestras), el bus antiguo queda en 0 y el nuevo suena completo.
+        assertMaxSampleStep(beforeTrackBus[6] + afterTrackBus[6], maxAllowed: maxAllowedStep, context: "setTrackOutputs canal antiguo L")
+        assertMaxSampleStep(beforeTrackBus[7] + afterTrackBus[7], maxAllowed: maxAllowedStep, context: "setTrackOutputs canal antiguo R")
+        assertMaxSampleStep(beforeTrackBus[4] + afterTrackBus[4], maxAllowed: maxAllowedStep, context: "setTrackOutputs canal nuevo L")
+        assertMaxSampleStep(beforeTrackBus[5] + afterTrackBus[5], maxAllowed: maxAllowedStep, context: "setTrackOutputs canal nuevo R")
+        // Tras la rampa (240 baja + 240 sube = 480 muestras), la salida antigua queda en 0 y la nueva suena completa.
         XCTAssertEqual(afterTrackBus[6][700...900].map { abs($0) }.max() ?? 1.0, 0.0, accuracy: 1e-6)
         XCTAssertGreaterThan(afterTrackBus[4][600...1_000].map { abs($0) }.max() ?? 0.0, 0.45)
 
-        // B) setBusOutput durante la reproducción (bassAndLoops: de salidas 5-6 a salidas 9-10)
+        // B) Segundo cambio de salida en vivo (5-6 -> 9-10)
         let beforeBusOut = renderPacedFrames(backend: backend, totalFrames: 512, blockSize: 256)
-        _ = try engine.setBusOutput(.stereo(leftChannel: 9, rightChannel: 10), for: .bassAndLoops)
+        _ = try engine.setTrackOutputs(.stereo(leftChannel: 9, rightChannel: 10), forTrackIDs: [trackA.id])
         let afterBusOut = renderPacedFrames(backend: backend, totalFrames: 1_024, blockSize: 256)
 
-        assertMaxSampleStep(beforeBusOut[4] + afterBusOut[4], maxAllowed: maxAllowedStep, context: "setBusOutput canal antiguo L")
-        assertMaxSampleStep(beforeBusOut[5] + afterBusOut[5], maxAllowed: maxAllowedStep, context: "setBusOutput canal antiguo R")
-        assertMaxSampleStep(beforeBusOut[8] + afterBusOut[8], maxAllowed: maxAllowedStep, context: "setBusOutput canal nuevo L")
-        assertMaxSampleStep(beforeBusOut[9] + afterBusOut[9], maxAllowed: maxAllowedStep, context: "setBusOutput canal nuevo R")
+        assertMaxSampleStep(beforeBusOut[4] + afterBusOut[4], maxAllowed: maxAllowedStep, context: "setTrackOutputs(2) canal antiguo L")
+        assertMaxSampleStep(beforeBusOut[5] + afterBusOut[5], maxAllowed: maxAllowedStep, context: "setTrackOutputs(2) canal antiguo R")
+        assertMaxSampleStep(beforeBusOut[8] + afterBusOut[8], maxAllowed: maxAllowedStep, context: "setTrackOutputs(2) canal nuevo L")
+        assertMaxSampleStep(beforeBusOut[9] + afterBusOut[9], maxAllowed: maxAllowedStep, context: "setTrackOutputs(2) canal nuevo R")
         XCTAssertEqual(afterBusOut[4][700...900].map { abs($0) }.max() ?? 1.0, 0.0, accuracy: 1e-6)
         XCTAssertGreaterThan(afterBusOut[8][600...1_000].map { abs($0) }.max() ?? 0.0, 0.45)
 
         engine.stop(immediate: true)
-        _ = try engine.resetCurrentDeviceRoutingToDefaults()
+        _ = try engine.setTrackOutputs(.stereo(leftChannel: 7, rightChannel: 8), forTrackIDs: [trackA.id])
 
         // C) loadSong mientras suena otra canción (con callback corriendo en paralelo -> baja suave a silencio)
         try engine.loadSong(songA, audioURLResolver: { urlMap[$0.id]! })
@@ -504,7 +504,9 @@ final class AudioEngineCorrectionTests: XCTestCase {
             file_path: cPath,
             track_name: cName,
             channel_count: 2,
-            bus_index: 4,
+            route_mode: SEQ_ROUTE_STEREO,
+            route_left_channel_zero_based: 6,
+            route_right_channel_zero_based: 7,
             target_gain: 1.0,
             is_cue_signal: false
         )
@@ -714,9 +716,9 @@ final class AudioEngineCorrectionTests: XCTestCase {
             free(cPathB); free(cNameB)
             free(cPathC); free(cNameC)
         }
-        var specA = SeqTrackLoadSpec(file_path: cPathA, track_name: cNameA, channel_count: 2, bus_index: 4, target_gain: 1.0, is_cue_signal: false)
-        var specB = SeqTrackLoadSpec(file_path: cPathB, track_name: cNameB, channel_count: 2, bus_index: 4, target_gain: 1.0, is_cue_signal: false)
-        var specC = SeqTrackLoadSpec(file_path: cPathC, track_name: cNameC, channel_count: 2, bus_index: 4, target_gain: 1.0, is_cue_signal: false)
+        var specA = SeqTrackLoadSpec(file_path: cPathA, track_name: cNameA, channel_count: 2, route_mode: SEQ_ROUTE_STEREO, route_left_channel_zero_based: 6, route_right_channel_zero_based: 7, target_gain: 1.0, is_cue_signal: false)
+        var specB = SeqTrackLoadSpec(file_path: cPathB, track_name: cNameB, channel_count: 2, route_mode: SEQ_ROUTE_STEREO, route_left_channel_zero_based: 6, route_right_channel_zero_based: 7, target_gain: 1.0, is_cue_signal: false)
+        var specC = SeqTrackLoadSpec(file_path: cPathC, track_name: cNameC, channel_count: 2, route_mode: SEQ_ROUTE_STEREO, route_left_channel_zero_based: 6, route_right_channel_zero_based: 7, target_gain: 1.0, is_cue_signal: false)
         var failedIdx: Int32 = -1
         var errBuf = [CChar](repeating: 0, count: 256)
 

@@ -43,6 +43,8 @@ private final class LiveKeyboardShortcutCoordinator {
                 || store.editingMetadataSong != nil
                 || store.pendingSetlistDeletion != nil
                 || store.pendingSongDeletion != nil
+                || store.pendingTemplateConflicts != nil
+                || store.isConfirmingRecommendedRoutes
                 || store.isImporting
                 || store.isBusyLoadingSong {
                 return event
@@ -79,6 +81,8 @@ private final class LiveKeyboardShortcutCoordinator {
 }
 
 /// Pantalla principal en vivo de Secuencias para macOS (R5).
+/// Adapta su altura para verse completa sin recortes a 1440×790 y 1120×700 incluso con 2 avisos y 16 pistas (Punto 2).
+/// Observa solo estado estructural del motor (`store.engineState`) para evitar redibujos en cada sondeo (Punto 6).
 public struct MainLiveView: View {
     public enum SidebarTab: String, CaseIterable, Identifiable {
         case setlist
@@ -88,21 +92,53 @@ public struct MainLiveView: View {
     }
 
     @Bindable var store: AppSessionStore
-    @State private var sidebarTab: SidebarTab = .setlist
+    private let layoutSizeOverride: CGSize?
+    private let enforceWindowMinimumFrame: Bool
 
-    public init(store: AppSessionStore) {
+    @State private var sidebarTab: SidebarTab = .setlist
+    @State private var measuredContainerSize: CGSize?
+
+    public init(
+        store: AppSessionStore,
+        layoutSizeOverride: CGSize? = nil,
+        enforceWindowMinimumFrame: Bool = true
+    ) {
         self.store = store
+        self.layoutSizeOverride = layoutSizeOverride
+        self.enforceWindowMinimumFrame = enforceWindowMinimumFrame
+    }
+
+    private var visibleNoticeCount: Int {
+        store.alerts.count
+            + (store.cueMusicOverlap != nil ? 1 : 0)
+            + (store.pendingSongSwitch != nil ? 1 : 0)
+    }
+
+    private var activeLayoutMetrics: LiveLayoutMetrics {
+        let referenceSize = layoutSizeOverride
+            ?? measuredContainerSize
+            ?? CGSize(
+                width: LiveLayoutMetrics.minimumWindowWidth,
+                height: LiveLayoutMetrics.minimumWindowHeight
+            )
+        return LiveLayoutMetrics.compute(
+            availableWidth: referenceSize.width,
+            availableHeight: referenceSize.height,
+            noticeCount: visibleNoticeCount
+        )
     }
 
     public var body: some View {
+        let metrics = activeLayoutMetrics
+
         ZStack {
             LiveTheme.canvasBackground
                 .ignoresSafeArea()
 
             VStack(spacing: 0) {
-                topStatusBar
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
+                topStatusBar(metrics: metrics)
+                    .padding(.horizontal, metrics.outerHorizontalPadding + 2)
+                    .padding(.vertical, metrics.topBarVerticalPadding)
                     .background(LiveTheme.panelBackground)
                     .overlay(alignment: .bottom) {
                         Rectangle()
@@ -110,36 +146,48 @@ public struct MainLiveView: View {
                             .frame(height: store.isLiveModeActive ? 2 : 1)
                     }
 
-                // Banda de alertas operativas críticas y avisos (R3 / R4)
+                // Banda de alertas operativas compactas en una línea (R3 / R4 / Punto 2)
                 if !store.alerts.isEmpty {
-                    alertsStrip
-                        .padding(.horizontal, 16)
-                        .padding(.top, 10)
+                    alertsStrip(metrics: metrics)
+                        .padding(.horizontal, metrics.outerHorizontalPadding)
+                        .padding(.top, metrics.noticeTopPadding)
                 }
 
-                // Aviso de segunda pulsación al intentar cambiar de canción en reproducción (R5)
+                // Aviso C3 compacto de una línea cuando Click o Guía comparten salida con música
+                if let overlap = store.cueMusicOverlap {
+                    cueMusicOverlapBanner(overlap, metrics: metrics)
+                        .padding(.horizontal, metrics.outerHorizontalPadding)
+                        .padding(.top, metrics.noticeTopPadding)
+                }
+
+                // Aviso compacto de una línea de segunda pulsación al cambiar de canción en reproducción (R5)
                 if let pending = store.pendingSongSwitch {
-                    pendingSongSwitchBanner(pending)
-                        .padding(.horizontal, 16)
-                        .padding(.top, 10)
+                    pendingSongSwitchBanner(pending, metrics: metrics)
+                        .padding(.horizontal, metrics.outerHorizontalPadding)
+                        .padding(.top, metrics.noticeTopPadding)
                 }
 
-                // Contenido principal: columna izquierda (Setlist/Biblioteca) + escenario principal en vivo
-                HStack(alignment: .top, spacing: 14) {
-                    leftSidebar
-                        .frame(width: 318)
+                // Parte superior: columna izquierda (Setlist/Biblioteca) + escenario principal en vivo
+                HStack(alignment: .top, spacing: metrics.outerHorizontalPadding) {
+                    leftSidebar(metrics: metrics)
+                        .frame(width: metrics.sidebarWidth)
+                        .frame(minHeight: 120, maxHeight: .infinity)
 
-                    ScrollView {
-                        VStack(spacing: 12) {
-                            nowAndNextHeader
-                            WaveformTimelineView(store: store)
-                            largeTransportControls
-                            LiveMixerView(store: store)
-                        }
+                    VStack(spacing: metrics.sectionVerticalSpacing) {
+                        nowAndNextHeader(metrics: metrics)
+                        WaveformTimelineView(store: store, metrics: metrics)
+                        largeTransportControls(metrics: metrics)
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .frame(maxWidth: .infinity)
                 }
-                .padding(14)
+                .padding(.horizontal, metrics.outerHorizontalPadding)
+                .padding(.top, metrics.sectionVerticalSpacing)
+                .frame(maxHeight: .infinity)
+
+                // Consola vertical por pista a todo el ancho de la ventana (E1: 16 pistas + maestro caben en 1440 pt)
+                LiveMixerView(store: store, metrics: metrics)
+                    .padding(.horizontal, metrics.outerHorizontalPadding)
+                    .padding(.vertical, metrics.consoleOuterVerticalPadding)
             }
 
             // Superposición de progreso de importación (fuera del hilo principal)
@@ -147,8 +195,22 @@ public struct MainLiveView: View {
                 importProgressOverlay
             }
         }
+        .background(
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear {
+                        updateMeasuredSize(proxy.size)
+                    }
+                    .onChange(of: proxy.size) { _, newSize in
+                        updateMeasuredSize(newSize)
+                    }
+            }
+        )
         .preferredColorScheme(.dark)
-        .frame(minWidth: 1120, minHeight: 720)
+        .frame(
+            minWidth: enforceWindowMinimumFrame ? LiveLayoutMetrics.minimumWindowWidth : nil,
+            minHeight: enforceWindowMinimumFrame ? LiveLayoutMetrics.minimumWindowHeight : nil
+        )
         .sheet(isPresented: $store.isRoutingSheetPresented) {
             AudioRoutingSheet(store: store)
         }
@@ -160,6 +222,15 @@ public struct MainLiveView: View {
         }
         .sheet(item: $store.editingMetadataSong) { song in
             SongMetadataEditorSheet(store: store, song: song)
+        }
+        .sheet(isPresented: $store.isConfirmingRecommendedRoutes) {
+            if let overlap = store.cueMusicOverlap {
+                RecommendedRoutesConfirmationSheet(
+                    store: store,
+                    overlap: overlap,
+                    device: store.engineState.activeDevice
+                )
+            }
         }
         .alert(
             "Resultado de la importación",
@@ -189,14 +260,25 @@ public struct MainLiveView: View {
         }
     }
 
+    private func updateMeasuredSize(_ size: CGSize) {
+        guard layoutSizeOverride == nil, size.width > 100, size.height > 100 else { return }
+        if let existing = measuredContainerSize,
+           abs(existing.width - size.width) < 1.0,
+           abs(existing.height - size.height) < 1.0 {
+            return
+        }
+        measuredContainerSize = size
+    }
+
     // MARK: - Barra superior
 
-    private var topStatusBar: some View {
-        HStack(spacing: 12) {
+    private func topStatusBar(metrics: LiveLayoutMetrics) -> some View {
+        let compact = metrics.isCompactTransport
+        return HStack(spacing: compact ? 8 : 10) {
             // Identidad propia
-            HStack(spacing: 8) {
+            HStack(spacing: 7) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
                         .fill(
                             LinearGradient(
                                 colors: [LiveTheme.accentCue, LiveTheme.accentPlay],
@@ -204,53 +286,57 @@ public struct MainLiveView: View {
                                 endPoint: .bottomTrailing
                             )
                         )
-                        .frame(width: 30, height: 30)
+                        .frame(width: compact ? 24 : 28, height: compact ? 24 : 28)
                     Image(systemName: "waveform")
-                        .font(.system(size: 15, weight: .bold))
+                        .font(.system(size: compact ? 12 : 14, weight: .bold))
                         .foregroundStyle(.black)
                 }
 
                 VStack(alignment: .leading, spacing: 0) {
                     Text("Secuencias")
-                        .font(.system(size: 16, weight: .bold))
+                        .font(.system(size: compact ? 14 : 15, weight: .bold))
                         .foregroundStyle(LiveTheme.textPrimary)
+                        .lineLimit(1)
                     if store.launchConfiguration.useSimulatedAudio {
                         Text("MODO SIMULADO • SIN SONIDO")
-                            .font(.system(size: 9, weight: .black))
+                            .font(.system(size: 8.5, weight: .black))
                             .foregroundStyle(LiveTheme.accentCue)
+                            .lineLimit(1)
                     }
                 }
             }
 
-            Spacer()
+            Spacer(minLength: 4)
 
             // Pastilla de estado de interfaz de audio
             Button {
                 store.isRoutingSheetPresented = true
             } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     Circle()
                         .fill(deviceStatusDotColor)
-                        .frame(width: 9, height: 9)
+                        .frame(width: 8, height: 8)
 
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(store.snapshot.activeDevice?.name ?? "Seleccionar interfaz de audio")
-                            .font(.system(size: 12, weight: .bold))
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(store.engineState.activeDevice?.name ?? "Seleccionar interfaz de audio")
+                            .font(.system(size: 11.5, weight: .bold))
                             .foregroundStyle(LiveTheme.textPrimary)
                             .lineLimit(1)
+                            .truncationMode(.tail)
                         Text(deviceStatusSubtitle)
-                            .font(.system(size: 10, design: .monospaced))
+                            .font(.system(size: 9.5, design: .monospaced))
                             .foregroundStyle(LiveTheme.textSecondary)
+                            .lineLimit(1)
                     }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
+                .padding(.horizontal, 10)
+                .padding(.vertical, compact ? 4 : 5)
                 .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
                         .fill(LiveTheme.elevatedSurface)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
                         .strokeBorder(deviceStatusDotColor.opacity(0.45), lineWidth: 1)
                 )
             }
@@ -261,21 +347,23 @@ public struct MainLiveView: View {
             Button {
                 store.isRemoteControlSheetPresented = true
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     Image(systemName: store.remoteStatus.isRunning ? "wifi" : "wifi.slash")
+                        .font(.system(size: 11))
                         .foregroundStyle(store.remoteStatus.isRunning ? LiveTheme.accentCue : LiveTheme.textMuted)
                     Text(remoteStatusPillLabel)
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(store.remoteStatus.isRunning ? LiveTheme.textPrimary : LiveTheme.textSecondary)
+                        .lineLimit(1)
                 }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 8)
+                .padding(.horizontal, 9)
+                .padding(.vertical, compact ? 5 : 6)
                 .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
                         .fill(LiveTheme.elevatedSurface)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
                         .strokeBorder(
                             store.remoteStatus.isRunning ? LiveTheme.accentCue.opacity(0.6) : LiveTheme.borderSubtle,
                             lineWidth: 1
@@ -289,22 +377,24 @@ public struct MainLiveView: View {
             Button {
                 store.isDiagnosticsSheetPresented = true
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     Image(systemName: "gauge.with.dots.needle.67percent")
-                        .foregroundStyle(store.diagnostics.underrunCount == 0 && store.diagnostics.diskReadErrorCount == 0 ? LiveTheme.accentPlay : LiveTheme.accentDanger)
-                    Text("Underruns: \(store.diagnostics.underrunCount)")
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(store.diagnostics.underrunCount == 0 ? LiveTheme.textPrimary : LiveTheme.accentDanger)
+                        .font(.system(size: 11))
+                        .foregroundStyle(store.diagnosticsUnderrunCount == 0 && store.diagnosticsDiskReadErrorCount == 0 ? LiveTheme.accentPlay : LiveTheme.accentDanger)
+                    Text("Underruns: \(store.diagnosticsUnderrunCount)")
+                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(store.diagnosticsUnderrunCount == 0 ? LiveTheme.textPrimary : LiveTheme.accentDanger)
+                        .lineLimit(1)
                 }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 8)
+                .padding(.horizontal, 9)
+                .padding(.vertical, compact ? 5 : 6)
                 .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
                         .fill(LiveTheme.elevatedSurface)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(store.diagnostics.underrunCount == 0 ? LiveTheme.borderSubtle : LiveTheme.accentDanger, lineWidth: 1)
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(store.diagnosticsUnderrunCount == 0 ? LiveTheme.borderSubtle : LiveTheme.accentDanger, lineWidth: 1)
                 )
             }
             .buttonStyle(.plain)
@@ -316,19 +406,21 @@ public struct MainLiveView: View {
                     await store.toggleLiveMode()
                 }
             } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     Image(systemName: store.isLiveModeActive ? "lock.shield.fill" : "lock.open")
-                        .font(.system(size: 14, weight: .bold))
+                        .font(.system(size: 12.5, weight: .bold))
                     VStack(alignment: .leading, spacing: 0) {
                         Text(store.isLiveModeActive ? "MODO EN VIVO" : "MODO EDICIÓN")
-                            .font(.system(size: 12, weight: .black))
-                        Text(store.isLiveModeActive ? "Edición bloqueada • Sin reposo" : "Pulsa para bloquear edición")
-                            .font(.system(size: 9, weight: .medium))
+                            .font(.system(size: 11, weight: .black))
+                            .lineLimit(1)
+                        Text(store.isLiveModeActive ? "Bloqueado • Sin reposo" : "Bloquear edición")
+                            .font(.system(size: 8.5, weight: .medium))
                             .opacity(0.85)
+                            .lineLimit(1)
                     }
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 7)
+                .padding(.horizontal, 12)
+                .padding(.vertical, compact ? 4 : 5)
                 .background(
                     Capsule()
                         .fill(store.isLiveModeActive ? LiveTheme.accentLive : LiveTheme.elevatedSurface)
@@ -353,29 +445,29 @@ public struct MainLiveView: View {
     }
 
     private var deviceStatusDotColor: Color {
-        if case .disconnected = store.snapshot.deviceConnectionState {
+        if case .disconnected = store.engineState.deviceConnectionState {
             return LiveTheme.accentDanger
         }
-        if store.snapshot.activeDevice == nil {
+        if store.engineState.activeDevice == nil {
             return LiveTheme.accentWarning
         }
-        if store.snapshot.routingValidation?.isValid == false {
+        if store.engineState.routingValidation?.isValid == false {
             return LiveTheme.accentDanger
         }
-        if abs(store.diagnostics.sampleRate - LibraryAudioFormat.sampleRate) > 1.0 {
+        if abs(store.diagnosticsSampleRate - LibraryAudioFormat.sampleRate) > 1.0 {
             return LiveTheme.accentDanger
         }
-        if case .reconnectedAwaitingOperator = store.snapshot.deviceConnectionState {
+        if case .reconnectedAwaitingOperator = store.engineState.deviceConnectionState {
             return LiveTheme.accentWarning
         }
-        if store.snapshot.requiresRoutingReview {
+        if store.engineState.requiresRoutingReview {
             return LiveTheme.accentWarning
         }
         return LiveTheme.accentPlay
     }
 
     private var deviceStatusSubtitle: String {
-        switch store.snapshot.deviceConnectionState {
+        switch store.engineState.deviceConnectionState {
         case .unselected:
             return "Sin interfaz • No usa bocinas de Mac"
         case .disconnected(_, let name, _):
@@ -388,10 +480,10 @@ public struct MainLiveView: View {
         }
     }
 
-    // MARK: - Banda de alertas operativas
+    // MARK: - Banda de alertas operativas compactas (una línea, Punto 2)
 
-    private var alertsStrip: some View {
-        VStack(spacing: 6) {
+    private func alertsStrip(metrics: LiveLayoutMetrics) -> some View {
+        VStack(spacing: 4) {
             ForEach(store.alerts) { alert in
                 let accent: Color = {
                     switch alert.severity {
@@ -401,32 +493,33 @@ public struct MainLiveView: View {
                     }
                 }()
 
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     Image(systemName: alert.severity == .critical ? "exclamationmark.octagon.fill" : "exclamationmark.triangle.fill")
-                        .font(.system(size: 16))
+                        .font(.system(size: 12.5))
                         .foregroundStyle(accent)
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(alert.title)
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(LiveTheme.textPrimary)
-                        Text(alert.message)
-                            .font(.system(size: 12))
-                            .foregroundStyle(LiveTheme.textSecondary)
-                            .lineLimit(3)
-                    }
+                    Text(alert.title)
+                        .font(.system(size: 11.5, weight: .bold))
+                        .foregroundStyle(LiveTheme.textPrimary)
+                        .lineLimit(1)
 
-                    Spacer()
+                    Text("— \(alert.message)")
+                        .font(.system(size: 11))
+                        .foregroundStyle(LiveTheme.textSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 6)
 
                     if alert.kind == .deviceUnselected || alert.kind == .routingInvalid || alert.kind == .routingReview || alert.kind == .deviceDisconnected || alert.kind == .sampleRateError {
                         Button("Abrir salidas") {
                             store.isRoutingSheetPresented = true
                         }
                         .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .controlSize(.mini)
                     }
 
-                    if alert.kind == .routingReview && store.snapshot.routingValidation?.isValid == true {
+                    if alert.kind == .routingReview && store.engineState.routingValidation?.isValid == true {
                         Button("Confirmar ruta") {
                             Task {
                                 await store.acknowledgeRoutingReview()
@@ -434,7 +527,7 @@ public struct MainLiveView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(LiveTheme.accentPlay)
-                        .controlSize(.small)
+                        .controlSize(.mini)
                     }
 
                     if alert.kind == .diskReadError {
@@ -442,7 +535,7 @@ public struct MainLiveView: View {
                             store.isDiagnosticsSheetPresented = true
                         }
                         .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .controlSize(.mini)
                     }
 
                     if alert.isDismissible {
@@ -450,48 +543,89 @@ public struct MainLiveView: View {
                             store.dismissAlert(alert)
                         } label: {
                             Image(systemName: "xmark")
-                                .font(.system(size: 11, weight: .bold))
+                                .font(.system(size: 10, weight: .bold))
                         }
                         .buttonStyle(.plain)
                         .foregroundStyle(LiveTheme.textSecondary)
                     }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
+                .padding(.horizontal, 10)
+                .padding(.vertical, metrics.noticeVerticalPadding)
                 .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(accent.opacity(0.16))
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .strokeBorder(accent.opacity(0.6), lineWidth: 1)
                 )
+                .help("\(alert.title): \(alert.message)")
             }
         }
     }
 
-    private func pendingSongSwitchBanner(_ pending: PendingSongSwitch) -> some View {
-        HStack(spacing: 12) {
+    private func cueMusicOverlapBanner(_ overlap: CueMusicOverlapReport, metrics: LiveLayoutMetrics) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 12.5, weight: .bold))
+                .foregroundStyle(LiveTheme.accentWarning)
+
+            Text("Click o Guía comparten salida con música")
+                .font(.system(size: 11.5, weight: .bold))
+                .foregroundStyle(LiveTheme.textPrimary)
+                .lineLimit(1)
+
+            Text("— \(overlap.messageES)")
+                .font(.system(size: 11))
+                .foregroundStyle(LiveTheme.textSecondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Spacer(minLength: 6)
+
+            if !store.isLiveModeActive {
+                Button("Usar rutas recomendadas") {
+                    store.isConfirmingRecommendedRoutes = true
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(LiveTheme.accentWarning)
+                .controlSize(.mini)
+                .accessibilityLabel("Usar rutas recomendadas para separar Click y Guía de la música")
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, metrics.noticeVerticalPadding)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(LiveTheme.accentWarning.opacity(0.18))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(LiveTheme.accentWarning.opacity(0.75), lineWidth: 1)
+        )
+        .help(overlap.messageES)
+    }
+
+    private func pendingSongSwitchBanner(_ pending: PendingSongSwitch, metrics: LiveLayoutMetrics) -> some View {
+        HStack(spacing: 8) {
             Image(systemName: "hand.tap.fill")
-                .font(.system(size: 18, weight: .bold))
+                .font(.system(size: 13, weight: .bold))
                 .foregroundStyle(.black)
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Confirma el cambio de canción con una segunda pulsación")
-                    .font(.system(size: 13, weight: .black))
-                    .foregroundStyle(.black)
-                Text("Pulsa otra vez sobre «\(pending.songTitle)» (o el botón «Confirmar cambio») para detener la canción actual y cargar la nueva.")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.black.opacity(0.85))
-            }
+            Text("Confirma el cambio a «\(pending.songTitle)» con una segunda pulsación")
+                .font(.system(size: 11.5, weight: .black))
+                .foregroundStyle(.black)
+                .lineLimit(1)
+                .truncationMode(.tail)
 
-            Spacer()
+            Spacer(minLength: 6)
 
             Button("Cancelar") {
                 store.cancelPendingSongSwitch()
             }
             .buttonStyle(.bordered)
             .tint(.black)
+            .controlSize(.mini)
 
             Button("Confirmar cambio") {
                 Task {
@@ -500,19 +634,20 @@ public struct MainLiveView: View {
             }
             .buttonStyle(.borderedProminent)
             .tint(.black)
+            .controlSize(.mini)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 10)
+        .padding(.vertical, metrics.noticeVerticalPadding)
         .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(LiveTheme.accentWarning)
         )
     }
 
     // MARK: - Columna izquierda (Setlist y Biblioteca)
 
-    private var leftSidebar: some View {
-        VStack(spacing: 10) {
+    private func leftSidebar(metrics: LiveLayoutMetrics) -> some View {
+        VStack(spacing: metrics.sectionVerticalSpacing) {
             Picker("", selection: $sidebarTab) {
                 Text("Setlist").tag(SidebarTab.setlist)
                 Text("Biblioteca (\(store.songs.count))").tag(SidebarTab.library)
@@ -526,43 +661,43 @@ public struct MainLiveView: View {
                 LibrarySidebarView(store: store)
             }
         }
-        .stageCard(padding: 12)
-        .frame(maxHeight: .infinity)
+        .stageCard(padding: metrics.cardPadding)
     }
 
-    // MARK: - Tarjeta Canción Actual y Siguiente (R5)
+    // MARK: - Tarjeta Canción Actual y Siguiente (R5 / Punto 2)
 
-    private var nowAndNextHeader: some View {
-        HStack(spacing: 12) {
+    private func nowAndNextHeader(metrics: LiveLayoutMetrics) -> some View {
+        HStack(alignment: .top, spacing: metrics.outerHorizontalPadding) {
             // Canción actual
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: metrics.cardInnerSpacing) {
+                HStack(spacing: 6) {
                     Text("CANCIÓN ACTUAL")
-                        .font(.system(size: 11, weight: .bold))
+                        .font(.system(size: 10, weight: .bold))
                         .foregroundStyle(LiveTheme.textMuted)
 
                     transportBadge
 
-                    Spacer()
+                    Spacer(minLength: 4)
 
                     if let song = store.currentSong, !store.isEditingLocked {
                         Button {
                             store.editingMetadataSong = song
                         } label: {
                             Label("Editar", systemImage: "pencil")
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(.system(size: 10.5, weight: .semibold))
                         }
                         .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .controlSize(.mini)
                     }
                 }
 
                 Text(store.currentSong?.title ?? "Ninguna canción seleccionada")
-                    .font(.system(size: 28, weight: .bold))
+                    .font(.system(size: metrics.songTitleFontSize, weight: .bold))
                     .foregroundStyle(LiveTheme.textPrimary)
                     .lineLimit(1)
+                    .truncationMode(.tail)
 
-                HStack(spacing: 10) {
+                HStack(spacing: 6) {
                     if let song = store.currentSong {
                         if let key = song.musicalKey {
                             metadataChip("Tono \(key.rawValue)", accent: LiveTheme.accentCue)
@@ -580,79 +715,83 @@ public struct MainLiveView: View {
                             )
                         }
                     } else {
-                        Text("Importa una carpeta en Biblioteca y agrégala al setlist para comenzar.")
-                            .font(.system(size: 12))
+                        Text("Importa una carpeta en Biblioteca y agrégala al setlist.")
+                            .font(.system(size: 11))
                             .foregroundStyle(LiveTheme.textMuted)
+                            .lineLimit(1)
                     }
                 }
             }
             .stageCard(
-                padding: 14,
-                borderColor: store.snapshot.transportState.isActivelyPlaying
+                padding: metrics.cardPadding,
+                borderColor: store.engineState.transportState.isActivelyPlaying
                     ? LiveTheme.accentPlay.opacity(0.75)
                     : LiveTheme.borderSubtle
             )
             .frame(maxWidth: .infinity, alignment: .leading)
 
             // Canción siguiente
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: metrics.cardInnerSpacing) {
                 HStack {
                     Text("SIGUIENTE")
-                        .font(.system(size: 11, weight: .bold))
+                        .font(.system(size: 10, weight: .bold))
                         .foregroundStyle(LiveTheme.textMuted)
                     Spacer()
                     if store.nextSong != nil {
                         HStack(spacing: 4) {
                             Circle()
-                                .fill(store.snapshot.isNextSongPreloaded ? LiveTheme.accentPlay : LiveTheme.accentWarning)
-                                .frame(width: 7, height: 7)
-                            Text(store.snapshot.isNextSongPreloaded ? "Precargada" : "Precargando…")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(store.snapshot.isNextSongPreloaded ? LiveTheme.accentPlay : LiveTheme.accentWarning)
+                                .fill(store.engineState.isNextSongPreloaded ? LiveTheme.accentPlay : LiveTheme.accentWarning)
+                                .frame(width: 6, height: 6)
+                            Text(store.engineState.isNextSongPreloaded ? "Precargada" : "Precargando…")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundStyle(store.engineState.isNextSongPreloaded ? LiveTheme.accentPlay : LiveTheme.accentWarning)
                         }
                     }
                 }
 
                 if let nextSong = store.nextSong {
                     Text(nextSong.title)
-                        .font(.system(size: 19, weight: .bold))
+                        .font(.system(size: metrics.nextTitleFontSize, weight: .bold))
                         .foregroundStyle(LiveTheme.textPrimary)
-                        .lineLimit(2)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
 
-                    HStack(spacing: 8) {
+                    HStack(spacing: 6) {
                         if let key = nextSong.musicalKey {
                             Text("Tono \(key.rawValue)")
-                                .font(.system(size: 12, weight: .bold))
+                                .font(.system(size: 11, weight: .bold))
                                 .foregroundStyle(LiveTheme.accentCue)
                         }
                         if let bpm = nextSong.tempoBPM {
                             Text("\(Int(bpm.rounded())) BPM")
-                                .font(.system(size: 12, design: .monospaced))
+                                .font(.system(size: 11, design: .monospaced))
                                 .foregroundStyle(LiveTheme.textSecondary)
                         }
                         Spacer()
                         Text(TimeFormatting.mmss(nextSong.effectiveDurationSeconds))
-                            .font(.system(size: 12, design: .monospaced))
+                            .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(LiveTheme.textSecondary)
                     }
                 } else {
                     Text("Fin del setlist")
-                        .font(.system(size: 18, weight: .semibold))
+                        .font(.system(size: metrics.nextTitleFontSize, weight: .semibold))
                         .foregroundStyle(LiveTheme.textMuted)
-                    Text("No hay más canciones después de la actual.")
-                        .font(.system(size: 11))
+                        .lineLimit(1)
+                    Text("No hay más canciones después.")
+                        .font(.system(size: 10.5))
                         .foregroundStyle(LiveTheme.textMuted)
+                        .lineLimit(1)
                 }
             }
-            .stageCard(padding: 14, borderColor: store.nextSong != nil ? LiveTheme.accentCue.opacity(0.35) : LiveTheme.borderSubtle)
-            .frame(width: 280, alignment: .leading)
+            .stageCard(padding: metrics.cardPadding, borderColor: store.nextSong != nil ? LiveTheme.accentCue.opacity(0.35) : LiveTheme.borderSubtle)
+            .frame(width: metrics.nextCardWidth, alignment: .leading)
         }
     }
 
     private var transportBadge: some View {
         let label: String
         let color: Color
-        switch store.snapshot.transportState {
+        switch store.engineState.transportState {
         case .playing:
             label = "REPRODUCIENDO"
             color = LiveTheme.accentPlay
@@ -665,55 +804,60 @@ public struct MainLiveView: View {
         }
 
         return Text(label)
-            .font(.system(size: 10, weight: .black))
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
+            .font(.system(size: 9.5, weight: .black))
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
             .background(Capsule().fill(color.opacity(0.22)))
             .foregroundStyle(color)
     }
 
     private func metadataChip(_ text: String, accent: Color) -> some View {
         Text(text)
-            .font(.system(size: 11, weight: .semibold))
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
+            .font(.system(size: 10.5, weight: .semibold))
+            .lineLimit(1)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
             .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
                     .fill(LiveTheme.elevatedSurface)
             )
             .foregroundStyle(accent)
     }
 
-    // MARK: - Botones grandes de transporte en vivo (R5)
+    // MARK: - Botones grandes de transporte en vivo (R5 / Punto 2)
 
-    private var largeTransportControls: some View {
-        let isPlaying = store.snapshot.transportState.isActivelyPlaying
+    private func largeTransportControls(metrics: LiveLayoutMetrics) -> some View {
+        let isPlaying = store.engineState.transportState.isActivelyPlaying
         let hasSong = (store.currentSong != nil)
         let isFaded = store.isMusicalFadedOrFading
         let isNextArmed = (store.pendingSongSwitch?.targetItemID == store.nextSetlistItem?.id && store.nextSetlistItem != nil)
+        let h = metrics.transportButtonHeight
+        let compact = metrics.isCompactTransport
 
-        return HStack(spacing: 12) {
+        return HStack(spacing: compact ? 8 : 10) {
             // Botón gigante REPRODUCIR / PAUSAR [Espacio]
             Button {
                 Task {
                     await store.togglePlayPause()
                 }
             } label: {
-                HStack(spacing: 12) {
+                HStack(spacing: compact ? 8 : 10) {
                     Image(systemName: isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 24, weight: .bold))
-                    VStack(alignment: .leading, spacing: 1) {
+                        .font(.system(size: compact ? 18 : 22, weight: .bold))
+                    VStack(alignment: .leading, spacing: 0) {
                         Text(isPlaying ? "PAUSAR" : "REPRODUCIR")
-                            .font(.system(size: 18, weight: .black))
+                            .font(.system(size: compact ? 15 : 17, weight: .black))
+                            .lineLimit(1)
                         Text("Atajo: Espacio")
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.system(size: compact ? 9.5 : 10.5, weight: .semibold))
                             .opacity(0.8)
+                            .lineLimit(1)
                     }
                 }
                 .frame(maxWidth: .infinity)
-                .frame(height: 64)
+                .frame(height: h)
                 .background(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(isPlaying ? LiveTheme.accentPause : LiveTheme.accentPlay)
                 )
                 .foregroundStyle(.black)
@@ -728,19 +872,20 @@ public struct MainLiveView: View {
                     await store.returnToStart()
                 }
             } label: {
-                VStack(spacing: 4) {
+                VStack(spacing: 2) {
                     Image(systemName: "backward.end.fill")
-                        .font(.system(size: 20, weight: .bold))
+                        .font(.system(size: compact ? 15 : 18, weight: .bold))
                     Text("INICIO")
-                        .font(.system(size: 12, weight: .black))
+                        .font(.system(size: compact ? 10.5 : 11.5, weight: .black))
+                        .lineLimit(1)
                 }
-                .frame(width: 124, height: 64)
+                .frame(width: metrics.transportReturnWidth, height: h)
                 .background(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(LiveTheme.elevatedSurface)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .strokeBorder(LiveTheme.borderStrong, lineWidth: 1)
                 )
                 .foregroundStyle(LiveTheme.textPrimary)
@@ -756,25 +901,27 @@ public struct MainLiveView: View {
                     await store.toggleMusicalFade()
                 }
             } label: {
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     Image(systemName: isFaded ? "arrow.uturn.up.circle.fill" : "waveform.path.ecg")
-                        .font(.system(size: 20, weight: .bold))
-                    VStack(alignment: .leading, spacing: 1) {
+                        .font(.system(size: compact ? 16 : 19, weight: .bold))
+                    VStack(alignment: .leading, spacing: 0) {
                         Text(isFaded ? "RESTAURAR" : "FADE")
-                            .font(.system(size: 15, weight: .black))
-                        Text(isFaded ? "Subir pistas [F]" : "Baja pistas • Click sigue [F]")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.system(size: compact ? 13 : 14.5, weight: .black))
+                            .lineLimit(1)
+                        Text(isFaded ? "Subir pistas [F]" : "Click sigue [F]")
+                            .font(.system(size: compact ? 9 : 10, weight: .semibold))
                             .opacity(0.85)
+                            .lineLimit(1)
                     }
                 }
-                .padding(.horizontal, 16)
-                .frame(minWidth: 210, minHeight: 64, maxHeight: 64)
+                .padding(.horizontal, 12)
+                .frame(minWidth: metrics.transportFadeMinWidth, minHeight: h, maxHeight: h)
                 .background(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(isFaded ? LiveTheme.accentFade : LiveTheme.accentFade.opacity(0.24))
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .strokeBorder(LiveTheme.accentFade, lineWidth: 1.5)
                 )
                 .foregroundStyle(.white)
@@ -789,19 +936,20 @@ public struct MainLiveView: View {
                     await store.requestLoadNextSong()
                 }
             } label: {
-                VStack(spacing: 4) {
+                VStack(spacing: 2) {
                     Image(systemName: "forward.end.fill")
-                        .font(.system(size: 20, weight: .bold))
+                        .font(.system(size: compact ? 15 : 18, weight: .bold))
                     Text(isNextArmed ? "CONFIRMAR" : "SIGUIENTE")
-                        .font(.system(size: 12, weight: .black))
+                        .font(.system(size: compact ? 10.5 : 11.5, weight: .black))
+                        .lineLimit(1)
                 }
-                .frame(width: 132, height: 64)
+                .frame(width: metrics.transportNextWidth, height: h)
                 .background(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(isNextArmed ? LiveTheme.accentWarning : LiveTheme.elevatedSurface)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .strokeBorder(isNextArmed ? LiveTheme.accentWarning : LiveTheme.borderStrong, lineWidth: 1.2)
                 )
                 .foregroundStyle(isNextArmed ? .black : LiveTheme.textPrimary)
@@ -879,5 +1027,84 @@ public struct MainLiveView: View {
 
     private func removeKeyboardShortcutsMonitor() {
         LiveKeyboardShortcutCoordinator.shared.uninstall(for: store)
+    }
+}
+
+/// Hoja de vista previa y confirmación para aplicar las rutas recomendadas (C3).
+private struct RecommendedRoutesConfirmationSheet: View {
+    @Bindable var store: AppSessionStore
+    let overlap: CueMusicOverlapReport
+    let device: AudioOutputDeviceInfo?
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Aplicar rutas recomendadas")
+                .font(.title3.bold())
+
+            Text("Así quedarían las salidas de las pistas de «\(store.currentSong?.title ?? "la canción actual")» en «\(device?.name ?? "esta interfaz")» para separar Click y Guía de la música:")
+                .font(.system(size: 12))
+                .foregroundStyle(LiveTheme.textSecondary)
+
+            ScrollView {
+                VStack(spacing: 6) {
+                    ForEach(overlap.recommendedChanges) { change in
+                        let changed = change.currentAssignment != change.recommendedAssignment
+                        HStack(spacing: 10) {
+                            Text(change.trackName)
+                                .font(.system(size: 12, weight: .semibold))
+                                .frame(width: 150, alignment: .leading)
+                                .lineLimit(1)
+
+                            Text(change.category.displayNameES)
+                                .font(.system(size: 11))
+                                .foregroundStyle(LiveTheme.categoryColor(for: change.category))
+                                .frame(width: 85, alignment: .leading)
+
+                            Text(change.currentAssignment.formattedLabel(for: device))
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(changed ? LiveTheme.accentWarning : LiveTheme.textSecondary)
+                                .frame(width: 100, alignment: .trailing)
+
+                            Image(systemName: "arrow.right")
+                                .font(.system(size: 10))
+                                .foregroundStyle(LiveTheme.textMuted)
+
+                            Text(change.recommendedAssignment.formattedLabel(for: device))
+                                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                .foregroundStyle(changed ? LiveTheme.accentPlay : LiveTheme.textSecondary)
+                                .frame(width: 100, alignment: .leading)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(LiveTheme.elevatedSurface)
+                        )
+                    }
+                }
+            }
+            .frame(maxHeight: 280)
+
+            HStack {
+                Spacer()
+                Button("Cancelar") {
+                    store.isConfirmingRecommendedRoutes = false
+                    dismiss()
+                }
+                Button("Confirmar y aplicar") {
+                    Task {
+                        await store.applyRecommendedRoutesForCurrentSong()
+                        dismiss()
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(LiveTheme.accentPlay)
+            }
+        }
+        .padding(20)
+        .frame(width: 560)
+        .background(LiveTheme.canvasBackground)
+        .preferredColorScheme(.dark)
     }
 }

@@ -201,12 +201,12 @@ final class BusRoutingAndMixingTests: XCTestCase {
         let backend = SimulatedAudioOutputBackend(devices: [umc20, console32])
         let engine = AudioEngine(backend: backend, sleepController: MockSleepPreventionController())
 
-        // Probar canales 19-20 (ADAT 7-8) en la interfaz de 20 canales.
+        // Probar canales 19-20 (ADAT 7-8) en la interfaz de 20 canales (ruta por pista).
         _ = try engine.selectOutputDevice(uid: umc20.uid)
-        let validation20 = try engine.setBusOutput(.stereo(leftChannel: 19, rightChannel: 20), for: .keysPadsAndGuitars)
+        try engine.loadSong(song, audioURLResolver: { _ in fileURL })
+        let validation20 = try engine.setTrackOutputs(.stereo(leftChannel: 19, rightChannel: 20), forTrackIDs: [track.id])
         XCTAssertTrue(validation20.isValid)
 
-        try engine.loadSong(song, audioURLResolver: { _ in fileURL })
         try engine.play()
         let out20 = backend.renderTotalFrames(1_024, blockSize: 256)
         XCTAssertEqual(out20.count, 20)
@@ -216,9 +216,9 @@ final class BusRoutingAndMixingTests: XCTestCase {
             XCTAssertEqual(out20[ch].map { abs($0) }.max() ?? 0, 0.0, accuracy: 1e-7)
         }
 
-        // Probar canales 31-32 en una interfaz de 32 canales.
+        // Probar canales 31-32 en una interfaz de 32 canales (ruta por pista).
         _ = try engine.selectOutputDevice(uid: console32.uid)
-        let validation32 = try engine.setBusOutput(.stereo(leftChannel: 31, rightChannel: 32), for: .keysPadsAndGuitars)
+        let validation32 = try engine.setTrackOutputs(.stereo(leftChannel: 31, rightChannel: 32), forTrackIDs: [track.id])
         XCTAssertTrue(validation32.isValid)
 
         try engine.play()
@@ -290,28 +290,44 @@ final class BusRoutingAndMixingTests: XCTestCase {
         out = backend.renderTotalFrames(512, blockSize: 256)
         XCTAssertEqual(out[6][400], 0.4, accuracy: 1e-4)
 
-        // Reasignar trackB a bus bassAndLoops (salidas 5-6 -> índices 4-5; con rampa 240 baja + 240 sube = 480 muestras)
-        engine.setTrackBus(.bassAndLoops, trackID: trackB.id)
+        // Reasignar trackB directamente a salidas 5-6 (índices 4-5; con rampa 240 baja + 240 sube = 480 muestras)
+        _ = try engine.setTrackOutputs(.stereo(leftChannel: 5, rightChannel: 6), forTrackIDs: [trackB.id])
         out = backend.renderTotalFrames(512, blockSize: 256)
         XCTAssertEqual(out[6][500], 0.2, accuracy: 1e-4)
         XCTAssertEqual(out[4][500], 0.2, accuracy: 1e-4)
 
-        // Volumen de bus bassAndLoops a 0.5 -> 0.1
-        try engine.setBusVolume(0.5, for: .bassAndLoops)
+        // Fader maestro a 0.5 -> afecta todas las salidas (ch 7 = 0.1, ch 5 = 0.1)
+        try engine.setMasterVolume(0.5)
         out = backend.renderTotalFrames(512, blockSize: 256)
+        XCTAssertEqual(out[6][400], 0.1, accuracy: 1e-4)
         XCTAssertEqual(out[4][400], 0.1, accuracy: 1e-4)
 
-        // Mute de bus bassAndLoops -> 0.0
-        try engine.setBusMuted(true, for: .bassAndLoops)
+        // Mute de trackB -> salida 5 en 0.0 mientras trackA sigue en salida 7
+        engine.setTrackMuted(true, trackID: trackB.id)
         out = backend.renderTotalFrames(512, blockSize: 256)
         XCTAssertEqual(out[4][400], 0.0, accuracy: 1e-5)
+        XCTAssertEqual(out[6][400], 0.1, accuracy: 1e-4)
     }
 
-    /// R4: La ruta se guarda por dispositivo; al cambiar de interfaz pide revisar la ruta
-    /// y avisa si un bus apunta a una salida que no existe.
+    /// R4 / A6 / A8: La ruta se guarda por canción y dispositivo; al cambiar de interfaz pide revisar la ruta
+    /// y avisa si una pista apunta a una salida que no existe (dejándola en silencio).
     func testRoutingPersistsPerDeviceAndWarnsOnMissingOutputs() throws {
         let storeRoot = tempDir.appendingPathComponent("RoutingStore")
         let routingStore = try RoutingStore(rootURL: storeRoot)
+
+        let totalFrames: Int64 = 12_000
+        let urlClick = tempDir.appendingPathComponent("r_click.wav")
+        let urlKeys = tempDir.appendingPathComponent("r_keys.wav")
+        let urlVocals = tempDir.appendingPathComponent("r_vocals.wav")
+        try writeMonoConstantWAV48k(to: urlClick, totalFrames: totalFrames, value: 0.4)
+        try writeStereoConstantWAV48k(to: urlKeys, totalFrames: totalFrames, leftValue: 0.3, rightValue: 0.3)
+        try writeStereoConstantWAV48k(to: urlVocals, totalFrames: totalFrames, leftValue: 0.25, rightValue: 0.25)
+
+        let tClick = Track(name: "Click", originalFileName: "r_click.wav", originalFormat: .wav, relativeAudioPath: "r_click.wav", category: .click, channelCount: 1, frameCount: totalFrames)
+        let tKeys = Track(name: "Teclas", originalFileName: "r_keys.wav", originalFormat: .wav, relativeAudioPath: "r_keys.wav", category: .keys, channelCount: 2, frameCount: totalFrames)
+        let tVocals = Track(name: "Voces", originalFileName: "r_vocals.wav", originalFormat: .wav, relativeAudioPath: "r_vocals.wav", category: .vocals, channelCount: 2, frameCount: totalFrames)
+        let song = Song(title: "Persistencia", sourceFolderName: "Persist", durationFrames: totalFrames, tracks: [tClick, tKeys, tVocals])
+        let urls: [UUID: URL] = [tClick.id: urlClick, tKeys.id: urlKeys, tVocals.id: urlVocals]
 
         let dev10 = AudioOutputDeviceInfo(uid: "dev-10", name: "Interfaz Culto 10ch", outputChannelCount: 10)
         let dev2 = AudioOutputDeviceInfo(uid: "dev-2", name: "Interfaz Ensayo 2ch", outputChannelCount: 2)
@@ -322,36 +338,38 @@ final class BusRoutingAndMixingTests: XCTestCase {
             sleepController: MockSleepPreventionController()
         )
 
-        // Seleccionar interfaz 10ch y personalizar click -> salida 10 (mono).
+        // Seleccionar interfaz 10ch, cargar canción y personalizar click -> salida 10 (mono).
         _ = try engine.selectOutputDevice(uid: dev10.uid)
-        let valCustom = try engine.setBusOutput(.mono(channel: 10), for: .click)
+        try engine.loadSong(song, audioURLResolver: { urls[$0.id]! })
+        let valCustom = try engine.setTrackOutputs(.mono(channel: 10), forTrackIDs: [tClick.id])
         XCTAssertTrue(valCustom.isValid)
         engine.acknowledgeRoutingReview()
         XCTAssertFalse(engine.snapshot().requiresRoutingReview)
 
-        // Cambiar a interfaz 2ch -> DEBE pedir revisar la ruta.
+        // Cambiar a interfaz 2ch -> DEBE pedir revisar la ruta y aplicar predeterminados de 2 salidas a la canción.
         let switchReport = try engine.selectOutputDevice(uid: dev2.uid)
         XCTAssertTrue(switchReport.requiresRoutingReview)
         XCTAssertEqual(switchReport.previousDeviceUID, dev10.uid)
         XCTAssertTrue(switchReport.messagesES.contains { $0.contains("Revisa la ruta") })
-        XCTAssertEqual(switchReport.profile.state(for: .click).outputAssignment, .mono(channel: 1))
-        XCTAssertEqual(switchReport.profile.state(for: .drumsAndPercussion).outputAssignment, .mono(channel: 2))
+        let routesDev2 = engine.activeTrackRoutes()
+        XCTAssertEqual(routesDev2[tClick.id], .mono(channel: 1))
+        XCTAssertEqual(routesDev2[tKeys.id], .mono(channel: 2))
 
-        // Reabrir RoutingStore desde disco y comprobar que el perfil de dev-10 conservó click -> salida 10.
+        // Reabrir RoutingStore desde disco y comprobar que dev-10 conservó click -> salida 10.
         let reloadedStore = try RoutingStore(rootURL: storeRoot)
-        let savedDev10 = try XCTUnwrap(reloadedStore.profile(forDeviceUID: dev10.uid))
-        XCTAssertEqual(savedDev10.state(for: .click).outputAssignment, .mono(channel: 10))
+        let savedDev10Routes = reloadedStore.resolvedRoutes(for: song, device: dev10)
+        XCTAssertEqual(savedDev10Routes[tClick.id], .mono(channel: 10))
 
-        // Si dev-10 ahora reporta solo 6 salidas, validar debe advertir de los buses que apuntan a 7-8, 9-10 y 10.
+        // Si dev-10 ahora reporta solo 6 salidas, validar debe advertir de las pistas que apuntan a 7-8, 9-10 y 10.
         let shrunkDev10 = AudioOutputDeviceInfo(uid: dev10.uid, name: dev10.name, outputChannelCount: 6)
         backend.addOrUpdateDevice(shrunkDev10)
         let shrunkReport = try engine.selectOutputDevice(uid: dev10.uid)
         XCTAssertFalse(shrunkReport.validation.isValid)
         XCTAssertTrue(shrunkReport.requiresRoutingReview)
-        let invalidBusIDs = Set(shrunkReport.validation.invalidRoutes.map(\.busID))
-        XCTAssertTrue(invalidBusIDs.contains(.click))
-        XCTAssertTrue(invalidBusIDs.contains(.keysPadsAndGuitars))
-        XCTAssertTrue(invalidBusIDs.contains(.vocalsEffectsAndOther))
+        let invalidTrackIDs = Set(shrunkReport.validation.invalidTracks.map(\.trackID))
+        XCTAssertTrue(invalidTrackIDs.contains(tClick.id))
+        XCTAssertTrue(invalidTrackIDs.contains(tKeys.id))
+        XCTAssertTrue(invalidTrackIDs.contains(tVocals.id))
         XCTAssertTrue(shrunkReport.validation.warningsES.allSatisfy { $0.contains("no existe") })
     }
 

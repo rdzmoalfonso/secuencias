@@ -930,23 +930,13 @@ public final class RemoteControlRouter: @unchecked Sendable {
             return .success((rawCommandID, .cancelSongSwitch))
 
         case "setBusVolume":
-            guard let busIdText = raw.busId, let busID = BusID(rawValue: busIdText) else {
-                return .failure(.error(
-                    statusCode: 400,
-                    reasonPhrase: "Bad Request",
-                    code: "invalid_bus_id",
-                    messageES: "Identificador de bus no válido."
-                ))
-            }
-            guard let volume = raw.volume, volume.isFinite else {
-                return .failure(.error(
-                    statusCode: 400,
-                    reasonPhrase: "Bad Request",
-                    code: "invalid_volume",
-                    messageES: "Volumen de bus no válido."
-                ))
-            }
-            return .success((rawCommandID, .setBusVolume(busID: busID, volume: MixerGainBounds.clamp(volume))))
+            // Transición Entrega 3B (E11): los grupos/buses dejaron de intervenir en el sonido.
+            return .failure(.error(
+                statusCode: 410,
+                reasonPhrase: "Gone",
+                code: "bus_volume_unavailable",
+                messageES: "El volumen por grupo ya no está disponible; la mezcla ahora es por pista en la Mac."
+            ))
 
         default:
             // Cualquier otra acción (edición de setlist, biblioteca, rutas, interfaz, modo en vivo, alternar) está prohibida.

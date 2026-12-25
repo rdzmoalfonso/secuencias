@@ -23,12 +23,32 @@ public struct Track: Identifiable, Codable, Equatable, Hashable, Sendable {
     public let frameCount: Int64
     /// Duración original en muestras a 48 kHz antes del relleno de silencio.
     public let originalFrameCountAt48k: Int64
-    /// Volumen lineal de pista (0.0 a 1.5; 1.0 = 0 dB).
+    /// Volumen lineal del fader de pista (0.0 = -∞, 1.0 = 0 dB, ~1.995 = +6 dB).
     public var volume: Float
+    /// Ganancia previa de entrada en decibelios (-12.0 a +12.0 dB; 0.0 dB por defecto).
+    public var gainDB: Float
     /// Estado de silencio (mute).
     public var isMuted: Bool
     /// Estado de solo.
     public var isSolo: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case originalFileName
+        case originalFormat
+        case relativeAudioPath
+        case category
+        case busID
+        case channelCount
+        case sampleRate
+        case frameCount
+        case originalFrameCountAt48k
+        case volume
+        case gainDB
+        case isMuted
+        case isSolo
+    }
 
     public init(
         id: UUID = UUID(),
@@ -43,6 +63,7 @@ public struct Track: Identifiable, Codable, Equatable, Hashable, Sendable {
         frameCount: Int64,
         originalFrameCountAt48k: Int64? = nil,
         volume: Float = 1.0,
+        gainDB: Float = MixerGainBounds.defaultGainDB,
         isMuted: Bool = false,
         isSolo: Bool = false
     ) {
@@ -57,9 +78,36 @@ public struct Track: Identifiable, Codable, Equatable, Hashable, Sendable {
         self.sampleRate = sampleRate
         self.frameCount = frameCount
         self.originalFrameCountAt48k = originalFrameCountAt48k ?? frameCount
-        self.volume = volume
+        self.volume = MixerGainBounds.clamp(volume)
+        self.gainDB = MixerGainBounds.clampGainDB(gainDB)
         self.isMuted = isMuted
         self.isSolo = isSolo
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(UUID.self, forKey: .id)
+        self.name = try container.decode(String.self, forKey: .name)
+        self.originalFileName = try container.decode(String.self, forKey: .originalFileName)
+        self.originalFormat = try container.decode(AudioFileFormat.self, forKey: .originalFormat)
+        self.relativeAudioPath = try container.decode(String.self, forKey: .relativeAudioPath)
+        self.category = try container.decode(TrackCategory.self, forKey: .category)
+        self.busID = try container.decodeIfPresent(BusID.self, forKey: .busID) ?? self.category.defaultBusID
+        self.channelCount = try container.decode(Int.self, forKey: .channelCount)
+        self.sampleRate = try container.decode(Double.self, forKey: .sampleRate)
+        self.frameCount = try container.decode(Int64.self, forKey: .frameCount)
+        self.originalFrameCountAt48k = try container.decodeIfPresent(Int64.self, forKey: .originalFrameCountAt48k) ?? self.frameCount
+        let decodedVolume = try container.decodeIfPresent(Float.self, forKey: .volume) ?? MixerGainBounds.unity
+        self.volume = MixerGainBounds.clamp(decodedVolume)
+        let decodedGainDB = try container.decodeIfPresent(Float.self, forKey: .gainDB) ?? MixerGainBounds.defaultGainDB
+        self.gainDB = MixerGainBounds.clampGainDB(decodedGainDB)
+        self.isMuted = try container.decodeIfPresent(Bool.self, forKey: .isMuted) ?? false
+        self.isSolo = try container.decodeIfPresent(Bool.self, forKey: .isSolo) ?? false
+    }
+
+    /// Ganancia lineal combinada (fader × gain) aplicada por el motor cuando la pista no está silenciada.
+    public var combinedLinearGain: Float {
+        MixerGainBounds.combinedTrackLinearGain(faderLinear: volume, gainDB: gainDB)
     }
 
     /// Indica si la pista fue rellenada con silencio al final para igualar la duración de la canción.

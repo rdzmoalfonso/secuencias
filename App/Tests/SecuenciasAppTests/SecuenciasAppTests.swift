@@ -236,9 +236,33 @@ final class SecuenciasAppTests: XCTestCase {
         store.requestDeleteActiveSetlist()
         XCTAssertNil(store.pendingSetlistDeletion)
 
-        let originalBusRoute = store.routingProfile?.state(for: .click).outputAssignment
-        await store.setBusOutput(.mono(channel: 4), for: .click)
-        XCTAssertEqual(store.routingProfile?.state(for: .click).outputAssignment, originalBusRoute)
+        // Importar una canción para verificar bloqueo de salidas, GAIN y tipo en Modo en vivo (E9)
+        await store.setLiveMode(false)
+        let lmFolder = try makeGeneratedSongFolder(named: "BloqueoVivo", durationFrames: 24_000)
+        await store.importSongFolders([lmFolder], addToActiveSetlist: true)
+        await store.setLiveMode(true)
+
+        let firstTrack = try XCTUnwrap(store.activeTracks.first)
+        let originalRoute = store.outputAssignment(for: firstTrack)
+        await store.setTrackOutput(.mono(channel: 4), for: firstTrack.id)
+        XCTAssertEqual(store.outputAssignment(for: firstTrack), originalRoute, "Salida de pista bloqueada en Modo en vivo")
+
+        store.setTrackGainDB(6.0, trackID: firstTrack.id)
+        XCTAssertEqual(store.activeTracks.first?.gainDB ?? 99, 0.0, accuracy: 0.001, "GAIN bloqueado en Modo en vivo")
+
+        let originalCategory = firstTrack.category
+        await store.updateTrackCategory(songID: try XCTUnwrap(store.currentSong?.id), trackID: firstTrack.id, category: .drums)
+        XCTAssertEqual(store.activeTracks.first?.category, originalCategory, "Tipo de instrumento bloqueado en Modo en vivo")
+
+        // En Modo en vivo SÍ siguen activos faders de pista, maestro, M y S (E9)
+        store.setTrackVolume(0.5, trackID: firstTrack.id)
+        XCTAssertEqual(store.activeTracks.first?.volume ?? -1, 0.5, accuracy: 0.001)
+        store.setMasterVolume(0.75)
+        XCTAssertEqual(store.masterVolume, 0.75, accuracy: 0.001)
+        await store.setTrackMuted(true, trackID: firstTrack.id)
+        XCTAssertEqual(store.activeTracks.first?.isMuted, true)
+        await store.setTrackSolo(true, trackID: firstTrack.id)
+        XCTAssertEqual(store.activeTracks.first?.isSolo, true)
 
         // Desactivar Modo en vivo desbloquea edición y libera reposo
         await store.setLiveMode(false)
@@ -531,10 +555,10 @@ final class SecuenciasAppTests: XCTestCase {
 
     // MARK: - Corrección 1 de Entrega 3: Pruebas de puntos 1 a 6, 9 y 10
 
-    // MARK: - Punto 1: Arrastre continuo de fader de bus (cada 16 ms) sin saturar disco y guardado al cerrar
+    // MARK: - Punto 1 / E7: Arrastre continuo de fader maestro y de pista (cada 16 ms) sin saturar disco y guardado al cerrar
 
     func testBusFaderContinuousDragReachesEngineWithoutPerMoveDiskWritesAndPersistsOnClose() async throws {
-        let subdir = "BusDragContinuous"
+        let subdir = "FaderDragContinuous"
         let (store, backend, _) = try makeStore(workspaceSubdir: subdir)
         var didShutdown = false
         defer {
@@ -544,11 +568,14 @@ final class SecuenciasAppTests: XCTestCase {
         }
         await store.startSession()
 
-        // Canción de 2.5 s a 48 kHz para acompañar 1 s de arrastre a ritmo real (sin pedir audio más rápido que el disco).
-        let folder = try makeGeneratedSongFolder(named: "ArrastreBus", durationFrames: 120_000)
+        // Canción de 2.5 s a 48 kHz para acompañar ~1 s de arrastre a ritmo real (sin pedir audio más rápido que el disco).
+        let folder = try makeGeneratedSongFolder(named: "ArrastreFader", durationFrames: 120_000)
         await store.importSongFolders([folder])
         _ = await store.createSetlist(name: "Arrastre")
         await store.addSongToActiveSetlist(try XCTUnwrap(store.songs.first?.id))
+        await store.refreshEnginePoll()
+
+        let pianoTrack = try XCTUnwrap(store.activeTracks.first(where: { $0.name == "Piano" }))
 
         await store.play()
         _ = backend.renderTotalFrames(1_024, blockSize: 256)
@@ -556,24 +583,27 @@ final class SecuenciasAppTests: XCTestCase {
         XCTAssertEqual(store.snapshot.transportState, .playing)
 
         let routingURL = store.workspace.routing.storageURL
+        let libraryURL = store.workspace.library.catalogURL
         func fileInode(_ url: URL) -> UInt64? {
             (try? FileManager.default.attributesOfItem(atPath: url.path)[.systemFileNumber] as? NSNumber)?.uint64Value
         }
 
-        let initialInode = fileInode(routingURL)
-        var diskWriteCountDuringDrag = 0
-        var lastObservedInode = initialInode
+        var lastRoutingInode = fileInode(routingURL)
+        var lastLibraryInode = fileInode(libraryURL)
+        var routingWritesDuringDrag = 0
+        var libraryWritesDuringDrag = 0
 
-        let targetBus: BusID = .keysPadsAndGuitars
         let totalSteps = 60 // ~60 * 16 ms ≈ 0.96 s
-        var midDragEngineVolume: Float = 1.0
+        var midDragMasterVol: Float = 1.0
+        var midDragTrackVol: Float = 1.0
         var maxTrackedLag: Float = 0.0
         var earlyPianoPeak: Float = 0.0
         var latePianoPeak: Float = 0.0
 
         for step in 1...totalSteps {
             let targetVol = 1.0 - (0.8 * Float(step) / Float(totalSteps)) // 1.0 -> 0.20
-            store.setBusVolume(targetVol, for: targetBus)
+            store.setTrackVolume(targetVol, trackID: pianoTrack.id)
+            store.setMasterVolume(targetVol)
 
             // Avanzar 16 ms de audio real (768 muestras a 48 kHz) y esperar 16 ms reales.
             let rendered = backend.renderTotalFrames(768, blockSize: 256)
@@ -585,50 +615,59 @@ final class SecuenciasAppTests: XCTestCase {
             }
             try await Task.sleep(for: .milliseconds(16))
 
-            if let currentInode = fileInode(routingURL), currentInode != lastObservedInode {
-                diskWriteCountDuringDrag += 1
-                lastObservedInode = currentInode
+            if let curR = fileInode(routingURL), curR != lastRoutingInode {
+                routingWritesDuringDrag += 1
+                lastRoutingInode = curR
+            }
+            if let curL = fileInode(libraryURL), curL != lastLibraryInode {
+                libraryWritesDuringDrag += 1
+                lastLibraryInode = curL
             }
 
             if step == 30 {
-                midDragEngineVolume = store.engineController.engine.currentRoutingProfile()?.state(for: targetBus).volume ?? 1.0
+                midDragMasterVol = store.engineController.engine.currentMasterVolume()
+                midDragTrackVol = store.engineController.engine.activeTracks().first(where: { $0.id == pianoTrack.id })?.volume ?? 1.0
             }
             if step >= 5 && step % 5 == 0 {
-                let engineVol = store.engineController.engine.currentRoutingProfile()?.state(for: targetBus).volume ?? 1.0
-                maxTrackedLag = max(maxTrackedLag, abs(engineVol - targetVol))
+                let engineMaster = store.engineController.engine.currentMasterVolume()
+                maxTrackedLag = max(maxTrackedLag, abs(engineMaster - targetVol))
             }
         }
 
-        // Durante el arrastre el motor debe haber seguido el fader continuamente (nunca quedarse en 1.0 hasta soltar).
-        XCTAssertLessThan(midDragEngineVolume, 0.72, "A mitad del arrastre el motor debe ir siguiendo el fader (no quedarse en 1.0).")
-        XCTAssertGreaterThan(midDragEngineVolume, 0.45, "A mitad del arrastre el motor debe estar cerca de ~0.60.")
-        XCTAssertLessThan(maxTrackedLag, 0.10, "El atraso del motor durante el arrastre debe ser mínimo (<= ~50 ms).")
-        XCTAssertGreaterThan(earlyPianoPeak, 0.25, "Al inicio del arrastre el piano debe sonar a nivel completo.")
-        XCTAssertLessThan(latePianoPeak, earlyPianoPeak * 0.45, "El audio renderizado en vivo debe atenuarse durante el arrastre.")
-        XCTAssertEqual(diskWriteCountDuringDrag, 0, "No debe escribir routing.json en cada movimiento de 16 ms durante el arrastre.")
+        // Durante el arrastre el motor debe haber seguido ambos faders continuamente.
+        XCTAssertLessThan(midDragMasterVol, 0.72)
+        XCTAssertGreaterThan(midDragMasterVol, 0.45)
+        XCTAssertLessThan(midDragTrackVol, 0.72)
+        XCTAssertGreaterThan(midDragTrackVol, 0.45)
+        XCTAssertLessThan(maxTrackedLag, 0.10, "El atraso del motor durante el arrastre debe ser mínimo (<= 50 ms).")
+        XCTAssertGreaterThan(earlyPianoPeak, 0.20)
+        XCTAssertLessThan(latePianoPeak, earlyPianoPeak * 0.25)
+        XCTAssertEqual(routingWritesDuringDrag, 0, "No debe escribir routing.json en cada movimiento de 16 ms.")
+        XCTAssertEqual(libraryWritesDuringDrag, 0, "No debe escribir library.json en cada movimiento de 16 ms.")
 
-        // Esperar persistencia por debounce aparte tras soltar el primer arrastre (0.20).
+        // Esperar persistencia por debounce aparte tras soltar (0.20).
         try await Task.sleep(for: .milliseconds(320))
-        let persistedAfterDebounce = try RoutingStore(rootURL: tempRoot.appendingPathComponent(subdir, isDirectory: true))
-        let deviceUID = try XCTUnwrap(persistedAfterDebounce.selectedDeviceUID())
-        XCTAssertEqual(
-            persistedAfterDebounce.profile(forDeviceUID: deviceUID)?.state(for: targetBus).volume ?? -1,
-            0.20,
-            accuracy: 0.005,
-            "Tras soltar el fader, la espera aparte debe guardar el valor final en disco."
-        )
+        let persistedRouting = try RoutingStore(rootURL: tempRoot.appendingPathComponent(subdir, isDirectory: true))
+        let deviceUID = try XCTUnwrap(persistedRouting.selectedDeviceUID())
+        XCTAssertEqual(persistedRouting.masterVolume(forDeviceUID: deviceUID), 0.20, accuracy: 0.005)
+        let persistedLibrary = try LibraryStore(rootURL: tempRoot.appendingPathComponent(subdir, isDirectory: true))
+        let persistedPiano = try XCTUnwrap(persistedLibrary.allSongs().first?.tracks.first(where: { $0.id == pianoTrack.id }))
+        XCTAssertEqual(persistedPiano.volume, 0.20, accuracy: 0.005)
 
         // Nuevo movimiento y cierre inmediato ANTES de que venza el debounce: también debe quedar guardado al cerrar.
-        store.setBusVolume(0.65, for: targetBus)
+        store.setMasterVolume(0.65)
+        store.setTrackVolume(0.75, trackID: pianoTrack.id)
         store.stopPollingAndShutdown()
         didShutdown = true
 
         let reopenedRouting = try RoutingStore(rootURL: tempRoot.appendingPathComponent(subdir, isDirectory: true))
-        let persistedProfile = try XCTUnwrap(reopenedRouting.profile(forDeviceUID: deviceUID))
-        XCTAssertEqual(persistedProfile.state(for: targetBus).volume, 0.65, accuracy: 0.005)
+        XCTAssertEqual(reopenedRouting.masterVolume(forDeviceUID: deviceUID), 0.65, accuracy: 0.005)
+        let reopenedLibrary = try LibraryStore(rootURL: tempRoot.appendingPathComponent(subdir, isDirectory: true))
+        let reopenedPiano = try XCTUnwrap(reopenedLibrary.allSongs().first?.tracks.first(where: { $0.id == pianoTrack.id }))
+        XCTAssertEqual(reopenedPiano.volume, 0.75, accuracy: 0.005)
     }
 
-    // MARK: - Punto 2: El polling periódico no hace saltar faders de bus ni de pista durante un arrastre
+    // MARK: - Punto 2 / E7: El polling periódico no hace saltar el maestro ni los faders/GAIN de pista durante un arrastre
 
     func testPollingDoesNotRevertBusOrTrackFadersDuringDrag() async throws {
         let (store, _, _) = try makeStore(workspaceSubdir: "NoFaderJump")
@@ -641,28 +680,27 @@ final class SecuenciasAppTests: XCTestCase {
         await store.addSongToActiveSetlist(try XCTUnwrap(store.songs.first?.id))
         await store.refreshEnginePoll()
 
-        let targetBus: BusID = .keysPadsAndGuitars
         let pianoTrack = try XCTUnwrap(store.activeTracks.first(where: { $0.name == "Piano" }))
 
-        // Arrastre descendente en bus intercalando múltiples encuestas del motor en paralelo.
-        var lastBusUI: Float = 1.0
-        var busRegressions = 0
+        // Arrastre descendente en fader maestro intercalando encuestas del motor en paralelo.
+        var lastMasterUI: Float = 1.0
+        var masterRegressions = 0
         for step in 1...25 {
             let nextVol = 1.0 - (0.75 * Float(step) / 25.0)
             let pollTask = Task { await store.refreshEnginePoll() }
-            store.setBusVolume(nextVol, for: targetBus)
+            store.setMasterVolume(nextVol)
             await pollTask.value
 
-            let uiVol = store.routingProfile?.state(for: targetBus).volume ?? 1.0
-            if uiVol > lastBusUI + 0.0005 {
-                busRegressions += 1
+            let uiVol = store.masterVolume
+            if uiVol > lastMasterUI + 0.0005 {
+                masterRegressions += 1
             }
-            lastBusUI = uiVol
+            lastMasterUI = uiVol
         }
-        XCTAssertEqual(busRegressions, 0, "El fader de bus no debe retroceder por lecturas viejas del polling.")
-        XCTAssertEqual(store.routingProfile?.state(for: targetBus).volume ?? -1, 0.25, accuracy: 0.001)
+        XCTAssertEqual(masterRegressions, 0, "El fader maestro no debe retroceder por lecturas viejas del polling.")
+        XCTAssertEqual(store.masterVolume, 0.25, accuracy: 0.001)
 
-        // Arrastre descendente en pista (`activeTracks`) intercalando encuestas del motor en paralelo.
+        // Arrastre descendente en fader de pista (`activeTracks`) intercalando encuestas del motor en paralelo.
         var lastTrackUI: Float = 1.0
         var trackRegressions = 0
         for step in 1...25 {
@@ -1024,5 +1062,78 @@ final class SecuenciasAppTests: XCTestCase {
         XCTAssertEqual(store.currentSong?.id, sB.id)
         XCTAssertEqual(store.snapshot.activeSongID, sB.id)
         XCTAssertEqual(store.snapshot.preloadedNextSongID, sC.id)
+    }
+
+    // MARK: - Entrega 3B Parte 1: Consola por pista, asignación múltiple, tipo sin cambiar salida, plantilla y aviso C3
+
+    func testPerTrackConsoleBatchAssignmentCategoryKeepsRouteTemplateOverlapAndGainPersistence() async throws {
+        let subdir = "Entrega3BApp"
+        let miniFuse = AudioOutputDeviceInfo(
+            uid: "sim-minifuse-6ch",
+            name: "MiniFuse 4 Simulada",
+            outputChannelCount: 6,
+            channelNames: ["Out 1", "Out 2", "Aux L", "Aux R", "Loopback 1", "Loopback 2"]
+        )
+        let (store, backend, _) = try makeStore(workspaceSubdir: subdir, devices: [miniFuse])
+        defer { store.stopPollingAndShutdown() }
+        await store.startSession()
+
+        let folder1 = try makeGeneratedSongFolder(named: "Cancion3B_1", durationFrames: 24_000)
+        let folder2 = try makeGeneratedSongFolder(named: "Cancion3B_2", durationFrames: 24_000)
+        await store.importSongFolders([folder1, folder2], addToActiveSetlist: true)
+        await store.refreshEnginePoll()
+
+        let song1 = try XCTUnwrap(store.currentSong)
+        let clickTrack = try XCTUnwrap(store.activeTracks.first(where: { $0.category == .click }))
+        let pianoTrack = try XCTUnwrap(store.activeTracks.first(where: { $0.category == .piano }))
+
+        // 1) Predeterminado 6 salidas (C1): Click -> 1, Piano -> 3–4 (nunca >= 5), sin superposición
+        XCTAssertEqual(store.outputAssignment(for: clickTrack), .mono(channel: 1))
+        XCTAssertEqual(store.outputAssignment(for: pianoTrack), .stereo(leftChannel: 3, rightChannel: 4))
+        XCTAssertNil(store.cueMusicOverlap)
+
+        // 2) Asignación múltiple (A3): asignar Click y Piano juntos a 1–2 -> dispara aviso C3 (también en Modo en vivo!)
+        store.toggleTrackSelection(clickTrack.id)
+        store.toggleTrackSelection(pianoTrack.id)
+        XCTAssertEqual(store.selectedTrackIDs.count, 2)
+        await store.setTrackOutputs(.stereo(leftChannel: 1, rightChannel: 2), forTrackIDs: Array(store.selectedTrackIDs))
+        XCTAssertEqual(store.outputAssignment(for: clickTrack), .stereo(leftChannel: 1, rightChannel: 2))
+        XCTAssertEqual(store.outputAssignment(for: pianoTrack), .stereo(leftChannel: 1, rightChannel: 2))
+        XCTAssertNotNil(store.cueMusicOverlap, "Debe detectarse superposición de Click con música (C3)")
+        XCTAssertEqual(store.cueMusicOverlap?.sharedChannels, [1, 2])
+
+        // 3) Corregir tipo de instrumento NO cambia una salida ya asignada (A4)
+        await store.updateTrackCategory(songID: song1.id, trackID: pianoTrack.id, category: .guitars)
+        let updatedPiano = try XCTUnwrap(store.activeTracks.first(where: { $0.id == pianoTrack.id }))
+        XCTAssertEqual(updatedPiano.category, .guitars)
+        XCTAssertEqual(store.outputAssignment(for: updatedPiano), .stereo(leftChannel: 1, rightChannel: 2), "A4: corregir el tipo no cambia la salida asignada")
+
+        // 4) Usar rutas recomendadas (C3) -> separa Click a 1 y Guitarra a 3–4 y limpia el aviso
+        await store.applyRecommendedRoutesForCurrentSong()
+        XCTAssertEqual(store.outputAssignment(for: clickTrack), .mono(channel: 1))
+        XCTAssertEqual(store.outputAssignment(for: updatedPiano), .stereo(leftChannel: 3, rightChannel: 4))
+        XCTAssertNil(store.cueMusicOverlap)
+
+        // 5) Plantilla «Usar estas salidas para canciones nuevas» (A6)
+        await store.setTrackOutput(.stereo(leftChannel: 5, rightChannel: 6), for: updatedPiano.id)
+        await store.confirmSaveDeviceTemplate(resolvedConflicts: [:])
+        let savedTemplate = store.workspace.routing.deviceConfiguration(forDeviceUID: miniFuse.uid)?.templateByCategory
+        XCTAssertEqual(savedTemplate?[.guitars], .stereo(leftChannel: 5, rightChannel: 6))
+
+        // 6) GAIN por pista y medidor aislado (`ConsoleMeterStore`)
+        store.setTrackGainDB(6.0, trackID: updatedPiano.id)
+        store.flushPendingMixerChangesSync()
+        let persistedSong = try XCTUnwrap(try LibraryStore(rootURL: tempRoot.appendingPathComponent(subdir, isDirectory: true)).song(id: song1.id))
+        let persistedGtr = try XCTUnwrap(persistedSong.tracks.first(where: { $0.id == updatedPiano.id }))
+        XCTAssertEqual(persistedGtr.gainDB, 6.0, accuracy: 0.01)
+
+        let meterStore = ConsoleMeterStore()
+        meterStore.start(with: store.engineController)
+        await store.play()
+        _ = backend.renderTotalFrames(1_024, blockSize: 256)
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertGreaterThan(meterStore.masterLevel, 0.1)
+        meterStore.stop()
+        XCTAssertFalse(store.engineController.engine.isMeteringEnabled(), "Al detener medidores debe apagarse la bandera en el callback")
     }
 }

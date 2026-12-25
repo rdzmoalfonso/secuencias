@@ -23,7 +23,7 @@ public struct SetlistSidebarView: View {
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(LiveTheme.textMuted)
 
-                    if store.snapshot.transportState.isActivelyPlaying {
+                    if store.engineState.transportState.isActivelyPlaying {
                         HStack(spacing: 6) {
                             Text(store.activeSetlist?.name ?? "Sin setlist")
                                 .font(.system(size: 14, weight: .bold))
@@ -226,7 +226,7 @@ public struct SetlistSidebarView: View {
         if isArmedSwitch {
             borderColor = LiveTheme.accentWarning
         } else if isCurrent {
-            borderColor = store.snapshot.transportState.isActivelyPlaying ? LiveTheme.accentPlay : LiveTheme.accentCue
+            borderColor = store.engineState.transportState.isActivelyPlaying ? LiveTheme.accentPlay : LiveTheme.accentCue
         } else if isNext {
             borderColor = LiveTheme.accentCue.opacity(0.45)
         } else {
@@ -255,7 +255,7 @@ public struct SetlistSidebarView: View {
                         .frame(width: 24, height: 24)
                         .background(
                             Circle()
-                                .fill(isCurrent ? (store.snapshot.transportState.isActivelyPlaying ? LiveTheme.accentPlay : LiveTheme.accentCue) : LiveTheme.canvasBackground)
+                                .fill(isCurrent ? (store.engineState.transportState.isActivelyPlaying ? LiveTheme.accentPlay : LiveTheme.accentCue) : LiveTheme.canvasBackground)
                         )
 
                     VStack(alignment: .leading, spacing: 3) {
@@ -281,7 +281,7 @@ public struct SetlistSidebarView: View {
                                     .padding(.vertical, 2)
                                     .background(
                                         Capsule().fill(
-                                            store.snapshot.transportState.isActivelyPlaying
+                                            store.engineState.transportState.isActivelyPlaying
                                                 ? LiveTheme.accentPlay
                                                 : LiveTheme.accentCue
                                         )
@@ -290,7 +290,7 @@ public struct SetlistSidebarView: View {
                             } else if isNext {
                                 HStack(spacing: 3) {
                                     Circle()
-                                        .fill(store.snapshot.isNextSongPreloaded ? LiveTheme.accentPlay : LiveTheme.accentWarning)
+                                        .fill(store.engineState.isNextSongPreloaded ? LiveTheme.accentPlay : LiveTheme.accentWarning)
                                         .frame(width: 6, height: 6)
                                     Text("SIGUIENTE")
                                         .font(.system(size: 9, weight: .bold))

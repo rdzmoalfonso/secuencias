@@ -1,5 +1,9 @@
 import Foundation
 
+private struct SetlistSchemaProbe: Decodable {
+    let schemaVersion: Int
+}
+
 private struct SetlistDocument: Codable {
     var schemaVersion: Int
     var setlists: [Setlist]
@@ -21,6 +25,17 @@ public final class SetlistStore: @unchecked Sendable {
     public init(rootURL: URL) throws {
         self.rootURL = rootURL
         self.storageURL = rootURL.appendingPathComponent("setlists.json")
+
+        if FileManager.default.fileExists(atPath: storageURL.path),
+           let raw = try? Data(contentsOf: storageURL),
+           let probe = try? AtomicFileStore.makeDecoder().decode(SetlistSchemaProbe.self, from: raw),
+           probe.schemaVersion > SetlistDocument.currentSchemaVersion {
+            throw SequenceCoreError.unsupportedFutureSchemaVersion(
+                fileName: "setlists.json",
+                foundVersion: probe.schemaVersion,
+                maxSupportedVersion: SetlistDocument.currentSchemaVersion
+            )
+        }
 
         try FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
         AtomicFileStore.cleanupOrphanTempFiles(in: rootURL)

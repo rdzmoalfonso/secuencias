@@ -171,6 +171,11 @@ public struct DiagnosticsSheet: View {
         .frame(width: 720)
         .background(LiveTheme.canvasBackground)
         .preferredColorScheme(.dark)
+        .onAppear {
+            Task {
+                await store.refreshEnginePoll()
+            }
+        }
     }
 
     private func metricCard(title: String, value: String, subtitle: String, accent: Color) -> some View {

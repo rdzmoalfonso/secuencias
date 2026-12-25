@@ -5,8 +5,11 @@ import SequenceCore
 public struct EnginePollResult: Equatable, Sendable {
     public let snapshot: AudioEngineSnapshot
     public let diagnostics: AudioDiagnosticsSnapshot
-    public let routingProfile: DeviceRoutingProfile?
+    public let deviceConfiguration: DeviceAudioConfiguration?
     public let activeTracks: [Track]
+    public let activeTrackRoutes: [UUID: OutputChannelAssignment]
+    public let masterVolume: Float
+    public let cueMusicOverlap: CueMusicOverlapReport?
 }
 
 /// Ejecutor serie fuera del hilo principal para todas las operaciones sobre `AudioEngine`.
@@ -55,8 +58,11 @@ public final class AudioEngineController: @unchecked Sendable {
             return EnginePollResult(
                 snapshot: engine.snapshot(),
                 diagnostics: engine.diagnostics(),
-                routingProfile: engine.currentRoutingProfile(),
-                activeTracks: engine.activeTracks()
+                deviceConfiguration: engine.currentDeviceConfiguration(),
+                activeTracks: engine.activeTracks(),
+                activeTrackRoutes: engine.activeTrackRoutes(),
+                masterVolume: engine.currentMasterVolume(),
+                cueMusicOverlap: engine.currentCueMusicOverlap()
             )
         }
     }
@@ -65,7 +71,30 @@ public final class AudioEngineController: @unchecked Sendable {
         await run { $0.availableOutputDevices() }
     }
 
-    // MARK: - Dispositivo y ruteo
+    // MARK: - Medidores atómicos sin bloqueos (E4)
+    // Llamadas directas sobre atómicos de C: jamás esperan a `commandQueue` ni bloquean audio o UI.
+
+    public func setMeteringEnabled(_ enabled: Bool) {
+        engine.setMeteringEnabled(enabled)
+    }
+
+    public func consumeMeters() -> AudioMeterSnapshot {
+        engine.consumeMeters()
+    }
+
+    public func clearTrackClip(trackIndex: Int) {
+        engine.clearTrackClip(trackIndex: trackIndex)
+    }
+
+    public func clearMasterClip() {
+        engine.clearMasterClip()
+    }
+
+    public func clearAllClips() {
+        engine.clearAllClips()
+    }
+
+    // MARK: - Dispositivo, fader maestro y rutas por pista
 
     public func selectOutputDevice(uid: String) async throws -> DeviceSwitchReport {
         try await runThrowing { try $0.selectOutputDevice(uid: uid) }
@@ -75,46 +104,45 @@ public final class AudioEngineController: @unchecked Sendable {
         await run { $0.acknowledgeRoutingReview() }
     }
 
-    public func setBusVolume(_ volume: Float, for busID: BusID, persist: Bool = true) async throws {
-        try await runThrowing { try $0.setBusVolume(volume, for: busID, persist: persist) }
+    public func setMasterVolume(_ volume: Float, persist: Bool = true) async throws {
+        try await runThrowing { try $0.setMasterVolume(volume, persist: persist) }
     }
 
-    public func setBusVolumeLive(_ volume: Float, for busID: BusID) async {
+    public func setMasterVolumeLive(_ volume: Float) async {
         await run { engine in
-            try? engine.setBusVolume(volume, for: busID, persist: false)
+            try? engine.setMasterVolume(volume, persist: false)
         }
     }
 
-    /// Aplica y persiste de forma síncrona un lote de volúmenes de bus pendientes (p. ej. al cerrar la app).
-    public func flushBusVolumesSync(_ volumes: [BusID: Float]) {
-        guard !volumes.isEmpty else { return }
+    public func flushMasterVolumeSync(_ volume: Float) {
         commandQueue.sync { [engine] in
-            for (busID, volume) in volumes {
-                try? engine.setBusVolume(volume, for: busID, persist: true)
-            }
+            try? engine.setMasterVolume(volume, persist: true)
         }
     }
 
-    /// Aplica y persiste de forma asíncrona un lote de volúmenes de bus pendientes (p. ej. antes de cambiar interfaz).
-    public func flushBusVolumes(_ volumes: [BusID: Float]) async throws {
-        guard !volumes.isEmpty else { return }
+    public func flushMasterVolume(_ volume: Float) async throws {
         try await runThrowing { engine in
-            for (busID, volume) in volumes {
-                try engine.setBusVolume(volume, for: busID, persist: true)
-            }
+            try engine.setMasterVolume(volume, persist: true)
         }
     }
 
-    public func setBusMuted(_ isMuted: Bool, for busID: BusID) async throws {
-        try await runThrowing { try $0.setBusMuted(isMuted, for: busID) }
+    public func setTrackOutputs(
+        _ assignment: OutputChannelAssignment,
+        forTrackIDs trackIDs: [UUID],
+        persist: Bool = true
+    ) async throws -> RoutingValidationResult {
+        try await runThrowing {
+            try $0.setTrackOutputs(assignment, forTrackIDs: trackIDs, persist: persist)
+        }
     }
 
-    public func setBusOutput(_ assignment: OutputChannelAssignment, for busID: BusID) async throws -> RoutingValidationResult {
-        try await runThrowing { try $0.setBusOutput(assignment, for: busID) }
-    }
-
-    public func resetCurrentDeviceRoutingToDefaults() async throws -> DeviceRoutingProfile {
-        try await runThrowing { try $0.resetCurrentDeviceRoutingToDefaults() }
+    public func applySongTrackRoutes(
+        _ routes: [UUID: OutputChannelAssignment],
+        persist: Bool = true
+    ) async throws -> RoutingValidationResult {
+        try await runThrowing {
+            try $0.applySongTrackRoutes(routes, persist: persist)
+        }
     }
 
     // MARK: - Carga y precarga
@@ -190,10 +218,14 @@ public final class AudioEngineController: @unchecked Sendable {
         await run { $0.restoreMusicalFade(durationSeconds: durationSeconds) }
     }
 
-    // MARK: - Pistas en vivo
+    // MARK: - Pistas en vivo (fader, gain dB, M, S, categoría)
 
     public func setTrackVolume(_ volume: Float, trackID: UUID) async {
         await run { $0.setTrackVolume(volume, trackID: trackID) }
+    }
+
+    public func setTrackGainDB(_ gainDB: Float, trackID: UUID) async {
+        await run { $0.setTrackGainDB(gainDB, trackID: trackID) }
     }
 
     public func setTrackMuted(_ isMuted: Bool, trackID: UUID) async {
@@ -204,8 +236,8 @@ public final class AudioEngineController: @unchecked Sendable {
         await run { $0.setTrackSolo(isSolo, trackID: trackID) }
     }
 
-    public func setTrackBus(_ busID: BusID, trackID: UUID) async {
-        await run { $0.setTrackBus(busID, trackID: trackID) }
+    public func setTrackCategory(_ category: TrackCategory, trackID: UUID) async {
+        await run { $0.setTrackCategory(category, trackID: trackID) }
     }
 
     // MARK: - Tono de prueba, modo en vivo y diagnóstico
@@ -241,6 +273,7 @@ public final class AudioEngineController: @unchecked Sendable {
     /// Cierre seguro al salir de la aplicación: detiene audio y libera bloqueo de reposo.
     public func shutdownSync() {
         commandQueue.sync { [engine] in
+            engine.setMeteringEnabled(false)
             engine.stop(immediate: true)
             engine.setLiveMode(false)
             engine.backend.stop()

@@ -1,8 +1,8 @@
 import SequenceCore
 import SwiftUI
 
-/// Panel de selección de interfaz de audio, asignación de salidas por bus y tono de prueba (R4).
-/// Admite cualquier interfaz reconocida por macOS y cualquier canal expuesto (sin asumir que todos son analógicos).
+/// Panel de selección de interfaz de audio, resumen de salidas → pistas de la canción actual y tono de prueba (A5, C1).
+/// La salida de cada pista se elige directamente en su canal de la consola (sin asignación de buses).
 public struct AudioRoutingSheet: View {
     @Bindable var store: AppSessionStore
     @Environment(\.dismiss) private var dismiss
@@ -16,15 +16,14 @@ public struct AudioRoutingSheet: View {
         let activeDevice = store.snapshot.activeDevice
         let channelCount = max(0, activeDevice?.outputChannelCount ?? 0)
         let validation = store.snapshot.routingValidation
-        let invalidBusIDs = Set(validation?.invalidRoutes.map(\.busID) ?? [])
 
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
             // Encabezado
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Salidas de audio y ruteo de buses")
+                    Text("Salidas de audio y tono de prueba")
                         .font(.title2.bold())
-                    Text("La ruta se guarda automáticamente por interfaz de audio. Frecuencia requerida: 48 kHz.")
+                    Text("Las salidas se eligen en cada pista de la consola y se guardan por canción y por interfaz. Frecuencia requerida: 48 kHz.")
                         .font(.system(size: 12))
                         .foregroundStyle(LiveTheme.textSecondary)
                 }
@@ -37,6 +36,26 @@ public struct AudioRoutingSheet: View {
                 }
                 .buttonStyle(.borderedProminent)
             }
+
+            // Nota obligatoria C1 sobre salidas virtuales o digitales
+            HStack(spacing: 8) {
+                Image(systemName: "info.circle.fill")
+                    .foregroundStyle(LiveTheme.accentCue)
+                Text(DefaultRoutingFactory.virtualOutputsNoticeES)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(LiveTheme.textPrimary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(LiveTheme.accentCue.opacity(0.14))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .strokeBorder(LiveTheme.accentCue.opacity(0.45), lineWidth: 1)
+                    )
+            )
 
             // Selección de interfaz
             VStack(alignment: .leading, spacing: 10) {
@@ -78,18 +97,18 @@ public struct AudioRoutingSheet: View {
                             }
                         }
                     }
-                    .frame(maxHeight: 150)
+                    .frame(maxHeight: 140)
                 }
             }
             .stageCard(padding: 12)
 
-            // Avisos de revisión o canales inexistentes
+            // Avisos de revisión o salidas inexistentes
             if let validation, !validation.isValid {
                 VStack(alignment: .leading, spacing: 6) {
-                    Label("Hay buses apuntando a salidas que no existen en esta interfaz", systemImage: "exclamationmark.triangle.fill")
+                    Label("Hay pistas apuntando a salidas que no existen en esta interfaz (quedarán en silencio)", systemImage: "exclamationmark.triangle.fill")
                         .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(LiveTheme.accentDanger)
-                    ForEach(validation.invalidRoutes, id: \.busID) { invalid in
+                    ForEach(validation.invalidTracks) { invalid in
                         Text("• \(invalid.messageES)")
                             .font(.system(size: 12))
                             .foregroundStyle(LiveTheme.textPrimary)
@@ -107,7 +126,7 @@ public struct AudioRoutingSheet: View {
                 )
             } else if store.snapshot.requiresRoutingReview {
                 HStack {
-                    Label("Revisa la asignación de salidas para esta interfaz antes de reproducir.", systemImage: "checkmark.shield")
+                    Label("Revisa las salidas asignadas a las pistas en esta interfaz antes de reproducir.", systemImage: "checkmark.shield")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(LiveTheme.accentWarning)
                     Spacer()
@@ -127,52 +146,10 @@ public struct AudioRoutingSheet: View {
                 )
             }
 
-            // Tabla de asignación por bus
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text("ASIGNACIÓN DE BUSES (\(channelCount) SALIDAS DISPONIBLES)")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(LiveTheme.textMuted)
-                    Spacer()
-                    if !store.isEditingLocked && activeDevice != nil {
-                        Button("Restablecer predeterminado") {
-                            Task {
-                                await store.resetRoutingToDefaults()
-                            }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                }
+            // Tabla resumen: Salida -> Pistas de la canción actual (A5)
+            outputToTracksSummaryCard(device: activeDevice)
 
-                if store.isEditingLocked {
-                    Label("Desactiva «Modo en vivo» para cambiar las salidas asignadas a cada bus.", systemImage: "lock.fill")
-                        .font(.system(size: 12))
-                        .foregroundStyle(LiveTheme.accentWarning)
-                }
-
-                if let device = activeDevice, let profile = store.routingProfile {
-                    VStack(spacing: 8) {
-                        ForEach(BusID.allCases, id: \.self) { busID in
-                            let busState = profile.state(for: busID)
-                            busRoutingRow(
-                                busID: busID,
-                                state: busState,
-                                device: device,
-                                isInvalid: invalidBusIDs.contains(busID)
-                            )
-                        }
-                    }
-                } else {
-                    Text("Selecciona primero una interfaz de audio para configurar sus salidas.")
-                        .font(.system(size: 13))
-                        .foregroundStyle(LiveTheme.textMuted)
-                        .padding(.vertical, 8)
-                }
-            }
-            .stageCard(padding: 12)
-
-            // Tono de prueba por salida (R4)
+            // Tono de prueba por salida (-20 dBFS, bloqueado durante la reproducción)
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text("TONO DE PRUEBA DE BAJO NIVEL (-20 dBFS)")
@@ -193,7 +170,7 @@ public struct AudioRoutingSheet: View {
                                 Text(channelOptionLabel(ch, device: device)).tag(ch)
                             }
                         }
-                        .frame(maxWidth: 280)
+                        .frame(maxWidth: 300)
                         .disabled(!store.snapshot.canPlayTestTone)
 
                         let isTestingThis = store.snapshot.isTestToneActive && store.activeTestToneChannel == selectedTestChannel
@@ -241,6 +218,130 @@ public struct AudioRoutingSheet: View {
         .onChange(of: store.snapshot.activeDevice?.outputChannelCount) { _, _ in
             clampSelectedTestChannel()
         }
+    }
+
+    // MARK: - Tabla resumen Salida -> Pistas (A5)
+
+    private struct OutputSummaryRow: Identifiable {
+        let id: String
+        let assignment: OutputChannelAssignment
+        let label: String
+        let tracks: [Track]
+        let isInvalid: Bool
+        let hasCueAndMusicOverlap: Bool
+    }
+
+    private func buildSummaryRows(device: AudioOutputDeviceInfo?) -> [OutputSummaryRow] {
+        let tracks = store.activeTracks.isEmpty ? (store.currentSong?.tracks ?? []) : store.activeTracks
+        guard !tracks.isEmpty else { return [] }
+        let maxChannels = device?.outputChannelCount ?? 0
+
+        var grouped: [OutputChannelAssignment: [Track]] = [:]
+        for track in tracks {
+            let assignment = store.outputAssignment(for: track)
+            grouped[assignment, default: []].append(track)
+        }
+
+        let sortedAssignments = grouped.keys.sorted { lhs, rhs in
+            let lFirst = lhs.referencedChannels.first ?? Int.max
+            let rFirst = rhs.referencedChannels.first ?? Int.max
+            if lFirst != rFirst { return lFirst < rFirst }
+            return lhs.referencedChannels.count < rhs.referencedChannels.count
+        }
+
+        return sortedAssignments.map { assignment in
+            let assignedTracks = grouped[assignment] ?? []
+            let missing = assignment.referencedChannels.filter { $0 < 1 || $0 > maxChannels }
+            let isInvalid = (device != nil && !missing.isEmpty)
+            let hasCue = assignedTracks.contains { $0.category.isCueSignal }
+            let hasMusic = assignedTracks.contains { !$0.category.isCueSignal }
+            return OutputSummaryRow(
+                id: assignment.displayNameES,
+                assignment: assignment,
+                label: assignment.formattedLabel(for: device),
+                tracks: assignedTracks,
+                isInvalid: isInvalid,
+                hasCueAndMusicOverlap: hasCue && hasMusic && !isInvalid && (maxChannels >= 3 || (maxChannels == 2 && assignment != .mono(channel: 1) && assignment != .mono(channel: 2)))
+            )
+        }
+    }
+
+    private func outputToTracksSummaryCard(device: AudioOutputDeviceInfo?) -> some View {
+        let rows = buildSummaryRows(device: device)
+        let songTitle = store.currentSong?.title
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("RESUMEN DE SALIDAS → PISTAS\(songTitle.map { " («\($0)»)" } ?? "")")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(LiveTheme.textMuted)
+                Spacer()
+                if let device {
+                    Text("\(device.outputChannelCount) salidas disponibles")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(LiveTheme.textSecondary)
+                }
+            }
+
+            if rows.isEmpty {
+                Text("Selecciona una canción para ver qué pistas salen por cada canal.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(LiveTheme.textMuted)
+                    .padding(.vertical, 6)
+            } else {
+                ScrollView {
+                    VStack(spacing: 6) {
+                        ForEach(rows) { row in
+                            HStack(alignment: .top, spacing: 12) {
+                                HStack(spacing: 5) {
+                                    if row.isInvalid {
+                                        Image(systemName: "exclamationmark.triangle.fill")
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(LiveTheme.accentDanger)
+                                    } else if row.hasCueAndMusicOverlap {
+                                        Image(systemName: "exclamationmark.triangle.fill")
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(LiveTheme.accentWarning)
+                                    }
+                                    Text(row.label)
+                                        .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                        .foregroundStyle(row.isInvalid ? LiveTheme.accentDanger : LiveTheme.accentCue)
+                                }
+                                .frame(width: 190, alignment: .leading)
+
+                                Text("→")
+                                    .font(.system(size: 12, weight: .bold))
+                                    .foregroundStyle(LiveTheme.textMuted)
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(row.tracks.map { "\($0.name) (\($0.category.displayNameES))" }.joined(separator: "  •  "))
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundStyle(row.isInvalid ? LiveTheme.textMuted : LiveTheme.textPrimary)
+                                    if row.isInvalid {
+                                        Text("Salida inexistente en esta interfaz — pista(s) en silencio")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundStyle(LiveTheme.accentDanger)
+                                    } else if row.hasCueAndMusicOverlap {
+                                        Text("Click o Guía comparten esta salida con música")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundStyle(LiveTheme.accentWarning)
+                                    }
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(LiveTheme.elevatedSurface)
+                            )
+                        }
+                    }
+                }
+                .frame(maxHeight: 190)
+            }
+        }
+        .stageCard(padding: 12)
     }
 
     private func clampSelectedTestChannel() {
@@ -303,159 +404,10 @@ public struct AudioRoutingSheet: View {
         .buttonStyle(.plain)
     }
 
-    private enum RouteKind: String, CaseIterable, Identifiable {
-        case mono
-        case stereo
-        case unassigned
-
-        var id: String { rawValue }
-    }
-
-    private func busRoutingRow(
-        busID: BusID,
-        state: BusMixState,
-        device: AudioOutputDeviceInfo,
-        isInvalid: Bool
-    ) -> some View {
-        let channelCount = max(1, device.outputChannelCount)
-        let currentKind: RouteKind = {
-            switch state.outputAssignment {
-            case .mono: return .mono
-            case .stereo: return .stereo
-            case .unassigned: return .unassigned
-            }
-        }()
-
-        let kindBinding = Binding<RouteKind>(
-            get: { currentKind },
-            set: { newKind in
-                let newAssignment: OutputChannelAssignment
-                switch newKind {
-                case .unassigned:
-                    newAssignment = .unassigned
-                case .mono:
-                    let ch = state.outputAssignment.referencedChannels.first.map { min(channelCount, max(1, $0)) } ?? 1
-                    newAssignment = .mono(channel: ch)
-                case .stereo:
-                    let left = state.outputAssignment.referencedChannels.first.map { min(channelCount, max(1, $0)) } ?? 1
-                    let right = min(channelCount, left + 1)
-                    newAssignment = .stereo(leftChannel: left, rightChannel: right)
-                }
-                Task {
-                    await store.setBusOutput(newAssignment, for: busID)
-                }
-            }
-        )
-
-        return HStack(spacing: 10) {
-            HStack(spacing: 6) {
-                if isInvalid {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(LiveTheme.accentDanger)
-                }
-                Text(busID.displayNameES)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(isInvalid ? LiveTheme.accentDanger : LiveTheme.textPrimary)
-            }
-            .frame(width: 190, alignment: .leading)
-
-            Picker("", selection: kindBinding) {
-                Text("Mono").tag(RouteKind.mono)
-                Text("Estéreo").tag(RouteKind.stereo)
-                Text("Sin asignar").tag(RouteKind.unassigned)
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(width: 210)
-            .disabled(store.isEditingLocked)
-
-            Spacer()
-
-            switch state.outputAssignment {
-            case .unassigned:
-                Text("Sin salida")
-                    .font(.system(size: 12))
-                    .foregroundStyle(LiveTheme.textMuted)
-
-            case .mono(let ch):
-                let monoBinding = Binding<Int>(
-                    get: { ch },
-                    set: { nextCh in
-                        Task {
-                            await store.setBusOutput(.mono(channel: nextCh), for: busID)
-                        }
-                    }
-                )
-                Picker("Canal", selection: monoBinding) {
-                    if ch > channelCount {
-                        Text("Salida \(ch) (no disponible)").tag(ch)
-                    }
-                    ForEach(1...channelCount, id: \.self) { idx in
-                        Text(channelOptionLabel(idx, device: device)).tag(idx)
-                    }
-                }
-                .labelsHidden()
-                .frame(width: 220)
-                .disabled(store.isEditingLocked)
-
-            case .stereo(let left, let right):
-                let leftBinding = Binding<Int>(
-                    get: { left },
-                    set: { nextLeft in
-                        Task {
-                            await store.setBusOutput(.stereo(leftChannel: nextLeft, rightChannel: right), for: busID)
-                        }
-                    }
-                )
-                let rightBinding = Binding<Int>(
-                    get: { right },
-                    set: { nextRight in
-                        Task {
-                            await store.setBusOutput(.stereo(leftChannel: left, rightChannel: nextRight), for: busID)
-                        }
-                    }
-                )
-                HStack(spacing: 6) {
-                    Text("I:")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(LiveTheme.textMuted)
-                    Picker("Izquierdo", selection: leftBinding) {
-                        if left > channelCount {
-                            Text("Sal. \(left) (N/D)").tag(left)
-                        }
-                        ForEach(1...channelCount, id: \.self) { idx in
-                            Text(channelOptionLabel(idx, device: device)).tag(idx)
-                        }
-                    }
-                    .labelsHidden()
-                    .frame(width: 130)
-                    .disabled(store.isEditingLocked)
-
-                    Text("D:")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(LiveTheme.textMuted)
-                    Picker("Derecho", selection: rightBinding) {
-                        if right > channelCount {
-                            Text("Sal. \(right) (N/D)").tag(right)
-                        }
-                        ForEach(1...channelCount, id: \.self) { idx in
-                            Text(channelOptionLabel(idx, device: device)).tag(idx)
-                        }
-                    }
-                    .labelsHidden()
-                    .frame(width: 130)
-                    .disabled(store.isEditingLocked)
-                }
-            }
-        }
-        .padding(.vertical, 4)
-    }
-
     private func channelOptionLabel(_ channel: Int, device: AudioOutputDeviceInfo) -> String {
-        let name = device.displayName(forChannel: channel)
-        if name == "Salida \(channel)" {
-            return name
+        if let name = device.coreAudioName(forChannel: channel) {
+            return "\(channel) · \(name)"
         }
-        return "\(channel) · \(name)"
+        return "Salida \(channel)"
     }
 }

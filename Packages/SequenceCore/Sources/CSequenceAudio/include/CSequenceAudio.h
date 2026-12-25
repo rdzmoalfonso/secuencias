@@ -24,11 +24,12 @@ extern "C" {
 #define SEQ_MAX_TRACKS 64
 #define SEQ_MAX_OUTPUT_CHANNELS 64
 #define SEQ_DESIGNED_OUTPUT_CHANNELS 32
-#define SEQ_BUS_COUNT 6
 #define SEQ_DECK_COUNT 2
 #define SEQ_DEFAULT_RING_BUFFER_FRAMES 65536
 #define SEQ_DEFAULT_RAMP_FRAMES 240
 #define SEQ_DEFAULT_QUIESCENCE_TIMEOUT_MS 100
+#define SEQ_MAX_TRACK_GAIN 8.0f
+#define SEQ_MAX_MASTER_GAIN 2.0f
 
 typedef struct SeqEngine SeqEngine;
 
@@ -60,7 +61,7 @@ typedef enum {
     SEQ_ROUTE_UNASSIGNED = 0,
     SEQ_ROUTE_MONO = 1,
     SEQ_ROUTE_STEREO = 2
-} SeqBusRouteMode;
+} SeqRouteMode;
 
 typedef enum {
     SEQ_TRANSITION_WAIT_AT_NEXT = 0,
@@ -82,10 +83,20 @@ typedef struct {
     const char * _Nullable file_path;
     const char * _Nullable track_name;
     uint32_t channel_count;
-    int32_t bus_index;
+    SeqRouteMode route_mode;
+    uint8_t route_left_channel_zero_based;
+    uint8_t route_right_channel_zero_based;
     float target_gain;
     bool is_cue_signal;
 } SeqTrackLoadSpec;
+
+typedef struct {
+    float track_peaks[SEQ_MAX_TRACKS];
+    uint64_t track_clip_mask;
+    uint32_t track_count;
+    float master_peak;
+    bool master_clip;
+} SeqMeterSnapshot;
 
 typedef struct {
     uint64_t underrun_count;
@@ -181,17 +192,27 @@ void seq_engine_restore_musical_fade_after_silence(SeqEngine *engine);
 
 // Track parameters on a specific deck (thread-safe, lock-free)
 void seq_engine_set_track_gain(SeqEngine *engine, int32_t deck_index, uint32_t track_index, float target_gain);
-void seq_engine_set_track_bus(SeqEngine *engine, int32_t deck_index, uint32_t track_index, int32_t bus_index, bool is_cue_signal);
-
-// Bus parameters & routing (thread-safe, lock-free)
-void seq_engine_set_bus_gain(SeqEngine *engine, int32_t bus_index, float target_gain);
-void seq_engine_set_bus_route(
+void seq_engine_set_track_route(
     SeqEngine *engine,
-    int32_t bus_index,
-    SeqBusRouteMode mode,
+    int32_t deck_index,
+    uint32_t track_index,
+    SeqRouteMode mode,
     uint8_t left_channel_zero_based,
     uint8_t right_channel_zero_based
 );
+void seq_engine_set_track_cue_signal(SeqEngine *engine, int32_t deck_index, uint32_t track_index, bool is_cue_signal);
+
+// Master fader (affects all output channels, thread-safe, lock-free)
+void seq_engine_set_master_gain(SeqEngine *engine, float target_gain);
+float seq_engine_get_master_gain(SeqEngine *engine);
+
+// Lock-free atomic post-fader peak & clip metering (UI reads <= 30 fps)
+void seq_engine_set_metering_enabled(SeqEngine *engine, bool enabled);
+bool seq_engine_is_metering_enabled(SeqEngine *engine);
+SeqMeterSnapshot seq_engine_consume_meters(SeqEngine *engine);
+void seq_engine_clear_track_clip(SeqEngine *engine, int32_t deck_index, uint32_t track_index);
+void seq_engine_clear_master_clip(SeqEngine *engine);
+void seq_engine_clear_all_clips(SeqEngine *engine);
 
 // Low-level output test tone (automatically blocked during playback)
 bool seq_engine_start_test_tone(

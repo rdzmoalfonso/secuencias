@@ -105,10 +105,17 @@ final class WorkspaceRecoveryTests: XCTestCase {
         // Reabrir la biblioteca tras simular cierre forzado previo al guardado del catálogo.
         let reopened = try LibraryStore(rootURL: workspaceRoot)
         XCTAssertEqual(reopened.allSongs().map(\.id), [importedSong.id])
-        XCTAssertFalse(fm.fileExists(atPath: orphanDir.path), "La carpeta UUID huérfana debió eliminarse")
+        XCTAssertFalse(fm.fileExists(atPath: orphanDir.path), "La carpeta UUID huérfana debió moverse fuera de Songs/")
+        let recoveryDir = try XCTUnwrap(reopened.recoveredOrphanAudioURL, "Debe existir una carpeta de recuperación con fecha")
+        let movedOrphanTrack = recoveryDir
+            .appendingPathComponent(orphanSongID.uuidString, isDirectory: true)
+            .appendingPathComponent("track.wav")
+        XCTAssertTrue(fm.fileExists(atPath: movedOrphanTrack.path), "El audio huérfano debe conservarse intacto en la carpeta de recuperación")
+        XCTAssertEqual(try Data(contentsOf: movedOrphanTrack), Data([0x01, 0x02, 0x03]))
+        XCTAssertNotNil(reopened.recoveryWarningES, "Debe emitirse un aviso claro al mover carpetas huérfanas")
         XCTAssertTrue(fm.fileExists(atPath: reopened.songDirectoryURL(for: importedSong.id).path))
-        XCTAssertTrue(fm.fileExists(atPath: nonUUIDDir.path), "Las carpetas cuyo nombre no es UUID nunca deben borrarse")
-        XCTAssertTrue(fm.fileExists(atPath: nonUUIDFile.path), "Los archivos cuyo nombre no es UUID nunca deben borrarse")
+        XCTAssertTrue(fm.fileExists(atPath: nonUUIDDir.path), "Las carpetas cuyo nombre no es UUID nunca deben moverse ni borrarse")
+        XCTAssertTrue(fm.fileExists(atPath: nonUUIDFile.path), "Los archivos cuyo nombre no es UUID nunca deben moverse ni borrarse")
 
         // 2) `library.json` no existe pero `Songs/` tiene contenido: NO borrar nada.
         let missingCatalogRoot = tempRoot.appendingPathComponent("SinCatalogo", isDirectory: true)

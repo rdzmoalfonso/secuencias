@@ -1,19 +1,32 @@
 import Foundation
 
+private struct LibrarySchemaProbe: Decodable {
+    let schemaVersion: Int
+}
+
 private struct LibraryDocument: Codable {
     var schemaVersion: Int
     var songs: [Song]
 
-    static let currentSchemaVersion = 1
+    static let currentSchemaVersion = 2
 }
 
 /// Almacén local persistente de canciones importadas y sus metadatos (R1 / A5).
 /// Cada modificación se guarda de forma automática y atómica.
 public final class LibraryStore: @unchecked Sendable {
+    public static let recoveredAudioSubpath = "recovered-audio"
+
     public let rootURL: URL
     public let catalogURL: URL
     public let songsRootURL: URL
     public let stagingRootURL: URL
+
+    /// Carpeta de recuperación con fecha donde se movieron carpetas de `Songs/` no presentes en el catálogo, si existían.
+    public let recoveredOrphanAudioURL: URL?
+    /// Nombres de las carpetas de `Songs/` movidas a recuperación al abrir.
+    public let recoveredOrphanSongDirectoryNames: [String]
+    /// Aviso claro en español cuando se movieron carpetas de audio huérfanas a recuperación.
+    public let recoveryWarningES: String?
 
     private let lock = NSLock()
     private var songs: [Song]
@@ -23,6 +36,18 @@ public final class LibraryStore: @unchecked Sendable {
         self.catalogURL = rootURL.appendingPathComponent("library.json")
         self.songsRootURL = rootURL.appendingPathComponent("Songs", isDirectory: true)
         self.stagingRootURL = rootURL.appendingPathComponent(".staging", isDirectory: true)
+
+        // Comprobar versión futura antes de crear o modificar nada.
+        if FileManager.default.fileExists(atPath: catalogURL.path),
+           let raw = try? Data(contentsOf: catalogURL),
+           let probe = try? AtomicFileStore.makeDecoder().decode(LibrarySchemaProbe.self, from: raw),
+           probe.schemaVersion > LibraryDocument.currentSchemaVersion {
+            throw SequenceCoreError.unsupportedFutureSchemaVersion(
+                fileName: "library.json",
+                foundVersion: probe.schemaVersion,
+                maxSupportedVersion: LibraryDocument.currentSchemaVersion
+            )
+        }
 
         try FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
         AtomicFileStore.cleanupOrphanTempFiles(in: rootURL)
@@ -34,13 +59,20 @@ public final class LibraryStore: @unchecked Sendable {
 
         if let document = try AtomicFileStore.readJSON(LibraryDocument.self, from: catalogURL) {
             self.songs = document.songs
-            // Eliminar carpetas UUID huérfanas en `Songs/` únicamente cuando `library.json` existe y se leyó correctamente.
-            Self.cleanupOrphanSongDirectories(
+            // Mover carpetas UUID huérfanas en `Songs/` a una carpeta de recuperación con fecha (nunca borrarlas al abrir).
+            let recovery = Self.moveOrphanSongDirectoriesToRecovery(
                 in: songsRootURL,
+                workspaceRootURL: rootURL,
                 validSongIDs: Set(document.songs.map(\.id))
             )
+            self.recoveredOrphanAudioURL = recovery.directoryURL
+            self.recoveredOrphanSongDirectoryNames = recovery.movedNames
+            self.recoveryWarningES = recovery.warningES
         } else {
             self.songs = []
+            self.recoveredOrphanAudioURL = nil
+            self.recoveredOrphanSongDirectoryNames = []
+            self.recoveryWarningES = nil
         }
     }
 
@@ -181,12 +213,13 @@ public final class LibraryStore: @unchecked Sendable {
         try updateTrackMix(songID: songID, trackID: trackID, busID: busID)
     }
 
-    /// Actualiza volumen, mute, solo y/o bus de una pista y persiste de forma atómica (R4).
+    /// Actualiza volumen (fader), gain en dB, mute, solo y/o bus de una pista y persiste de forma atómica.
     @discardableResult
     public func updateTrackMix(
         songID: UUID,
         trackID: UUID,
         volume: Float? = nil,
+        gainDB: Float? = nil,
         isMuted: Bool? = nil,
         isSolo: Bool? = nil,
         busID: BusID? = nil
@@ -202,6 +235,9 @@ public final class LibraryStore: @unchecked Sendable {
 
             if let volume {
                 candidate.tracks[trackIndex].volume = MixerGainBounds.clamp(volume)
+            }
+            if let gainDB {
+                candidate.tracks[trackIndex].gainDB = MixerGainBounds.clampGainDB(gainDB)
             }
             if let isMuted {
                 candidate.tracks[trackIndex].isMuted = isMuted
@@ -269,16 +305,27 @@ public final class LibraryStore: @unchecked Sendable {
         }
     }
 
-    // MARK: - Limpieza segura de huérfanos
+    // MARK: - Recuperación segura de carpetas huérfanas (sin borrar audio)
 
-    /// Elimina subcarpetas de `Songs/` cuyo nombre sea un UUID no presente en el catálogo.
+    private struct OrphanRecoveryResult {
+        let directoryURL: URL?
+        let movedNames: [String]
+        let warningES: String?
+    }
+
+    /// Mueve subcarpetas de `Songs/` cuyo nombre sea un UUID no presente en el catálogo a una carpeta
+    /// de recuperación con fecha dentro de los datos de la app (`recovered-audio/<fecha>/`), sin borrarlas.
     /// Solo debe invocarse después de leer `library.json` correctamente. Nunca toca elementos cuyo nombre no sea un UUID.
-    private static func cleanupOrphanSongDirectories(in songsRootURL: URL, validSongIDs: Set<UUID>) {
+    private static func moveOrphanSongDirectoriesToRecovery(
+        in songsRootURL: URL,
+        workspaceRootURL: URL,
+        validSongIDs: Set<UUID>
+    ) -> OrphanRecoveryResult {
         let fileManager = FileManager.default
         var isSongsDir: ObjCBool = false
         guard fileManager.fileExists(atPath: songsRootURL.path, isDirectory: &isSongsDir),
               isSongsDir.boolValue else {
-            return
+            return OrphanRecoveryResult(directoryURL: nil, movedNames: [], warningES: nil)
         }
 
         guard let contents = try? fileManager.contentsOfDirectory(
@@ -286,9 +333,10 @@ public final class LibraryStore: @unchecked Sendable {
             includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
             options: []
         ) else {
-            return
+            return OrphanRecoveryResult(directoryURL: nil, movedNames: [], warningES: nil)
         }
 
+        var orphanURLs: [URL] = []
         for itemURL in contents {
             let name = itemURL.lastPathComponent
             guard let folderUUID = UUID(uuidString: name) else {
@@ -301,8 +349,63 @@ public final class LibraryStore: @unchecked Sendable {
             guard values?.isDirectory == true, values?.isSymbolicLink != true else {
                 continue
             }
-            try? fileManager.removeItem(at: itemURL)
+            orphanURLs.append(itemURL)
         }
+
+        guard !orphanURLs.isEmpty else {
+            return OrphanRecoveryResult(directoryURL: nil, movedNames: [], warningES: nil)
+        }
+
+        let recoveryDir = makeTimestampedRecoveryDirectoryURL(in: workspaceRootURL)
+        do {
+            try fileManager.createDirectory(at: recoveryDir, withIntermediateDirectories: true)
+        } catch {
+            return OrphanRecoveryResult(
+                directoryURL: nil,
+                movedNames: [],
+                warningES: "Se detectaron \(orphanURLs.count) carpetas de audio no catalogadas en «Songs», pero no se pudo crear la carpeta de recuperación. Se conservaron sin cambios."
+            )
+        }
+
+        var movedNames: [String] = []
+        for itemURL in orphanURLs.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            let name = itemURL.lastPathComponent
+            let destinationURL = recoveryDir.appendingPathComponent(name, isDirectory: true)
+            if (try? fileManager.moveItem(at: itemURL, to: destinationURL)) != nil {
+                movedNames.append(name)
+            }
+        }
+
+        guard !movedNames.isEmpty else {
+            try? fileManager.removeItem(at: recoveryDir)
+            return OrphanRecoveryResult(directoryURL: nil, movedNames: [], warningES: nil)
+        }
+
+        let relativeFolder = "\(recoveredAudioSubpath)/\(recoveryDir.lastPathComponent)"
+        let warning: String
+        if movedNames.count == 1 {
+            warning = "Se encontró 1 carpeta de audio en «Songs» que no estaba en el catálogo; no se borró y se movió a «\(relativeFolder)» para recuperación."
+        } else {
+            warning = "Se encontraron \(movedNames.count) carpetas de audio en «Songs» que no estaban en el catálogo; no se borraron y se movieron a «\(relativeFolder)» para recuperación."
+        }
+        return OrphanRecoveryResult(directoryURL: recoveryDir, movedNames: movedNames, warningES: warning)
+    }
+
+    private static func makeTimestampedRecoveryDirectoryURL(in workspaceRootURL: URL) -> URL {
+        let fm = FileManager.default
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone.current
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let stamp = formatter.string(from: Date())
+        let recoveryRoot = workspaceRootURL.appendingPathComponent(recoveredAudioSubpath, isDirectory: true)
+        var candidate = recoveryRoot.appendingPathComponent(stamp, isDirectory: true)
+        var suffix = 2
+        while fm.fileExists(atPath: candidate.path) {
+            candidate = recoveryRoot.appendingPathComponent("\(stamp)-\(suffix)", isDirectory: true)
+            suffix += 1
+        }
+        return candidate
     }
 
     // MARK: - Persistencia

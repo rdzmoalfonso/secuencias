@@ -40,7 +40,7 @@ public struct RemoteServerConfiguration: Equatable, Sendable {
         pairingCodeTTLSeconds: TimeInterval = 300,
         maxFailedPairingAttempts: Int = 5,
         maxConcurrentConnections: Int = 16,
-        maxConnectionsPerRemoteAddress: Int = 4,
+        maxConnectionsPerRemoteAddress: Int = 8,
         maxRequestHeaderBytes: Int = 8_192,
         maxRequestBodyBytes: Int = 16_384,
         requestReceiveTimeoutSeconds: TimeInterval = 1.0,

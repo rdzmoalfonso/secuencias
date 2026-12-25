@@ -74,7 +74,15 @@ final class AudioAlignmentTests: XCTestCase {
                 rightAmplitude: trackAmplitude * 0.8
             )
             let bus = busAssignments[idx]
-            let category: TrackCategory = (bus == .click) ? .click : ((bus == .guide) ? .guide : .keys)
+            let category: TrackCategory
+            switch bus {
+            case .click: category = .click
+            case .guide: category = .guide
+            case .drumsAndPercussion: category = .drums
+            case .bassAndLoops: category = .bass
+            case .keysPadsAndGuitars: category = .keys
+            case .vocalsEffectsAndOther: category = .vocals
+            }
             let track = Track(
                 id: trackID,
                 name: "Pista \(idx + 1)",

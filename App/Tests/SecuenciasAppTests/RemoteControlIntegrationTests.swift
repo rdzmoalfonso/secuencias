@@ -260,19 +260,17 @@ final class RemoteControlIntegrationTests: XCTestCase {
         await store.refreshEnginePoll()
         XCTAssertFalse(store.isMusicalFadedOrFading)
 
-        // 3) Volumen de bus pasa por AppSessionStore y persiste al guardar/cerrar.
-        let busResp = try decodeCommandResponse((await router.handle(try request(
+        // 3) Transición Entrega 3B (E11): setBusVolume responde claramente que ya no está disponible (410 Gone)
+        //    y no finge funcionar ni altera el sonido.
+        let busHTTPResp = await router.handle(try request(
             method: "POST",
             path: "/api/command",
             token: phone.token,
             body: ["commandId": "bus-vol-1", "action": "setBusVolume", "busId": BusID.bassAndLoops.rawValue, "volume": 0.42]
-        ))).body)
-        XCTAssertEqual(busResp.status, "ok")
-        XCTAssertEqual(store.routingProfile?.state(for: .bassAndLoops).volume ?? -1, 0.42, accuracy: 0.01)
-
-        store.flushPendingMixerChangesSync()
-        let savedProfile = store.workspace.routing.profile(forDeviceUID: try XCTUnwrap(store.snapshot.activeDevice?.uid))
-        XCTAssertEqual(savedProfile?.state(for: .bassAndLoops).volume ?? -1, 0.42, accuracy: 0.01)
+        ))
+        XCTAssertEqual(busHTTPResp.statusCode, 410, "E11: setBusVolume debe responder que ya no está disponible.")
+        let busErrText = String(decoding: busHTTPResp.body, as: UTF8.self)
+        XCTAssertTrue(busErrText.contains("ya no está disponible"), "Debe explicar claramente en español que ya no está disponible.")
 
         // 4) Pausa explícita dos veces nunca reanuda la reproducción.
         let pause1 = try decodeCommandResponse((await router.handle(try request(
@@ -566,7 +564,7 @@ final class RemoteControlIntegrationTests: XCTestCase {
         XCTAssertEqual(store.currentSetlistItemID, item1ID)
     }
 
-    // MARK: - 6. Punto 8: Cambios secuenciales de volumen de bus conservan el último valor sin saltos
+    // MARK: - 6. Transición E11 + stateSequence monótona: setBusVolume responde no disponible y el estado mantiene secuencia monótona
 
     func testSequentialBusVolumeCommandsApplyFinalValueWithoutSnapBack() async throws {
         let (store, _, _, _) = try await makeStoreWithTwoSongs(subdir: "SequentialBusVol")
@@ -576,30 +574,35 @@ final class RemoteControlIntegrationTests: XCTestCase {
         let code = router.regeneratePairingCode()
         let phone = try await pair(router: router, code: code.code, name: "iPad Mezcla")
 
-        let targets: [Float] = [0.25, 0.65, 1.15, 0.88]
+        // setBusVolume ya no finge funcionar: responde 410 Gone en cada petición.
+        let busResp = await router.handle(try request(
+            method: "POST",
+            path: "/api/command",
+            token: phone.token,
+            body: ["commandId": "bus-seq-0", "action": "setBusVolume", "busId": BusID.keysPadsAndGuitars.rawValue, "volume": 0.25]
+        ))
+        XCTAssertEqual(busResp.statusCode, 410)
+
+        // Las órdenes válidas siguen entregando stateSequence estrictamente monótona y lista de buses vacía en transición.
+        let actions: [[String: Any]] = [
+            ["commandId": "seq-1", "action": "setMusicalFade", "active": true],
+            ["commandId": "seq-2", "action": "setMusicalFade", "active": false],
+            ["commandId": "seq-3", "action": "returnToStart"]
+        ]
         var lastSequence: UInt64 = 0
-        for (idx, value) in targets.enumerated() {
+        for payload in actions {
             let resp = try decodeCommandResponse((await router.handle(try request(
                 method: "POST",
                 path: "/api/command",
                 token: phone.token,
-                body: ["commandId": "bus-seq-\(idx)", "action": "setBusVolume", "busId": BusID.keysPadsAndGuitars.rawValue, "volume": value]
+                body: payload
             ))).body)
             XCTAssertEqual(resp.status, "ok")
             let state = try XCTUnwrap(resp.state)
             XCTAssertGreaterThan(state.stateSequence, lastSequence, "stateSequence debe crecer de forma monótona.")
+            XCTAssertTrue(state.buses.isEmpty, "E11: los buses no deben exponerse durante la transición.")
             lastSequence = state.stateSequence
-            let bus = try XCTUnwrap(state.buses.first(where: { $0.busID == .keysPadsAndGuitars }))
-            XCTAssertEqual(bus.volume, value, accuracy: 0.01)
         }
-
-        // Tras polling inmediato, el valor final no debe saltar a uno anterior.
-        await store.refreshEnginePoll()
-        XCTAssertEqual(store.routingProfile?.state(for: .keysPadsAndGuitars).volume ?? -1, 0.88, accuracy: 0.01)
-
-        store.flushPendingMixerChangesSync()
-        let saved = store.workspace.routing.profile(forDeviceUID: try XCTUnwrap(store.snapshot.activeDevice?.uid))
-        XCTAssertEqual(saved?.state(for: .keysPadsAndGuitars).volume ?? -1, 0.88, accuracy: 0.01)
     }
 
     // MARK: - 7. Punto 9: Revocar sesiones o apagar impide ejecutar una orden que ya esperaba el actor principal

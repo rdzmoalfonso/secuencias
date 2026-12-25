@@ -2,74 +2,31 @@ import SequenceCore
 import SwiftUI
 
 /// Relojes grandes de tiempo transcurrido/restante y forma de onda interactiva con búsqueda (R5).
+/// El tiempo, la etiqueta de fade y el cabezal viven en subvistas aisladas que solo observan
+/// `store.playbackPosition`, evitando redibujar la forma de onda y la ventana 20 veces por segundo (Punto 6).
 public struct WaveformTimelineView: View {
     @Bindable var store: AppSessionStore
+    let metrics: LiveLayoutMetrics
     @State private var isDragging = false
     @State private var dragNormalizedPosition: Double?
 
-    public init(store: AppSessionStore) {
+    public init(store: AppSessionStore, metrics: LiveLayoutMetrics = .minimumCompact()) {
         self.store = store
+        self.metrics = metrics
     }
 
     public var body: some View {
-        VStack(spacing: 10) {
-            // Relojes grandes de tiempo transcurrido y restante
-            HStack(alignment: .firstTextBaseline) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("TRANSCURRIDO")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(LiveTheme.textMuted)
-                    Text(TimeFormatting.mmss(displayedElapsedSeconds))
-                        .font(.system(size: 36, weight: .bold, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(LiveTheme.textPrimary)
-                }
+        VStack(spacing: metrics.waveformInnerSpacing) {
+            // Relojes aislados de tiempo transcurrido y restante + indicador de fade / búsqueda
+            IsolatedPlaybackClocksRow(
+                positionStore: store.playbackPosition,
+                currentSong: store.currentSong,
+                isDragging: isDragging,
+                dragNormalizedPosition: dragNormalizedPosition,
+                clockFontSize: metrics.clockFontSize
+            )
 
-                Spacer()
-
-                if store.isMusicalFadedOrFading {
-                    HStack(spacing: 8) {
-                        Image(systemName: "waveform.path.ecg")
-                            .foregroundStyle(LiveTheme.accentFade)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text("FADE DE PISTAS ACTIVO (\(Int((store.snapshot.musicalFadeGain * 100).rounded()))%)")
-                                .font(.system(size: 12, weight: .bold))
-                                .foregroundStyle(LiveTheme.accentFade)
-                            Text("Click y Guía continúan activos")
-                                .font(.system(size: 11))
-                                .foregroundStyle(LiveTheme.textSecondary)
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(
-                        Capsule()
-                            .fill(LiveTheme.accentFade.opacity(0.16))
-                            .overlay(Capsule().strokeBorder(LiveTheme.accentFade.opacity(0.45), lineWidth: 1))
-                    )
-                } else if let previewSeconds = previewSeekSeconds {
-                    Text("Saltar a \(TimeFormatting.mmssTenths(previewSeconds))")
-                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(LiveTheme.accentCue)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(Capsule().fill(LiveTheme.accentCue.opacity(0.15)))
-                }
-
-                Spacer()
-
-                VStack(alignment: .trailing, spacing: 2) {
-                    Text("RESTANTE")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(LiveTheme.textMuted)
-                    Text(TimeFormatting.remainingMMSS(displayedRemainingSeconds))
-                        .font(.system(size: 36, weight: .bold, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(remainingColor)
-                }
-            }
-
-            // Forma de onda interactiva
+            // Forma de onda estática + cabezal aislado
             GeometryReader { geometry in
                 let width = max(1, geometry.size.width)
                 ZStack {
@@ -77,11 +34,21 @@ public struct WaveformTimelineView: View {
                         .fill(LiveTheme.canvasBackground)
 
                     if let song = store.currentSong {
-                        waveformCanvas(song: song, size: geometry.size)
+                        StaticWaveformCanvas(
+                            song: song,
+                            waveform: store.activeWaveform
+                        )
+
+                        IsolatedPlayheadOverlay(
+                            positionStore: store.playbackPosition,
+                            song: song,
+                            dragNormalizedPosition: dragNormalizedPosition
+                        )
                     } else {
                         Text("Importa una canción o agrégala al setlist para ver su forma de onda")
-                            .font(.system(size: 13))
+                            .font(.system(size: 12))
                             .foregroundStyle(LiveTheme.textMuted)
+                            .lineLimit(1)
                     }
 
                     if store.isLoadingWaveform && store.currentSong != nil {
@@ -89,11 +56,11 @@ public struct WaveformTimelineView: View {
                             ProgressView()
                                 .controlSize(.small)
                             Text("Generando forma de onda…")
-                                .font(.system(size: 12, weight: .medium))
+                                .font(.system(size: 11, weight: .medium))
                                 .foregroundStyle(LiveTheme.textSecondary)
                         }
                         .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
+                        .padding(.vertical, 4)
                         .background(Capsule().fill(LiveTheme.panelBackground.opacity(0.92)))
                     }
                 }
@@ -121,67 +88,130 @@ public struct WaveformTimelineView: View {
                         }
                 )
             }
-            .frame(height: 92)
+            .frame(height: metrics.waveformHeight)
         }
-        .stageCard(padding: 14)
+        .stageCard(padding: metrics.waveformCardPadding)
+    }
+}
+
+// MARK: - Subvistas aisladas de tiempo y cabezal (Punto 6)
+
+private struct IsolatedPlaybackClocksRow: View {
+    let positionStore: PlaybackPositionStore
+    let currentSong: Song?
+    let isDragging: Bool
+    let dragNormalizedPosition: Double?
+    let clockFontSize: CGFloat
+
+    var body: some View {
+        let elapsedSeconds = displayedElapsedSeconds
+        let remainingSeconds = displayedRemainingSeconds
+        let isFaded = positionStore.isMusicalFadeActive || positionStore.musicalFadeGain < 0.99
+
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text("TRANSCURRIDO")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(LiveTheme.textMuted)
+                Text(TimeFormatting.mmss(elapsedSeconds))
+                    .font(.system(size: clockFontSize, weight: .bold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(LiveTheme.textPrimary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            if isFaded {
+                HStack(spacing: 6) {
+                    Image(systemName: "waveform.path.ecg")
+                        .font(.system(size: 12))
+                        .foregroundStyle(LiveTheme.accentFade)
+                    Text("FADE (\(Int((positionStore.musicalFadeGain * 100).rounded()))%) • Click y Guía activos")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(LiveTheme.accentFade)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(
+                    Capsule()
+                        .fill(LiveTheme.accentFade.opacity(0.16))
+                        .overlay(Capsule().strokeBorder(LiveTheme.accentFade.opacity(0.45), lineWidth: 1))
+                )
+            } else if let previewSeconds = previewSeekSeconds {
+                Text("Saltar a \(TimeFormatting.mmssTenths(previewSeconds))")
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(LiveTheme.accentCue)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(LiveTheme.accentCue.opacity(0.15)))
+            }
+
+            Spacer(minLength: 4)
+
+            VStack(alignment: .trailing, spacing: 1) {
+                Text("RESTANTE")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(LiveTheme.textMuted)
+                Text(TimeFormatting.remainingMMSS(remainingSeconds))
+                    .font(.system(size: clockFontSize, weight: .bold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(
+                        (positionStore.isActivelyPlaying && remainingSeconds <= 15.0)
+                            ? LiveTheme.accentWarning
+                            : LiveTheme.textPrimary
+                    )
+                    .lineLimit(1)
+            }
+        }
     }
 
-    // MARK: - Cálculos de tiempo y canvas
-
     private var displayedElapsedSeconds: TimeInterval {
-        guard let song = store.currentSong else { return 0 }
+        guard let song = currentSong else { return 0 }
         if let dragNorm = dragNormalizedPosition {
             let targetFrame = clampFrameToTrim(song: song, normalized: dragNorm)
             return Double(max(0, targetFrame - song.trimStartFrame)) / song.sampleRate
         }
-        return store.snapshot.elapsedSeconds
+        return Double(positionStore.displayedElapsedSecond)
     }
 
     private var displayedRemainingSeconds: TimeInterval {
-        guard let song = store.currentSong else { return 0 }
+        guard let song = currentSong else { return 0 }
         if let dragNorm = dragNormalizedPosition {
             let targetFrame = clampFrameToTrim(song: song, normalized: dragNorm)
             return Double(max(0, song.trimEndFrame - targetFrame)) / song.sampleRate
         }
-        return store.snapshot.remainingSeconds
+        return Double(positionStore.displayedRemainingSecond)
     }
 
     private var previewSeekSeconds: TimeInterval? {
-        guard isDragging, let song = store.currentSong, let dragNorm = dragNormalizedPosition else {
+        guard isDragging, let song = currentSong, let dragNorm = dragNormalizedPosition else {
             return nil
         }
         let targetFrame = clampFrameToTrim(song: song, normalized: dragNorm)
         return Double(max(0, targetFrame - song.trimStartFrame)) / song.sampleRate
     }
 
-    private var remainingColor: Color {
-        if store.snapshot.transportState.isActivelyPlaying && displayedRemainingSeconds <= 15.0 {
-            return LiveTheme.accentWarning
-        }
-        return LiveTheme.textPrimary
-    }
-
     private func clampFrameToTrim(song: Song, normalized: Double) -> Int64 {
         let raw = Int64((max(0, min(1, normalized)) * Double(song.durationFrames)).rounded())
         return max(song.trimStartFrame, min(song.trimEndFrame, raw))
     }
+}
 
-    private func waveformCanvas(song: Song, size: CGSize) -> some View {
+/// Capa estática de picos de forma de onda y recortes inicio/fin: NO depende de `currentFrame`.
+private struct StaticWaveformCanvas: View {
+    let song: Song
+    let waveform: SongWaveformData?
+
+    var body: some View {
         let duration = max(Int64(1), song.durationFrames)
         let trimStartNorm = Double(song.trimStartFrame) / Double(duration)
         let trimEndNorm = Double(song.trimEndFrame) / Double(duration)
-        let playheadNorm: Double = {
-            if let dragNorm = dragNormalizedPosition {
-                return max(trimStartNorm, min(trimEndNorm, dragNorm))
-            }
-            return max(0.0, min(1.0, Double(store.snapshot.currentFrame) / Double(duration)))
-        }()
+        let musicalPeaks = waveform?.musicalPeaks ?? []
+        let cuePeaks = waveform?.cuePeaks ?? []
 
-        let musicalPeaks = store.activeWaveform?.musicalPeaks ?? []
-        let cuePeaks = store.activeWaveform?.cuePeaks ?? []
-        let isPlaying = store.snapshot.transportState.isActivelyPlaying
-
-        return Canvas { context, canvasSize in
+        Canvas { context, canvasSize in
             let w = canvasSize.width
             let h = canvasSize.height
             let midY = h * 0.52
@@ -202,32 +232,20 @@ public struct WaveformTimelineView: View {
                     let normX = (Double(i) + 0.5) / Double(count)
                     let x = CGFloat(normX) * w
                     let inTrim = normX >= trimStartNorm && normX <= trimEndNorm
-                    let isPlayed = normX <= playheadNorm
 
-                    // Señal musical (cuerpo principal)
                     let mPeak = i < musicalPeaks.count ? CGFloat(musicalPeaks[i]) : 0
                     if mPeak > 0.005 {
                         let barH = max(2.0, mPeak * (h * 0.76))
                         let rect = CGRect(x: x - barWidth * 0.5, y: midY - barH * 0.5, width: barWidth, height: barH)
-                        let color: Color
-                        if !inTrim {
-                            color = Color.white.opacity(0.14)
-                        } else if isPlayed {
-                            color = isPlaying ? LiveTheme.accentPlay : LiveTheme.accentCue
-                        } else {
-                            color = Color.white.opacity(0.42)
-                        }
+                        let color = inTrim ? Color.white.opacity(0.45) : Color.white.opacity(0.14)
                         context.fill(Path(roundedRect: rect, cornerRadius: 1), with: .color(color))
                     }
 
-                    // Franja sutil superior de Click / Guía
                     let cPeak = i < cuePeaks.count ? CGFloat(cuePeaks[i]) : 0
                     if cPeak > 0.02 {
-                        let cueH = max(1.5, cPeak * 8.0)
-                        let cueRect = CGRect(x: x - barWidth * 0.4, y: 4, width: barWidth * 0.8, height: cueH)
-                        let cueColor = inTrim
-                            ? LiveTheme.accentCue.opacity(isPlayed ? 0.75 : 0.30)
-                            : Color.white.opacity(0.08)
+                        let cueH = max(1.5, cPeak * min(7.0, h * 0.14))
+                        let cueRect = CGRect(x: x - barWidth * 0.4, y: 3, width: barWidth * 0.8, height: cueH)
+                        let cueColor = inTrim ? LiveTheme.accentCue.opacity(0.42) : Color.white.opacity(0.08)
                         context.fill(Path(cueRect), with: .color(cueColor))
                     }
                 }
@@ -251,16 +269,48 @@ public struct WaveformTimelineView: View {
                 trimEndLine.addLine(to: CGPoint(x: startX, y: h))
                 context.stroke(trimEndLine, with: .color(LiveTheme.accentWarning.opacity(0.8)), lineWidth: 1.5)
             }
+        }
+        .allowsHitTesting(false)
+    }
+}
 
-            // Cabezal de reproducción de alta visibilidad
+/// Superposición ligera del cabezal y zona reproducida: solo observa `positionStore`.
+private struct IsolatedPlayheadOverlay: View {
+    let positionStore: PlaybackPositionStore
+    let song: Song
+    let dragNormalizedPosition: Double?
+
+    var body: some View {
+        let duration = max(Int64(1), song.durationFrames)
+        let trimStartNorm = Double(song.trimStartFrame) / Double(duration)
+        let trimEndNorm = Double(song.trimEndFrame) / Double(duration)
+        let playheadNorm: Double = {
+            if let dragNorm = dragNormalizedPosition {
+                return max(trimStartNorm, min(trimEndNorm, dragNorm))
+            }
+            return max(0.0, min(1.0, Double(positionStore.currentFrame) / Double(duration)))
+        }()
+        let tintColor = positionStore.isActivelyPlaying ? LiveTheme.accentPlay : LiveTheme.accentCue
+
+        Canvas { context, size in
+            let w = size.width
+            let h = size.height
             let headX = max(1, min(w - 1, CGFloat(playheadNorm) * w))
+            let startX = CGFloat(trimStartNorm) * w
+
+            if headX > startX {
+                let playedRect = CGRect(x: startX, y: 0, width: headX - startX, height: h)
+                context.fill(Path(playedRect), with: .color(tintColor.opacity(0.18)))
+            }
+
             var headPath = Path()
             headPath.move(to: CGPoint(x: headX, y: 0))
             headPath.addLine(to: CGPoint(x: headX, y: h))
             context.stroke(headPath, with: .color(.white), lineWidth: 2.5)
 
-            let headCap = CGRect(x: headX - 4, y: 0, width: 8, height: 8)
+            let headCap = CGRect(x: headX - 4, y: 0, width: 8, height: 7)
             context.fill(Path(roundedRect: headCap, cornerRadius: 2), with: .color(.white))
         }
+        .allowsHitTesting(false)
     }
 }

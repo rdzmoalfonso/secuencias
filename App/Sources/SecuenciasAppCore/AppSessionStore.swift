@@ -17,6 +17,7 @@ public struct OperationalAlert: Identifiable, Equatable, Sendable {
         case sampleRateError
         case routingReview
         case routingInvalid
+        case migrationNotice
         case diskReadError
         case loadSongError
         case importError
@@ -97,13 +98,30 @@ public final class AppSessionStore {
     public private(set) var activeSetlistID: UUID?
     public private(set) var currentSetlistItemID: UUID?
 
-    // Estado del motor de audio en tiempo real (R3 / R4)
+    // Estado del motor de audio en tiempo real (R3 / R4 / Entrega 3B)
     public private(set) var snapshot: AudioEngineSnapshot
+    /// Estado estructural del motor sin tiempo/posición para evitar redibujar la ventana 20 veces/s (Punto 6).
+    public private(set) var engineState: EngineStructuralState
+    /// Almacén aislado para tiempo y posición de reproducción (solo lo observan vistas pequeñas de reloj y cabezal).
+    public let playbackPosition = PlaybackPositionStore()
     public private(set) var diagnostics: AudioDiagnosticsSnapshot
+    public private(set) var diagnosticsUnderrunCount: UInt64 = 0
+    public private(set) var diagnosticsDiskReadErrorCount: UInt64 = 0
+    public private(set) var diagnosticsSampleRate: Double = LibraryAudioFormat.sampleRate
     public private(set) var availableDevices: [AudioOutputDeviceInfo] = []
-    public private(set) var routingProfile: DeviceRoutingProfile?
+    public private(set) var deviceConfiguration: DeviceAudioConfiguration?
     public private(set) var activeTracks: [Track] = []
+    public private(set) var activeTrackRoutes: [UUID: OutputChannelAssignment] = [:]
+    public private(set) var masterVolume: Float = MixerGainBounds.unity
+    public private(set) var cueMusicOverlap: CueMusicOverlapReport?
     public private(set) var activeTestToneChannel: Int?
+
+    // Selección múltiple de pistas para asignar salida en lote (A3)
+    public var selectedTrackIDs: Set<UUID> = []
+
+    // Confirmaciones de plantilla (A6) y rutas recomendadas (C3)
+    public var pendingTemplateConflicts: [CategoryTemplateConflict]?
+    public var isConfirmingRecommendedRoutes = false
 
     // Forma de onda de la canción activa (R5)
     public private(set) var activeWaveform: SongWaveformData?
@@ -153,17 +171,13 @@ public final class AppSessionStore {
     private var pendingSwitchExpiryTask: Task<Void, Never>?
     private var waveformTask: Task<Void, Never>?
 
-    // Sincronización continua y persistencia aparte para faders de bus y pista (Puntos 1 y 2)
-    private var busVolumeEditRevision: [BusID: UInt64] = [:]
-    private var busVolumeAppliedRevision: [BusID: UInt64] = [:]
-    private var desiredBusVolumes: [BusID: Float] = [:]
-    private var dirtyBusVolumes: [BusID: Float] = [:]
-    private var busLiveSyncTasks: [BusID: Task<Void, Never>] = [:]
-    private var busVolumePersistTasks: [BusID: Task<Void, Never>] = [:]
-
-    private var busMuteEditRevision: [BusID: UInt64] = [:]
-    private var busMuteAppliedRevision: [BusID: UInt64] = [:]
-    private var desiredBusMutes: [BusID: Bool] = [:]
+    // Sincronización continua y persistencia aparte para fader maestro, faders de pista y perillas GAIN (E7)
+    private var masterVolumeEditRevision: UInt64 = 0
+    private var masterVolumeAppliedRevision: UInt64 = 0
+    private var desiredMasterVolume: Float?
+    private var dirtyMasterVolume: Float?
+    private var masterLiveSyncTask: Task<Void, Never>?
+    private var masterPersistTask: Task<Void, Never>?
 
     private var trackVolumeEditRevision: [UUID: UInt64] = [:]
     private var trackVolumeAppliedRevision: [UUID: UInt64] = [:]
@@ -171,6 +185,13 @@ public final class AppSessionStore {
     private var dirtyTrackVolumes: [UUID: (songID: UUID, volume: Float)] = [:]
     private var trackLiveSyncTasks: [UUID: Task<Void, Never>] = [:]
     private var trackMixPersistTasks: [UUID: Task<Void, Never>] = [:]
+
+    private var trackGainEditRevision: [UUID: UInt64] = [:]
+    private var trackGainAppliedRevision: [UUID: UInt64] = [:]
+    private var desiredTrackGains: [UUID: DesiredTrackVolume] = [:]
+    private var dirtyTrackGains: [UUID: (songID: UUID, gainDB: Float)] = [:]
+    private var trackGainLiveSyncTasks: [UUID: Task<Void, Never>] = [:]
+    private var trackGainPersistTasks: [UUID: Task<Void, Never>] = [:]
 
     private var trackMuteEditRevision: [UUID: UInt64] = [:]
     private var trackMuteAppliedRevision: [UUID: UInt64] = [:]
@@ -214,10 +235,20 @@ public final class AppSessionStore {
             self.simulatedClockDriver = nil
         }
 
-        self.snapshot = engine.snapshot()
-        self.diagnostics = engine.diagnostics()
-        self.routingProfile = engine.currentRoutingProfile()
+        let initialSnapshot = engine.snapshot()
+        let initialDiagnostics = engine.diagnostics()
+        self.snapshot = initialSnapshot
+        self.engineState = EngineStructuralState(from: initialSnapshot)
+        self.diagnostics = initialDiagnostics
+        self.diagnosticsUnderrunCount = initialDiagnostics.underrunCount
+        self.diagnosticsDiskReadErrorCount = initialDiagnostics.diskReadErrorCount
+        self.diagnosticsSampleRate = initialDiagnostics.sampleRate
+        self.playbackPosition.update(from: initialSnapshot)
+        self.deviceConfiguration = engine.currentDeviceConfiguration()
         self.activeTracks = engine.activeTracks()
+        self.activeTrackRoutes = engine.activeTrackRoutes()
+        self.masterVolume = engine.currentMasterVolume()
+        self.cueMusicOverlap = engine.currentCueMusicOverlap()
 
         // Cargar biblioteca y restaurar última sesión (siempre detenida, R2).
         self.songs = workspace.library.allSongs()
@@ -225,6 +256,26 @@ public final class AppSessionStore {
         let restored = workspace.restoreSession()
         self.activeSetlistID = restored.activeSetlist?.id
         self.currentSetlistItemID = restored.activeSetlist?.items.first?.id
+
+        if !workspace.migrationReport.warningsES.isEmpty {
+            let title: String
+            if !workspace.migrationReport.damagedFiles.isEmpty {
+                title = "Archivo de configuración dañado conservado"
+            } else if workspace.migrationReport.recoveredOrphanAudioURL != nil && !workspace.migrationReport.didMigrate {
+                title = "Audio no catalogado movido a recuperación"
+            } else {
+                title = "Aviso de migración y biblioteca"
+            }
+            self.alerts.append(
+                OperationalAlert(
+                    kind: .migrationNotice,
+                    severity: workspace.migrationReport.damagedFiles.isEmpty ? .warning : .critical,
+                    title: title,
+                    message: workspace.migrationReport.warningsES.joined(separator: " "),
+                    isDismissible: true
+                )
+            )
+        }
 
         self.engineController.setEventHandler { [weak self] event in
             Task { @MainActor [weak self] in
@@ -359,20 +410,17 @@ public final class AppSessionStore {
         )
     }
 
-    /// Aplica y persiste de forma síncrona los cambios pendientes de volumen de buses y pistas.
+    /// Aplica y persiste de forma síncrona los cambios pendientes de fader maestro, faders de pista y perillas GAIN.
     public func flushPendingMixerChangesSync() {
-        for task in busLiveSyncTasks.values { task.cancel() }
-        busLiveSyncTasks.removeAll()
-        for task in busVolumePersistTasks.values { task.cancel() }
-        busVolumePersistTasks.removeAll()
+        masterLiveSyncTask?.cancel()
+        masterLiveSyncTask = nil
+        masterPersistTask?.cancel()
+        masterPersistTask = nil
 
-        if !dirtyBusVolumes.isEmpty {
-            let pendingBuses = dirtyBusVolumes
-            dirtyBusVolumes.removeAll()
-            engineController.flushBusVolumesSync(pendingBuses)
-            for busID in pendingBuses.keys {
-                busVolumeAppliedRevision[busID] = busVolumeEditRevision[busID] ?? 0
-            }
+        if let pendingMaster = dirtyMasterVolume {
+            dirtyMasterVolume = nil
+            engineController.flushMasterVolumeSync(pendingMaster)
+            masterVolumeAppliedRevision = masterVolumeEditRevision
         }
 
         for task in trackLiveSyncTasks.values { task.cancel() }
@@ -392,6 +440,26 @@ public final class AppSessionStore {
                     replaceSongInMemory(updated)
                 }
                 trackVolumeAppliedRevision[trackID] = trackVolumeEditRevision[trackID] ?? 0
+            }
+        }
+
+        for task in trackGainLiveSyncTasks.values { task.cancel() }
+        trackGainLiveSyncTasks.removeAll()
+        for task in trackGainPersistTasks.values { task.cancel() }
+        trackGainPersistTasks.removeAll()
+
+        if !dirtyTrackGains.isEmpty {
+            let pendingGains = dirtyTrackGains
+            dirtyTrackGains.removeAll()
+            for (trackID, entry) in pendingGains {
+                if let updated = try? workspace.library.updateTrackMix(
+                    songID: entry.songID,
+                    trackID: trackID,
+                    gainDB: entry.gainDB
+                ) {
+                    replaceSongInMemory(updated)
+                }
+                trackGainAppliedRevision[trackID] = trackGainEditRevision[trackID] ?? 0
             }
         }
     }
@@ -432,7 +500,7 @@ public final class AppSessionStore {
     }
 
     public var isMusicalFadedOrFading: Bool {
-        snapshot.isMusicalFadeActive || snapshot.musicalFadeGain < 0.99
+        engineState.isMusicalFaded
     }
 
     /// Indica si hay reproducción activa o recién aceptada por el motor antes de procesar el primer bloque de audio.
@@ -451,7 +519,9 @@ public final class AppSessionStore {
 
                 if Date().timeIntervalSince(self.lastDeviceRefreshDate) >= 2.0 {
                     let devices = await self.engineController.availableOutputDevices()
-                    self.availableDevices = devices
+                    if self.availableDevices != devices {
+                        self.availableDevices = devices
+                    }
                     self.lastDeviceRefreshDate = Date()
                 }
 
@@ -461,53 +531,72 @@ public final class AppSessionStore {
     }
 
     /// Ejecuta una encuesta sincronizada del motor (`pollEngineTransitions`, `snapshot`, `diagnostics`)
-    /// preservando cambios recientes de faders de bus y pista para evitar saltos en pantalla (Punto 2).
+    /// preservando cambios recientes de fader maestro, faders de pista y perillas GAIN para evitar saltos (E7).
+    /// Asigna cada propiedad observable únicamente si su valor cambió para que en pausa el consumo sea ~0 (Punto 6).
     public func refreshEnginePoll() async {
-        let appliedBusVolBeforePoll = busVolumeAppliedRevision
-        let appliedBusMuteBeforePoll = busMuteAppliedRevision
+        let appliedMasterBeforePoll = masterVolumeAppliedRevision
         let appliedTrackVolBeforePoll = trackVolumeAppliedRevision
+        let appliedTrackGainBeforePoll = trackGainAppliedRevision
         let appliedTrackMuteBeforePoll = trackMuteAppliedRevision
         let appliedTrackSoloBeforePoll = trackSoloAppliedRevision
 
         let result = await engineController.pollState()
-        snapshot = result.snapshot
-        diagnostics = result.diagnostics
+
+        if snapshot != result.snapshot {
+            snapshot = result.snapshot
+        }
+        let nextEngineState = EngineStructuralState(from: result.snapshot)
+        if engineState != nextEngineState {
+            engineState = nextEngineState
+        }
+        playbackPosition.update(from: result.snapshot)
+
+        let operationalDiagChanged = Self.hasOperationalDiagnosticsChange(old: diagnostics, new: result.diagnostics)
+        if (isDiagnosticsSheetPresented && diagnostics != result.diagnostics) || operationalDiagChanged {
+            diagnostics = result.diagnostics
+        }
+        if diagnosticsUnderrunCount != result.diagnostics.underrunCount {
+            diagnosticsUnderrunCount = result.diagnostics.underrunCount
+        }
+        if diagnosticsDiskReadErrorCount != result.diagnostics.diskReadErrorCount {
+            diagnosticsDiskReadErrorCount = result.diagnostics.diskReadErrorCount
+        }
+        if diagnosticsSampleRate != result.diagnostics.sampleRate {
+            diagnosticsSampleRate = result.diagnostics.sampleRate
+        }
+
         if result.snapshot.transportState.isActivelyPlaying || !result.snapshot.deviceConnectionState.isConnected {
             pendingPlaybackStart = false
         }
 
-        if var polledProfile = result.routingProfile {
-            let currentDeviceUID = routingProfile?.deviceUID
-            let sameDevice = (currentDeviceUID == nil || currentDeviceUID == polledProfile.deviceUID)
-            if sameDevice {
-                for busID in BusID.allCases {
-                    var state = polledProfile.state(for: busID)
-
-                    let volEditRev = busVolumeEditRevision[busID] ?? 0
-                    let volAppliedBefore = appliedBusVolBeforePoll[busID] ?? 0
-                    if volEditRev > volAppliedBefore, let desiredVol = desiredBusVolumes[busID] {
-                        state.volume = desiredVol
-                    } else if volEditRev == volAppliedBefore {
-                        desiredBusVolumes.removeValue(forKey: busID)
-                    }
-
-                    let muteEditRev = busMuteEditRevision[busID] ?? 0
-                    let muteAppliedBefore = appliedBusMuteBeforePoll[busID] ?? 0
-                    if muteEditRev > muteAppliedBefore, let desiredMute = desiredBusMutes[busID] {
-                        state.isMuted = desiredMute
-                    } else if muteEditRev == muteAppliedBefore {
-                        desiredBusMutes.removeValue(forKey: busID)
-                    }
-
-                    polledProfile.setState(state)
-                }
-            } else {
-                clearPendingBusOverrides()
-            }
-            routingProfile = polledProfile
-        } else {
-            routingProfile = nil
+        let currentDeviceUID = deviceConfiguration?.deviceUID
+        let polledDeviceUID = result.deviceConfiguration?.deviceUID
+        let sameDevice = (currentDeviceUID == nil || currentDeviceUID == polledDeviceUID)
+        if deviceConfiguration != result.deviceConfiguration {
+            deviceConfiguration = result.deviceConfiguration
         }
+
+        let nextMasterVolume: Float
+        if sameDevice {
+            if masterVolumeEditRevision > appliedMasterBeforePoll, let desired = desiredMasterVolume {
+                nextMasterVolume = desired
+            } else {
+                if masterVolumeEditRevision == appliedMasterBeforePoll {
+                    desiredMasterVolume = nil
+                }
+                nextMasterVolume = result.masterVolume
+            }
+        } else {
+            clearPendingMasterOverride()
+            nextMasterVolume = result.masterVolume
+        }
+        if masterVolume != nextMasterVolume {
+            masterVolume = nextMasterVolume
+        }
+
+        let nextTracks: [Track]
+        let nextTrackRoutes: [UUID: OutputChannelAssignment]
+        let nextOverlap: CueMusicOverlapReport?
 
         if let currentSongID = currentSong?.id,
            !needsEngineReloadForSelection,
@@ -524,6 +613,16 @@ public final class AppSessionStore {
                     mergedTracks[idx].volume = desired.volume
                 } else if volEditRev == volAppliedBefore {
                     desiredTrackVolumes.removeValue(forKey: trackID)
+                }
+
+                let gainEditRev = trackGainEditRevision[trackID] ?? 0
+                let gainAppliedBefore = appliedTrackGainBeforePoll[trackID] ?? 0
+                if gainEditRev > gainAppliedBefore,
+                   let desired = desiredTrackGains[trackID],
+                   desired.songID == currentSongID {
+                    mergedTracks[idx].gainDB = desired.volume
+                } else if gainEditRev == gainAppliedBefore {
+                    desiredTrackGains.removeValue(forKey: trackID)
                 }
 
                 let muteEditRev = trackMuteEditRevision[trackID] ?? 0
@@ -546,23 +645,61 @@ public final class AppSessionStore {
                     desiredTrackSolos.removeValue(forKey: trackID)
                 }
             }
-            activeTracks = mergedTracks
+            nextTracks = mergedTracks
+            nextTrackRoutes = result.activeTrackRoutes
+            nextOverlap = result.cueMusicOverlap
         } else if currentSong == nil || needsEngineReloadForSelection {
-            activeTracks = []
+            nextTracks = []
+            nextTrackRoutes = [:]
+            nextOverlap = nil
         } else {
-            activeTracks = result.activeTracks
+            nextTracks = result.activeTracks
+            nextTrackRoutes = result.activeTrackRoutes
+            nextOverlap = result.cueMusicOverlap
         }
 
-        if !result.snapshot.isTestToneActive {
+        if activeTracks != nextTracks {
+            activeTracks = nextTracks
+        }
+        if activeTrackRoutes != nextTrackRoutes {
+            activeTrackRoutes = nextTrackRoutes
+        }
+        if cueMusicOverlap != nextOverlap {
+            cueMusicOverlap = nextOverlap
+        }
+
+        if !result.snapshot.isTestToneActive && activeTestToneChannel != nil {
             activeTestToneChannel = nil
         }
         if !result.diagnostics.failedTrackNames.isEmpty {
-            failedTrackNames.formUnion(result.diagnostics.failedTrackNames)
+            let incomingFailed = Set(result.diagnostics.failedTrackNames)
+            if !failedTrackNames.isSuperset(of: incomingFailed) {
+                failedTrackNames.formUnion(incomingFailed)
+            }
         }
     }
 
+    private static func hasOperationalDiagnosticsChange(
+        old: AudioDiagnosticsSnapshot,
+        new: AudioDiagnosticsSnapshot
+    ) -> Bool {
+        old.underrunCount != new.underrunCount
+            || old.underrunFrames != new.underrunFrames
+            || old.diskReadErrorCount != new.diskReadErrorCount
+            || old.sampleRate != new.sampleRate
+            || old.outputChannelCount != new.outputChannelCount
+            || old.deviceName != new.deviceName
+            || old.deviceConnectionState != new.deviceConnectionState
+            || old.lastAlertMessageES != new.lastAlertMessageES
+            || old.failedTrackNames != new.failedTrackNames
+            || old.lastFailedTrackName != new.lastFailedTrackName
+    }
+
     public func refreshAvailableDevices() async {
-        availableDevices = await engineController.availableOutputDevices()
+        let devices = await engineController.availableOutputDevices()
+        if availableDevices != devices {
+            availableDevices = devices
+        }
         lastDeviceRefreshDate = Date()
     }
 
@@ -571,7 +708,8 @@ public final class AppSessionStore {
     private func handleEngineEvent(_ event: AudioEngineEvent) {
         switch event {
         case .deviceChanged(let report):
-            routingProfile = report.profile
+            deviceConfiguration = report.deviceConfiguration
+            masterVolume = report.deviceConfiguration.masterVolume
             removeAlert(kind: .deviceUnselected)
             removeAlert(kind: .deviceDisconnected)
             removeAlert(kind: .deviceReconnected)
@@ -597,7 +735,7 @@ public final class AppSessionStore {
                             severity: .warning,
                             title: "Revisa la ruta de salidas",
                             message: report.messagesES.first
-                                ?? "Se seleccionó «\(report.device.name)» (\(report.device.outputChannelCount) salidas). Verifica la asignación de buses antes de reproducir.",
+                                ?? "Se seleccionó «\(report.device.name)» (\(report.device.outputChannelCount) salidas). Verifica las salidas de cada pista antes de reproducir.",
                             isDismissible: false
                         )
                     )
@@ -742,6 +880,9 @@ public final class AppSessionStore {
             editingMetadataSong = nil
             pendingSetlistDeletion = nil
             pendingSongDeletion = nil
+            pendingTemplateConflicts = nil
+            isConfirmingRecommendedRoutes = false
+            selectedTrackIDs.removeAll()
         }
         await engineController.setLiveMode(enabled)
         await refreshEnginePoll()
@@ -1016,6 +1157,7 @@ public final class AppSessionStore {
 
         let previousItemID = currentSetlistItemID
         pendingPlaybackStart = false
+        selectedTrackIDs.removeAll()
         clearPendingTrackOverrides()
 
         let canPromotePreloaded = !needsEngineReloadForSelection
@@ -1115,11 +1257,9 @@ public final class AppSessionStore {
         }
     }
 
-    // MARK: - Interfaces de audio, ruteo y tono de prueba (R4)
+    // MARK: - Interfaces de audio, fader maestro, salidas por pista y tono de prueba
 
     public func selectOutputDevice(uid: String) async {
-        // Punto 6: Mientras suena una canción, cambiar a otra interfaz se rechaza con aviso en cualquier modo.
-        // Si el motor está detenido (p. ej. tras una desconexión), elegir interfaz sigue permitido incluso en Modo en vivo.
         if snapshot.transportState.isActivelyPlaying {
             if snapshot.activeDevice?.uid == uid && snapshot.deviceConnectionState.isConnected {
                 return
@@ -1128,14 +1268,14 @@ public final class AppSessionStore {
             return
         }
 
-        // Persistir cualquier volumen de bus pendiente antes de cambiar de interfaz.
         pendingPlaybackStart = false
-        await flushPendingBusVolumesAsync()
-        clearPendingBusOverrides()
+        await flushPendingMasterVolumeAsync()
+        clearPendingMasterOverride()
 
         do {
             let report = try await engineController.selectOutputDevice(uid: uid)
-            routingProfile = report.profile
+            deviceConfiguration = report.deviceConfiguration
+            masterVolume = report.deviceConfiguration.masterVolume
             activeTestToneChannel = nil
             await refreshAvailableDevices()
             await refreshEnginePoll()
@@ -1154,124 +1294,96 @@ public final class AppSessionStore {
         await refreshEnginePoll()
     }
 
-    /// Ajusta el volumen de un bus de forma continua en el motor (<= ~16 ms, sin escribir a disco en cada movimiento)
-    /// y programa la persistencia a disco en una espera aparte (Punto 1 y Punto 2).
-    public func setBusVolume(_ volume: Float, for busID: BusID) {
+    /// Ajusta el fader maestro de forma continua en el motor (<= 16 ms, sin escribir disco en cada movimiento)
+    /// y programa la persistencia por dispositivo en una espera aparte (E5, E7). Disponible en Modo en vivo (E9).
+    public func setMasterVolume(_ volume: Float) {
         let clamped = MixerGainBounds.clamp(volume)
-        let nextRev = (busVolumeEditRevision[busID] ?? 0) &+ 1
-        busVolumeEditRevision[busID] = nextRev
-        desiredBusVolumes[busID] = clamped
-        dirtyBusVolumes[busID] = clamped
+        let nextRev = masterVolumeEditRevision &+ 1
+        masterVolumeEditRevision = nextRev
+        desiredMasterVolume = clamped
+        dirtyMasterVolume = clamped
+        masterVolume = clamped
 
-        if var profile = routingProfile {
-            var state = profile.state(for: busID)
-            state.volume = clamped
-            profile.setState(state)
-            routingProfile = profile
-        }
-
-        // 1) Sincronización continua con el motor en tiempo real (coalescida, sin I/O de disco).
-        if busLiveSyncTasks[busID] == nil {
-            busLiveSyncTasks[busID] = Task { @MainActor [weak self] in
+        if masterLiveSyncTask == nil {
+            masterLiveSyncTask = Task { @MainActor [weak self] in
                 guard let self else { return }
-                defer { self.busLiveSyncTasks[busID] = nil }
+                defer { self.masterLiveSyncTask = nil }
                 while !Task.isCancelled {
-                    let targetRev = self.busVolumeEditRevision[busID] ?? 0
-                    let appliedRev = self.busVolumeAppliedRevision[busID] ?? 0
-                    guard targetRev > appliedRev, let targetVol = self.desiredBusVolumes[busID] else {
+                    let targetRev = self.masterVolumeEditRevision
+                    let appliedRev = self.masterVolumeAppliedRevision
+                    guard targetRev > appliedRev, let targetVol = self.desiredMasterVolume else {
                         break
                     }
-                    await self.engineController.setBusVolumeLive(targetVol, for: busID)
+                    await self.engineController.setMasterVolumeLive(targetVol)
                     guard !Task.isCancelled else { break }
-                    if targetRev > (self.busVolumeAppliedRevision[busID] ?? 0) {
-                        self.busVolumeAppliedRevision[busID] = targetRev
+                    if targetRev > self.masterVolumeAppliedRevision {
+                        self.masterVolumeAppliedRevision = targetRev
                     }
-                    if (self.busVolumeEditRevision[busID] ?? 0) > targetRev {
+                    if self.masterVolumeEditRevision > targetRev {
                         try? await Task.sleep(for: .milliseconds(16))
                     }
                 }
             }
         }
 
-        // 2) Persistencia a disco separada con espera (debounce) para evitar escrituras en cada movimiento.
-        busVolumePersistTasks[busID]?.cancel()
-        busVolumePersistTasks[busID] = Task { @MainActor [weak self] in
+        masterPersistTask?.cancel()
+        masterPersistTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(240))
             guard !Task.isCancelled, let self else { return }
-            let revToPersist = self.busVolumeEditRevision[busID] ?? 0
-            guard let valueToPersist = self.dirtyBusVolumes[busID] else { return }
+            let revToPersist = self.masterVolumeEditRevision
+            guard let valueToPersist = self.dirtyMasterVolume else { return }
             do {
-                try await self.engineController.setBusVolume(valueToPersist, for: busID, persist: true)
-                if revToPersist > (self.busVolumeAppliedRevision[busID] ?? 0) {
-                    self.busVolumeAppliedRevision[busID] = revToPersist
+                try await self.engineController.setMasterVolume(valueToPersist, persist: true)
+                if revToPersist > self.masterVolumeAppliedRevision {
+                    self.masterVolumeAppliedRevision = revToPersist
                 }
-                if (self.busVolumeEditRevision[busID] ?? 0) == revToPersist {
-                    self.dirtyBusVolumes.removeValue(forKey: busID)
+                if self.masterVolumeEditRevision == revToPersist {
+                    self.dirtyMasterVolume = nil
                 }
             } catch {
-                self.presentErrorAlert(kind: .generalError, title: "Error al guardar volumen de bus", error: error)
+                self.presentErrorAlert(kind: .generalError, title: "Error al guardar el fader maestro", error: error)
             }
         }
     }
 
-    public func setBusVolumeImmediately(_ volume: Float, for busID: BusID) async {
-        busLiveSyncTasks[busID]?.cancel()
-        busLiveSyncTasks[busID] = nil
-        busVolumePersistTasks[busID]?.cancel()
-        busVolumePersistTasks[busID] = nil
+    public func setMasterVolumeImmediately(_ volume: Float) async {
+        masterLiveSyncTask?.cancel()
+        masterLiveSyncTask = nil
+        masterPersistTask?.cancel()
+        masterPersistTask = nil
 
         let clamped = MixerGainBounds.clamp(volume)
-        let nextRev = (busVolumeEditRevision[busID] ?? 0) &+ 1
-        busVolumeEditRevision[busID] = nextRev
-        desiredBusVolumes[busID] = clamped
-        dirtyBusVolumes[busID] = clamped
+        let nextRev = masterVolumeEditRevision &+ 1
+        masterVolumeEditRevision = nextRev
+        desiredMasterVolume = clamped
+        dirtyMasterVolume = clamped
+        masterVolume = clamped
 
-        if var profile = routingProfile {
-            var state = profile.state(for: busID)
-            state.volume = clamped
-            profile.setState(state)
-            routingProfile = profile
-        }
         do {
-            try await engineController.setBusVolume(clamped, for: busID, persist: true)
-            if nextRev > (busVolumeAppliedRevision[busID] ?? 0) {
-                busVolumeAppliedRevision[busID] = nextRev
+            try await engineController.setMasterVolume(clamped, persist: true)
+            if nextRev > masterVolumeAppliedRevision {
+                masterVolumeAppliedRevision = nextRev
             }
-            if (busVolumeEditRevision[busID] ?? 0) == nextRev {
-                dirtyBusVolumes.removeValue(forKey: busID)
+            if masterVolumeEditRevision == nextRev {
+                dirtyMasterVolume = nil
             }
             await refreshEnginePoll()
         } catch {
-            presentErrorAlert(kind: .generalError, title: "Error al ajustar volumen de bus", error: error)
+            presentErrorAlert(kind: .generalError, title: "Error al ajustar el fader maestro", error: error)
         }
     }
 
-    public func setBusMuted(_ isMuted: Bool, for busID: BusID) async {
-        let nextRev = (busMuteEditRevision[busID] ?? 0) &+ 1
-        busMuteEditRevision[busID] = nextRev
-        desiredBusMutes[busID] = isMuted
-
-        if var profile = routingProfile {
-            var state = profile.state(for: busID)
-            state.isMuted = isMuted
-            profile.setState(state)
-            routingProfile = profile
-        }
-        do {
-            try await engineController.setBusMuted(isMuted, for: busID)
-            if nextRev > (busMuteAppliedRevision[busID] ?? 0) {
-                busMuteAppliedRevision[busID] = nextRev
-            }
-            await refreshEnginePoll()
-        } catch {
-            presentErrorAlert(kind: .generalError, title: "Error al silenciar bus", error: error)
-        }
+    /// Asigna una salida a una pista de la canción actual (A1, A6, A8, A9; bloqueado en Modo en vivo, D / E9).
+    public func setTrackOutput(_ assignment: OutputChannelAssignment, for trackID: UUID) async {
+        await setTrackOutputs(assignment, forTrackIDs: [trackID])
     }
 
-    public func setBusOutput(_ assignment: OutputChannelAssignment, for busID: BusID) async {
-        guard ensureEditingAllowed(action: "cambiar la ruta de salidas") else { return }
+    /// Asigna la misma salida a una o varias pistas seleccionadas a la vez (A3, A6, A8, A9).
+    public func setTrackOutputs(_ assignment: OutputChannelAssignment, forTrackIDs trackIDs: [UUID]) async {
+        guard ensureEditingAllowed(action: "cambiar la salida de las pistas") else { return }
+        guard !trackIDs.isEmpty else { return }
         do {
-            let validation = try await engineController.setBusOutput(assignment, for: busID)
+            let validation = try await engineController.setTrackOutputs(assignment, forTrackIDs: trackIDs, persist: true)
             await refreshEnginePoll()
             if validation.isValid {
                 removeAlert(kind: .routingInvalid)
@@ -1291,18 +1403,99 @@ public final class AppSessionStore {
         }
     }
 
-    public func resetRoutingToDefaults() async {
-        guard ensureEditingAllowed(action: "restablecer el ruteo predeterminado") else { return }
-        clearPendingBusOverrides()
+    /// Aplica las rutas recomendadas de `DefaultRoutingFactory` a todas las pistas de la canción actual (C3).
+    public func applyRecommendedRoutesForCurrentSong() async {
+        guard ensureEditingAllowed(action: "aplicar las rutas recomendadas") else { return }
+        guard let song = currentSong, let device = snapshot.activeDevice else { return }
+        var recommended: [UUID: OutputChannelAssignment] = [:]
+        for track in song.tracks {
+            recommended[track.id] = DefaultRoutingFactory.defaultAssignment(
+                for: track.category,
+                outputChannelCount: device.outputChannelCount
+            )
+        }
         do {
-            let defaults = try await engineController.resetCurrentDeviceRoutingToDefaults()
-            routingProfile = defaults
-            removeAlert(kind: .routingInvalid)
-            removeAlert(kind: .routingReview)
+            let validation = try await engineController.applySongTrackRoutes(recommended, persist: true)
+            isConfirmingRecommendedRoutes = false
+            if validation.isValid {
+                removeAlert(kind: .routingInvalid)
+            }
             await refreshEnginePoll()
         } catch {
-            presentErrorAlert(kind: .generalError, title: "No se pudo restablecer el ruteo", error: error)
+            presentErrorAlert(kind: .generalError, title: "No se pudieron aplicar las rutas recomendadas", error: error)
         }
+    }
+
+    /// Inicia el guardado de la plantilla de dispositivo («Usar estas salidas para canciones nuevas», A6).
+    /// Si un mismo tipo de instrumento tiene salidas distintas en la canción actual, pide elegir antes de guardar.
+    public func requestSaveDeviceTemplateFromCurrentSong() {
+        guard ensureEditingAllowed(action: "guardar la plantilla de salidas") else { return }
+        guard let song = currentSong, let device = snapshot.activeDevice else { return }
+        let conflicts = workspace.routing.analyzeTemplateConflicts(for: song, device: device)
+        if conflicts.isEmpty {
+            Task {
+                await confirmSaveDeviceTemplate(resolvedConflicts: [:])
+            }
+        } else {
+            pendingTemplateConflicts = conflicts
+        }
+    }
+
+    /// Confirma y guarda la plantilla del dispositivo actual a partir de la canción actual (A6).
+    /// No modifica las rutas ya guardadas de otras canciones.
+    public func confirmSaveDeviceTemplate(resolvedConflicts: [TrackCategory: OutputChannelAssignment]) async {
+        guard ensureEditingAllowed(action: "guardar la plantilla de salidas") else { return }
+        guard let song = currentSong, let device = snapshot.activeDevice else { return }
+        do {
+            let savedConfig = try workspace.routing.saveDeviceTemplate(
+                from: song,
+                device: device,
+                resolvedConflicts: resolvedConflicts
+            )
+            pendingTemplateConflicts = nil
+            deviceConfiguration = savedConfig
+            upsertAlert(
+                OperationalAlert(
+                    kind: .generalError,
+                    severity: .info,
+                    title: "Plantilla guardada para «\(device.name)»",
+                    message: "Las canciones nuevas sin rutas en esta interfaz usarán estas salidas por tipo de instrumento. Las canciones que ya tenían rutas no cambiaron.",
+                    isDismissible: true
+                )
+            )
+            await refreshEnginePoll()
+        } catch {
+            presentErrorAlert(kind: .generalError, title: "No se pudo guardar la plantilla", error: error)
+        }
+    }
+
+    // MARK: - Selección múltiple de pistas (A3)
+
+    public func toggleTrackSelection(_ trackID: UUID) {
+        guard !isLiveModeActive else { return }
+        if selectedTrackIDs.contains(trackID) {
+            selectedTrackIDs.remove(trackID)
+        } else {
+            selectedTrackIDs.insert(trackID)
+        }
+    }
+
+    public func clearTrackSelection() {
+        selectedTrackIDs.removeAll()
+    }
+
+    public func selectAllTracks() {
+        guard !isLiveModeActive else { return }
+        selectedTrackIDs = Set(activeTracks.map(\.id))
+    }
+
+    /// Devuelve la salida resuelta actual de una pista en la canción activa.
+    public func outputAssignment(for track: Track) -> OutputChannelAssignment {
+        if let explicit = activeTrackRoutes[track.id] {
+            return explicit
+        }
+        let channels = snapshot.activeDevice?.outputChannelCount ?? 10
+        return DefaultRoutingFactory.defaultAssignment(for: track.category, outputChannelCount: channels)
     }
 
     public func startTestTone(channel: Int, amplitude: Float? = nil) async {
@@ -1339,7 +1532,7 @@ public final class AppSessionStore {
         await refreshEnginePoll()
     }
 
-    // MARK: - Mezcla y edición de pistas (R1 / R4)
+    // MARK: - Mezcla y edición de pistas (fader, gain dB, M, S, tipo)
 
     public func setTrackVolume(_ volume: Float, trackID: UUID) {
         guard let songID = currentSong?.id else { return }
@@ -1357,7 +1550,6 @@ public final class AppSessionStore {
             songs[sIdx].tracks[tIdx].volume = clamped
         }
 
-        // Sincronización continua y coalescida con el motor en tiempo real (Puntos 1 y 2).
         if trackLiveSyncTasks[trackID] == nil {
             trackLiveSyncTasks[trackID] = Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -1382,7 +1574,6 @@ public final class AppSessionStore {
             }
         }
 
-        // Persistir de forma atómica con espera aparte para no saturar disco al arrastrar.
         trackMixPersistTasks[trackID]?.cancel()
         trackMixPersistTasks[trackID] = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(240))
@@ -1401,6 +1592,71 @@ public final class AppSessionStore {
                 }
             } catch {
                 self.presentErrorAlert(kind: .generalError, title: "No se pudo guardar volumen de pista", error: error)
+            }
+        }
+    }
+
+    /// Ajusta la perilla GAIN (-12 a +12 dB) de una pista con envío continuo al motor y guardado aparte (E2, E7).
+    /// Bloqueado en Modo en vivo con explicación (E9).
+    public func setTrackGainDB(_ gainDB: Float, trackID: UUID) {
+        guard ensureEditingAllowed(action: "ajustar el GAIN de una pista") else { return }
+        guard let songID = currentSong?.id else { return }
+        let clamped = MixerGainBounds.clampGainDB(gainDB)
+        let nextRev = (trackGainEditRevision[trackID] ?? 0) &+ 1
+        trackGainEditRevision[trackID] = nextRev
+        desiredTrackGains[trackID] = DesiredTrackVolume(songID: songID, volume: clamped)
+        dirtyTrackGains[trackID] = (songID: songID, gainDB: clamped)
+
+        if let idx = activeTracks.firstIndex(where: { $0.id == trackID }) {
+            activeTracks[idx].gainDB = clamped
+        }
+        if let sIdx = songs.firstIndex(where: { $0.id == songID }),
+           let tIdx = songs[sIdx].tracks.firstIndex(where: { $0.id == trackID }) {
+            songs[sIdx].tracks[tIdx].gainDB = clamped
+        }
+
+        if trackGainLiveSyncTasks[trackID] == nil {
+            trackGainLiveSyncTasks[trackID] = Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer { self.trackGainLiveSyncTasks[trackID] = nil }
+                while !Task.isCancelled {
+                    let targetRev = self.trackGainEditRevision[trackID] ?? 0
+                    let appliedRev = self.trackGainAppliedRevision[trackID] ?? 0
+                    guard targetRev > appliedRev,
+                          let desired = self.desiredTrackGains[trackID],
+                          desired.songID == self.currentSong?.id else {
+                        break
+                    }
+                    await self.engineController.setTrackGainDB(desired.volume, trackID: trackID)
+                    guard !Task.isCancelled else { break }
+                    if targetRev > (self.trackGainAppliedRevision[trackID] ?? 0) {
+                        self.trackGainAppliedRevision[trackID] = targetRev
+                    }
+                    if (self.trackGainEditRevision[trackID] ?? 0) > targetRev {
+                        try? await Task.sleep(for: .milliseconds(16))
+                    }
+                }
+            }
+        }
+
+        trackGainPersistTasks[trackID]?.cancel()
+        trackGainPersistTasks[trackID] = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(240))
+            guard !Task.isCancelled, let self else { return }
+            let revToPersist = self.trackGainEditRevision[trackID] ?? 0
+            guard let entry = self.dirtyTrackGains[trackID] else { return }
+            do {
+                let updated = try self.workspace.library.updateTrackMix(
+                    songID: entry.songID,
+                    trackID: trackID,
+                    gainDB: entry.gainDB
+                )
+                self.replaceSongInMemory(updated)
+                if (self.trackGainEditRevision[trackID] ?? 0) == revToPersist {
+                    self.dirtyTrackGains.removeValue(forKey: trackID)
+                }
+            } catch {
+                self.presentErrorAlert(kind: .generalError, title: "No se pudo guardar el GAIN de la pista", error: error)
             }
         }
     }
@@ -1457,45 +1713,36 @@ public final class AppSessionStore {
         }
     }
 
-    public func setTrackBus(_ busID: BusID, trackID: UUID) async {
-        guard ensureEditingAllowed(action: "cambiar el bus de una pista") else { return }
-        guard let songID = currentSong?.id else { return }
-        await engineController.setTrackBus(busID, trackID: trackID)
-        do {
-            let updated = try workspace.library.updateTrackBus(
-                songID: songID,
-                trackID: trackID,
-                busID: busID
-            )
-            replaceSongInMemory(updated)
-            await refreshEnginePoll()
-        } catch {
-            presentErrorAlert(kind: .generalError, title: "No se pudo cambiar el bus de pista", error: error)
-        }
-    }
-
+    /// Corrige el tipo de instrumento de una pista (bloqueado en Modo en vivo, E9).
+    /// Nunca cambia una salida ya asignada a la pista (A4); sí actualiza si la pista es Click/Guía para el fade (E6).
     public func updateTrackCategory(
         songID: UUID,
         trackID: UUID,
-        category: TrackCategory,
-        updateBusToDefault: Bool = true
+        category: TrackCategory
     ) async {
-        guard ensureEditingAllowed(action: "cambiar la categoría de una pista") else { return }
+        guard ensureEditingAllowed(action: "cambiar el tipo de instrumento") else { return }
         do {
+            // Si la canción todavía no tenía rutas guardadas explícitamente para el dispositivo actual,
+            // fijar primero las salidas actuales para que cambiar el tipo no altere la salida en uso (A4).
+            if let song = song(for: songID), let device = snapshot.activeDevice,
+               !workspace.routing.hasSavedRoutes(forSongID: songID, deviceUID: device.uid) {
+                let currentRoutes = workspace.routing.resolvedRoutes(for: song, device: device)
+                try workspace.routing.setSongRoutes(currentRoutes, forSongID: songID, device: device)
+            }
+
             let updated = try workspace.library.updateTrackCategory(
                 songID: songID,
                 trackID: trackID,
                 category: category,
-                updateBusToDefault: updateBusToDefault
+                updateBusToDefault: false
             )
             replaceSongInMemory(updated)
-            if currentSong?.id == songID,
-               let updatedTrack = updated.tracks.first(where: { $0.id == trackID }) {
-                await engineController.setTrackBus(updatedTrack.busID, trackID: trackID)
+            if currentSong?.id == songID {
+                await engineController.setTrackCategory(category, trackID: trackID)
                 await refreshEnginePoll()
             }
         } catch {
-            presentErrorAlert(kind: .generalError, title: "No se pudo cambiar la categoría", error: error)
+            presentErrorAlert(kind: .generalError, title: "No se pudo cambiar el tipo de instrumento", error: error)
         }
     }
 
@@ -1912,39 +2159,38 @@ public final class AppSessionStore {
         return true
     }
 
-    private func flushPendingBusVolumesAsync() async {
-        for task in busLiveSyncTasks.values { task.cancel() }
-        busLiveSyncTasks.removeAll()
-        for task in busVolumePersistTasks.values { task.cancel() }
-        busVolumePersistTasks.removeAll()
+    private func flushPendingMasterVolumeAsync() async {
+        masterLiveSyncTask?.cancel()
+        masterLiveSyncTask = nil
+        masterPersistTask?.cancel()
+        masterPersistTask = nil
 
-        guard !dirtyBusVolumes.isEmpty else { return }
-        let pending = dirtyBusVolumes
-        dirtyBusVolumes.removeAll()
+        guard let pending = dirtyMasterVolume else { return }
+        dirtyMasterVolume = nil
         do {
-            try await engineController.flushBusVolumes(pending)
-            for busID in pending.keys {
-                busVolumeAppliedRevision[busID] = busVolumeEditRevision[busID] ?? 0
-            }
+            try await engineController.flushMasterVolume(pending)
+            masterVolumeAppliedRevision = masterVolumeEditRevision
         } catch {
-            presentErrorAlert(kind: .generalError, title: "No se pudo guardar la mezcla de buses", error: error)
+            presentErrorAlert(kind: .generalError, title: "No se pudo guardar el fader maestro", error: error)
         }
     }
 
-    private func clearPendingBusOverrides() {
-        for task in busLiveSyncTasks.values { task.cancel() }
-        busLiveSyncTasks.removeAll()
-        for task in busVolumePersistTasks.values { task.cancel() }
-        busVolumePersistTasks.removeAll()
-        desiredBusVolumes.removeAll()
-        dirtyBusVolumes.removeAll()
-        desiredBusMutes.removeAll()
+    private func clearPendingMasterOverride() {
+        masterLiveSyncTask?.cancel()
+        masterLiveSyncTask = nil
+        masterPersistTask?.cancel()
+        masterPersistTask = nil
+        desiredMasterVolume = nil
+        dirtyMasterVolume = nil
     }
 
     private func clearPendingTrackOverrides() {
         for task in trackLiveSyncTasks.values { task.cancel() }
         trackLiveSyncTasks.removeAll()
+        for task in trackGainLiveSyncTasks.values { task.cancel() }
+        trackGainLiveSyncTasks.removeAll()
         desiredTrackVolumes.removeAll()
+        desiredTrackGains.removeAll()
         desiredTrackMutes.removeAll()
         desiredTrackSolos.removeAll()
     }
@@ -2152,25 +2398,8 @@ public final class AppSessionStore {
             )
         }
 
-        let busStates: [RemoteBusState] = BusID.allCases.map { busID in
-            if let profile = routingProfile {
-                let st = profile.state(for: busID)
-                return RemoteBusState(
-                    busID: busID,
-                    displayName: busID.displayNameES,
-                    volume: st.volume,
-                    isMuted: st.isMuted,
-                    outputLabel: st.outputAssignment.displayNameES
-                )
-            }
-            return RemoteBusState(
-                busID: busID,
-                displayName: busID.displayNameES,
-                volume: MixerGainBounds.unity,
-                isMuted: false,
-                outputLabel: "Sin interfaz"
-            )
-        }
+        // Transición Entrega 3B (E11): los volúmenes de grupo se ocultan hasta el control por pista remoto.
+        let busStates: [RemoteBusState] = []
 
         let alertSummaries = alerts.map { alert in
             let sev: String
@@ -2286,9 +2515,8 @@ public final class AppSessionStore {
             clearRemotePendingConfirmation(forSession: sessionID)
             return .executed(messageES: "Cambio de canción cancelado.")
 
-        case .setBusVolume(let busID, let volume):
-            setBusVolume(volume, for: busID)
-            return .executed(messageES: "Volumen de \(busID.displayNameES) actualizado.")
+        case .setBusVolume:
+            return .rejected(messageES: "El volumen por grupo ya no está disponible; la mezcla ahora es por pista en la Mac.")
         }
     }
 

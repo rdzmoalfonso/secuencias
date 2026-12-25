@@ -357,10 +357,10 @@ public enum RemoteWebClientHTML {
         <div id="setlistList" class="setlist-list"></div>
       </section>
 
-      <section class="card">
+      <section id="busVolumeSection" class="card hidden" aria-hidden="true">
         <div style="display:flex;justify-content:space-between;align-items:center;">
           <span class="label-xs">Volumen de buses</span>
-          <span class="label-xs">0 % a 150 %</span>
+          <span class="label-xs">No disponible temporalmente</span>
         </div>
         <div id="busGrid" class="bus-grid"></div>
       </section>
@@ -377,6 +377,10 @@ public enum RemoteWebClientHTML {
       const STATE_TIMEOUT_MS = 2000;
       const COMMAND_TIMEOUT_MS = 5000;
       const OFFLINE_THRESHOLD_MS = 3000;
+      const MAX_CONCURRENT_VOLUME_REQUESTS = 3;
+
+      let activeVolumeRequests = 0;
+      let volumeDispatchQueue = [];
 
       let sessionToken = "";
       try { sessionToken = localStorage.getItem(TOKEN_KEY) || ""; } catch (_) {}
@@ -499,6 +503,8 @@ public enum RemoteWebClientHTML {
         renderedSetlistSignature = "";
         songRowMap.clear();
         renderedAlertsSignature = "";
+        activeVolumeRequests = 0;
+        volumeDispatchQueue = [];
         Object.keys(busControllers).forEach((id) => {
           const ctrl = busControllers[id];
           if (ctrl && ctrl.coalesceTimer) clearTimeout(ctrl.coalesceTimer);
@@ -728,8 +734,24 @@ public enum RemoteWebClientHTML {
         return busControllers[busId];
       }
 
+      function scheduleVolumeQueueDrain(busId) {
+        if (!volumeDispatchQueue.includes(busId)) {
+          volumeDispatchQueue.push(busId);
+        }
+        pumpVolumeDispatchQueue();
+      }
+
+      function pumpVolumeDispatchQueue() {
+        while (activeVolumeRequests < MAX_CONCURRENT_VOLUME_REQUESTS && volumeDispatchQueue.length > 0) {
+          const nextBusId = volumeDispatchQueue.shift();
+          const ctrl = getBusController(nextBusId);
+          if (ctrl.inFlight || ctrl.pendingValue === null) continue;
+          drainBusVolumeQueue(nextBusId);
+        }
+      }
+
       function enqueueBusVolume(busId, rawValue, immediate) {
-        const clamped = Math.max(0, Math.min(1.5, Number(rawValue) || 0));
+        const clamped = Math.max(0, Math.min(2.0, Number(rawValue) || 0));
         const ctrl = getBusController(busId);
         ctrl.pendingValue = clamped;
         ctrl.holdUntilMs = Date.now() + 500;
@@ -746,19 +768,26 @@ public enum RemoteWebClientHTML {
         if (!immediate && ctrl.isDragging) {
           ctrl.coalesceTimer = setTimeout(() => {
             ctrl.coalesceTimer = null;
-            drainBusVolumeQueue(busId);
+            scheduleVolumeQueueDrain(busId);
           }, 40);
           return;
         }
 
-        drainBusVolumeQueue(busId);
+        scheduleVolumeQueueDrain(busId);
       }
 
       async function drainBusVolumeQueue(busId) {
         const ctrl = getBusController(busId);
         if (ctrl.inFlight || !sessionToken) return;
+        if (activeVolumeRequests >= MAX_CONCURRENT_VOLUME_REQUESTS) {
+          if (!volumeDispatchQueue.includes(busId)) {
+            volumeDispatchQueue.push(busId);
+          }
+          return;
+        }
         const epoch = sessionEpoch;
         ctrl.inFlight = true;
+        activeVolumeRequests += 1;
         try {
           while (ctrl.pendingValue !== null && epoch === sessionEpoch && sessionToken) {
             const valueToSend = ctrl.pendingValue;
@@ -781,9 +810,11 @@ public enum RemoteWebClientHTML {
           }
         } finally {
           ctrl.inFlight = false;
+          activeVolumeRequests = Math.max(0, activeVolumeRequests - 1);
           if (!ctrl.isDragging && ctrl.pendingValue === null) {
             ctrl.holdUntilMs = Date.now() + 300;
           }
+          pumpVolumeDispatchQueue();
         }
       }
 

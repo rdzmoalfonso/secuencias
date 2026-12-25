@@ -57,14 +57,14 @@ static inline void seq_atomic_store_float(atomic_uint_fast32_t *a, float v) {
     atomic_store_explicit(a, (uint_fast32_t)seq_float_to_bits(v), memory_order_relaxed);
 }
 
-static inline uint32_t seq_pack_route(SeqBusRouteMode mode, uint8_t left_ch, uint8_t right_ch) {
+static inline uint32_t seq_pack_route(SeqRouteMode mode, uint8_t left_ch, uint8_t right_ch) {
     return ((uint32_t)(mode & 0xFFu))
         | (((uint32_t)left_ch) << 8)
         | (((uint32_t)right_ch) << 16);
 }
 
-static inline void seq_unpack_route(uint32_t packed, SeqBusRouteMode *mode, uint8_t *left_ch, uint8_t *right_ch) {
-    *mode = (SeqBusRouteMode)(packed & 0xFFu);
+static inline void seq_unpack_route(uint32_t packed, SeqRouteMode *mode, uint8_t *left_ch, uint8_t *right_ch) {
+    *mode = (SeqRouteMode)(packed & 0xFFu);
     *left_ch = (uint8_t)((packed >> 8) & 0xFFu);
     *right_ch = (uint8_t)((packed >> 16) & 0xFFu);
 }
@@ -113,12 +113,16 @@ typedef struct {
     int64_t data_offset_bytes;
     int64_t total_frames;
 
-    atomic_int bus_index;
+    atomic_uint_fast32_t packed_route; // desired packed route (control -> RT)
     atomic_bool is_cue_signal;
-    int active_bus_index;      // owned exclusively by RT audio thread
-    bool active_is_cue_signal; // owned exclusively by RT audio thread
+    uint32_t active_packed_route;      // owned exclusively by RT audio thread
+    bool active_is_cue_signal;         // owned exclusively by RT audio thread
     atomic_uint_fast32_t target_gain_bits;
-    float current_gain;        // owned exclusively by RT audio thread
+    float current_gain;                // owned exclusively by RT audio thread
+
+    // Lock-free post-fader peak & clip metering (RT producer -> UI consumer)
+    atomic_uint_fast32_t peak_bits;
+    atomic_bool clip_latched;
 
     // Disk read error state (written only by disk reader thread, read by control thread)
     atomic_int read_error_reason; // SeqDiskReadErrorReason
@@ -132,7 +136,7 @@ typedef struct {
     uint32_t channel_count;
     int64_t data_offset_bytes;
     int64_t total_frames;
-    int bus_index;
+    uint32_t packed_route;
     bool is_cue_signal;
     float target_gain;
     float *bank_buffers[SEQ_BANK_COUNT];
@@ -166,13 +170,6 @@ typedef struct {
     SeqTrackSlot tracks[SEQ_MAX_TRACKS];
 } SeqDeck;
 
-typedef struct {
-    atomic_uint_fast32_t target_gain_bits;
-    atomic_uint_fast32_t packed_route; // desired packed route (control -> RT)
-    uint32_t active_packed_route;      // owned exclusively by RT audio thread
-    float current_gain;                // owned exclusively by RT audio thread
-} SeqBusSlot;
-
 struct SeqEngine {
     uint32_t ring_buffer_frames;
     uint32_t ring_buffer_mask;
@@ -201,8 +198,12 @@ struct SeqEngine {
     atomic_bool restore_musical_fade_when_silent;
     float musical_fade_current; // owned exclusively by RT audio thread
 
-    // Buses
-    SeqBusSlot buses[SEQ_BUS_COUNT];
+    // Master fader (affects all output channels) & metering toggle
+    atomic_uint_fast32_t master_target_gain_bits;
+    float master_current_gain; // owned exclusively by RT audio thread
+    atomic_bool metering_enabled;
+    atomic_uint_fast32_t master_peak_bits;
+    atomic_bool master_clip_latched;
 
     // Low-level test tone (only active when not playing)
     atomic_bool test_tone_enabled;
@@ -746,23 +747,19 @@ static inline void seq_rt_apply_deferred_fade_restore(SeqEngine *engine) {
     }
 }
 
+static inline void seq_rt_snap_deck_tracks(SeqDeck *deck) {
+    if (!deck) return;
+    for (uint32_t t = 0; t < deck->track_count; t++) {
+        SeqTrackSlot *track = &deck->tracks[t];
+        track->current_gain = seq_atomic_load_float(&track->target_gain_bits);
+        track->active_packed_route = (uint32_t)atomic_load_explicit(&track->packed_route, memory_order_acquire);
+        track->active_is_cue_signal = atomic_load_explicit(&track->is_cue_signal, memory_order_acquire);
+    }
+}
+
 static inline void seq_rt_snap_gains(SeqEngine *engine, SeqDeck *deck) {
-    if (deck) {
-        for (uint32_t t = 0; t < deck->track_count; t++) {
-            SeqTrackSlot *track = &deck->tracks[t];
-            track->current_gain = seq_atomic_load_float(&track->target_gain_bits);
-            int desired_bus = atomic_load_explicit(&track->bus_index, memory_order_acquire);
-            if (desired_bus < 0 || desired_bus >= SEQ_BUS_COUNT) {
-                desired_bus = SEQ_BUS_COUNT - 1;
-            }
-            track->active_bus_index = desired_bus;
-            track->active_is_cue_signal = atomic_load_explicit(&track->is_cue_signal, memory_order_acquire);
-        }
-    }
-    for (uint32_t b = 0; b < SEQ_BUS_COUNT; b++) {
-        engine->buses[b].current_gain = seq_atomic_load_float(&engine->buses[b].target_gain_bits);
-        engine->buses[b].active_packed_route = (uint32_t)atomic_load_explicit(&engine->buses[b].packed_route, memory_order_acquire);
-    }
+    seq_rt_snap_deck_tracks(deck);
+    engine->master_current_gain = seq_atomic_load_float(&engine->master_target_gain_bits);
 }
 
 static inline bool seq_rt_try_claim_ready_bank(SeqDeck *deck, uint32_t min_generation) {
@@ -826,12 +823,12 @@ static inline bool seq_rt_try_auto_advance(SeqEngine *engine, int old_deck_idx) 
     );
     atomic_store_explicit(&engine->decks[old_deck_idx].state, SEQ_DECK_RETIRING, memory_order_seq_cst);
 
-    // Reset musical fade to unity for the incoming next song and snap its track gains.
+    // Reset musical fade to unity for the incoming next song and snap its own per-track routes & gains.
     atomic_store_explicit(&engine->restore_musical_fade_when_silent, false, memory_order_release);
     engine->musical_fade_current = 1.0f;
     seq_atomic_store_float(&engine->musical_fade_target_bits, 1.0f);
     seq_atomic_store_float(&engine->musical_fade_current_bits, 1.0f);
-    seq_rt_snap_gains(engine, next_deck);
+    seq_rt_snap_deck_tracks(next_deck);
     engine->transport_gain = 0.0f; // smooth 5ms ramp-in on incoming song
 
     atomic_fetch_add_explicit(&engine->auto_advanced_count, 1u, memory_order_release);
@@ -893,85 +890,240 @@ static inline void seq_rt_render_test_tone(
     engine->test_tone_gain = gain;
 }
 
-static inline uint32_t seq_rt_route_bus_samples(
+static inline uint32_t seq_rt_mix_track_segment(
+    const float *src,
+    uint32_t track_ch,
+    uint64_t read_pos,
+    uint32_t ring_mask,
     uint32_t packed_route,
+    bool is_cue,
+    const float *transport_env,
+    const float *musical_env,
     const SeqChannelBuffer *output_channels,
     uint32_t output_channel_count,
     uint32_t out_offset,
-    const float *bl,
-    const float *br,
     uint32_t start_i,
     uint32_t end_i,
-    float *io_bg,
-    float target_bg,
+    float *io_g,
+    float target_g,
     float ramp_step,
-    bool stop_at_zero
+    bool stop_at_zero,
+    bool meter_enabled,
+    float *io_track_peak,
+    uint64_t *io_touched_mask
 ) {
-    SeqBusRouteMode mode = SEQ_ROUTE_UNASSIGNED;
+    SeqRouteMode mode = SEQ_ROUTE_UNASSIGNED;
     uint8_t left_ch = 255;
     uint8_t right_ch = 255;
     seq_unpack_route(packed_route, &mode, &left_ch, &right_ch);
 
-    float bg = *io_bg;
+    float g = *io_g;
+    float pk = *io_track_peak;
     uint32_t i = start_i;
 
     if (mode == SEQ_ROUTE_MONO) {
         bool valid = (left_ch < output_channel_count && output_channels[left_ch].data != NULL && output_channels[left_ch].stride > 0);
         if (valid) {
+            *io_touched_mask |= (1ULL << left_ch);
             uint32_t stride = output_channels[left_ch].stride;
             float *dst = output_channels[left_ch].data + ((size_t)(out_offset + start_i) * stride);
-            for (; i < end_i; i++) {
-                bg = seq_slew(bg, target_bg, ramp_step);
-                *dst += (bl[i] + br[i]) * 0.5f * bg;
-                dst += stride;
-                if (stop_at_zero && bg <= 0.0f) {
-                    i++;
-                    break;
+            if (track_ch == 2u) {
+                if (meter_enabled) {
+                    for (; i < end_i; i++) {
+                        g = seq_slew(g, target_g, ramp_step);
+                        float eff = g * transport_env[i] * (is_cue ? 1.0f : musical_env[i]);
+                        uint32_t idx = (uint32_t)((read_pos + i) & (uint64_t)ring_mask);
+                        float sL = src[(size_t)idx * 2u] * eff;
+                        float sR = src[(size_t)idx * 2u + 1u] * eff;
+                        float aL = fabsf(sL);
+                        float aR = fabsf(sR);
+                        if (aL > pk) pk = aL;
+                        if (aR > pk) pk = aR;
+                        *dst += (sL + sR) * 0.5f;
+                        dst += stride;
+                        if (stop_at_zero && g <= 0.0f) { i++; break; }
+                    }
+                } else {
+                    for (; i < end_i; i++) {
+                        g = seq_slew(g, target_g, ramp_step);
+                        float eff = g * transport_env[i] * (is_cue ? 1.0f : musical_env[i]);
+                        uint32_t idx = (uint32_t)((read_pos + i) & (uint64_t)ring_mask);
+                        *dst += (src[(size_t)idx * 2u] + src[(size_t)idx * 2u + 1u]) * 0.5f * eff;
+                        dst += stride;
+                        if (stop_at_zero && g <= 0.0f) { i++; break; }
+                    }
+                }
+            } else {
+                if (meter_enabled) {
+                    for (; i < end_i; i++) {
+                        g = seq_slew(g, target_g, ramp_step);
+                        float eff = g * transport_env[i] * (is_cue ? 1.0f : musical_env[i]);
+                        uint32_t idx = (uint32_t)((read_pos + i) & (uint64_t)ring_mask);
+                        float s = src[idx] * eff;
+                        float a = fabsf(s);
+                        if (a > pk) pk = a;
+                        *dst += s;
+                        dst += stride;
+                        if (stop_at_zero && g <= 0.0f) { i++; break; }
+                    }
+                } else {
+                    for (; i < end_i; i++) {
+                        g = seq_slew(g, target_g, ramp_step);
+                        float eff = g * transport_env[i] * (is_cue ? 1.0f : musical_env[i]);
+                        uint32_t idx = (uint32_t)((read_pos + i) & (uint64_t)ring_mask);
+                        *dst += src[idx] * eff;
+                        dst += stride;
+                        if (stop_at_zero && g <= 0.0f) { i++; break; }
+                    }
                 }
             }
         } else {
-            for (; i < end_i; i++) {
-                bg = seq_slew(bg, target_bg, ramp_step);
-                if (stop_at_zero && bg <= 0.0f) {
-                    i++;
-                    break;
+            // Invalid output channel: remain strictly silent (never reroute to another channel).
+            if (meter_enabled) {
+                for (; i < end_i; i++) {
+                    g = seq_slew(g, target_g, ramp_step);
+                    float eff = g * transport_env[i] * (is_cue ? 1.0f : musical_env[i]);
+                    uint32_t idx = (uint32_t)((read_pos + i) & (uint64_t)ring_mask);
+                    if (track_ch == 2u) {
+                        float aL = fabsf(src[(size_t)idx * 2u] * eff);
+                        float aR = fabsf(src[(size_t)idx * 2u + 1u] * eff);
+                        if (aL > pk) pk = aL;
+                        if (aR > pk) pk = aR;
+                    } else {
+                        float a = fabsf(src[idx] * eff);
+                        if (a > pk) pk = a;
+                    }
+                    if (stop_at_zero && g <= 0.0f) { i++; break; }
+                }
+            } else {
+                for (; i < end_i; i++) {
+                    g = seq_slew(g, target_g, ramp_step);
+                    if (stop_at_zero && g <= 0.0f) { i++; break; }
                 }
             }
         }
     } else if (mode == SEQ_ROUTE_STEREO) {
         bool valid_l = (left_ch < output_channel_count && output_channels[left_ch].data != NULL && output_channels[left_ch].stride > 0);
         bool valid_r = (right_ch < output_channel_count && output_channels[right_ch].data != NULL && output_channels[right_ch].stride > 0);
-        uint32_t stride_l = valid_l ? output_channels[left_ch].stride : 0;
-        uint32_t stride_r = valid_r ? output_channels[right_ch].stride : 0;
-        float *dst_l = valid_l ? (output_channels[left_ch].data + ((size_t)(out_offset + start_i) * stride_l)) : NULL;
-        float *dst_r = valid_r ? (output_channels[right_ch].data + ((size_t)(out_offset + start_i) * stride_r)) : NULL;
-
-        for (; i < end_i; i++) {
-            bg = seq_slew(bg, target_bg, ramp_step);
-            if (dst_l) {
-                *dst_l += bl[i] * bg;
-                dst_l += stride_l;
+        if (valid_l && valid_r) {
+            *io_touched_mask |= (1ULL << left_ch) | (1ULL << right_ch);
+            uint32_t stride_l = output_channels[left_ch].stride;
+            uint32_t stride_r = output_channels[right_ch].stride;
+            float *dst_l = output_channels[left_ch].data + ((size_t)(out_offset + start_i) * stride_l);
+            float *dst_r = output_channels[right_ch].data + ((size_t)(out_offset + start_i) * stride_r);
+            if (track_ch == 2u) {
+                if (meter_enabled) {
+                    for (; i < end_i; i++) {
+                        g = seq_slew(g, target_g, ramp_step);
+                        float eff = g * transport_env[i] * (is_cue ? 1.0f : musical_env[i]);
+                        uint32_t idx = (uint32_t)((read_pos + i) & (uint64_t)ring_mask);
+                        float sL = src[(size_t)idx * 2u] * eff;
+                        float sR = src[(size_t)idx * 2u + 1u] * eff;
+                        float aL = fabsf(sL);
+                        float aR = fabsf(sR);
+                        if (aL > pk) pk = aL;
+                        if (aR > pk) pk = aR;
+                        *dst_l += sL;
+                        *dst_r += sR;
+                        dst_l += stride_l;
+                        dst_r += stride_r;
+                        if (stop_at_zero && g <= 0.0f) { i++; break; }
+                    }
+                } else {
+                    for (; i < end_i; i++) {
+                        g = seq_slew(g, target_g, ramp_step);
+                        float eff = g * transport_env[i] * (is_cue ? 1.0f : musical_env[i]);
+                        uint32_t idx = (uint32_t)((read_pos + i) & (uint64_t)ring_mask);
+                        *dst_l += src[(size_t)idx * 2u] * eff;
+                        *dst_r += src[(size_t)idx * 2u + 1u] * eff;
+                        dst_l += stride_l;
+                        dst_r += stride_r;
+                        if (stop_at_zero && g <= 0.0f) { i++; break; }
+                    }
+                }
+            } else {
+                // Mono track to stereo pair: send identical signal to both L and R.
+                if (meter_enabled) {
+                    for (; i < end_i; i++) {
+                        g = seq_slew(g, target_g, ramp_step);
+                        float eff = g * transport_env[i] * (is_cue ? 1.0f : musical_env[i]);
+                        uint32_t idx = (uint32_t)((read_pos + i) & (uint64_t)ring_mask);
+                        float s = src[idx] * eff;
+                        float a = fabsf(s);
+                        if (a > pk) pk = a;
+                        *dst_l += s;
+                        *dst_r += s;
+                        dst_l += stride_l;
+                        dst_r += stride_r;
+                        if (stop_at_zero && g <= 0.0f) { i++; break; }
+                    }
+                } else {
+                    for (; i < end_i; i++) {
+                        g = seq_slew(g, target_g, ramp_step);
+                        float eff = g * transport_env[i] * (is_cue ? 1.0f : musical_env[i]);
+                        uint32_t idx = (uint32_t)((read_pos + i) & (uint64_t)ring_mask);
+                        float s = src[idx] * eff;
+                        *dst_l += s;
+                        *dst_r += s;
+                        dst_l += stride_l;
+                        dst_r += stride_r;
+                        if (stop_at_zero && g <= 0.0f) { i++; break; }
+                    }
+                }
             }
-            if (dst_r) {
-                *dst_r += br[i] * bg;
-                dst_r += stride_r;
-            }
-            if (stop_at_zero && bg <= 0.0f) {
-                i++;
-                break;
+        } else {
+            // Stereo route with missing channel(s): remain strictly silent (never reroute or half-route).
+            if (meter_enabled) {
+                for (; i < end_i; i++) {
+                    g = seq_slew(g, target_g, ramp_step);
+                    float eff = g * transport_env[i] * (is_cue ? 1.0f : musical_env[i]);
+                    uint32_t idx = (uint32_t)((read_pos + i) & (uint64_t)ring_mask);
+                    if (track_ch == 2u) {
+                        float aL = fabsf(src[(size_t)idx * 2u] * eff);
+                        float aR = fabsf(src[(size_t)idx * 2u + 1u] * eff);
+                        if (aL > pk) pk = aL;
+                        if (aR > pk) pk = aR;
+                    } else {
+                        float a = fabsf(src[idx] * eff);
+                        if (a > pk) pk = a;
+                    }
+                    if (stop_at_zero && g <= 0.0f) { i++; break; }
+                }
+            } else {
+                for (; i < end_i; i++) {
+                    g = seq_slew(g, target_g, ramp_step);
+                    if (stop_at_zero && g <= 0.0f) { i++; break; }
+                }
             }
         }
     } else {
-        for (; i < end_i; i++) {
-            bg = seq_slew(bg, target_bg, ramp_step);
-            if (stop_at_zero && bg <= 0.0f) {
-                i++;
-                break;
+        // Unassigned ("Sin salida"): no output written; post-fader meter still tracks signal if enabled.
+        if (meter_enabled) {
+            for (; i < end_i; i++) {
+                g = seq_slew(g, target_g, ramp_step);
+                float eff = g * transport_env[i] * (is_cue ? 1.0f : musical_env[i]);
+                uint32_t idx = (uint32_t)((read_pos + i) & (uint64_t)ring_mask);
+                if (track_ch == 2u) {
+                    float aL = fabsf(src[(size_t)idx * 2u] * eff);
+                    float aR = fabsf(src[(size_t)idx * 2u + 1u] * eff);
+                    if (aL > pk) pk = aL;
+                    if (aR > pk) pk = aR;
+                } else {
+                    float a = fabsf(src[idx] * eff);
+                    if (a > pk) pk = a;
+                }
+                if (stop_at_zero && g <= 0.0f) { i++; break; }
+            }
+        } else {
+            for (; i < end_i; i++) {
+                g = seq_slew(g, target_g, ramp_step);
+                if (stop_at_zero && g <= 0.0f) { i++; break; }
             }
         }
     }
 
-    *io_bg = bg;
+    *io_g = g;
+    *io_track_peak = pk;
     return i;
 }
 
@@ -992,6 +1144,7 @@ static inline void seq_rt_mix_slice(
     const uint32_t mask = engine->ring_buffer_mask;
     const uint32_t track_count = deck->track_count;
     const float ramp_step = (engine->ramp_frames > 0) ? (1.0f / (float)engine->ramp_frames) : 1.0f;
+    const bool meter_enabled = atomic_load_explicit(&engine->metering_enabled, memory_order_relaxed);
 
     // Step 1: Verify aligned availability across all tracks (zero inter-track skew guarantee!).
     uint32_t aligned_frames = slice_frames;
@@ -1039,9 +1192,10 @@ static inline void seq_rt_mix_slice(
         return;
     }
 
-    // Step 2: Precompute per-sample transport & musical fade envelopes on stack (<= 256 floats).
+    // Step 2: Precompute per-sample transport, musical fade, and master envelopes on stack (<= 256 floats each).
     float transport_env[SEQ_RENDER_SUBBLOCK_FRAMES];
     float musical_env[SEQ_RENDER_SUBBLOCK_FRAMES];
+    float master_env[SEQ_RENDER_SUBBLOCK_FRAMES];
 
     int64_t cur_frame = atomic_load_explicit(&deck->current_frame, memory_order_relaxed);
     int64_t trim_end = deck->trim_end_frame;
@@ -1055,9 +1209,14 @@ static inline void seq_rt_mix_slice(
         m_step = ramp_step;
     }
 
+    float master_g = engine->master_current_gain;
+    float master_target = seq_atomic_load_float(&engine->master_target_gain_bits);
+    bool master_needs_apply = false;
+
     for (uint32_t i = 0; i < aligned_frames; i++) {
         t_gain = seq_slew(t_gain, t_target, ramp_step);
         m_gain = seq_slew(m_gain, m_target, m_step);
+        master_g = seq_slew(master_g, master_target, ramp_step);
 
         // Short fade-out envelope at trim_end_frame to prevent end-of-song clicks.
         float end_env = 1.0f;
@@ -1070,19 +1229,21 @@ static inline void seq_rt_mix_slice(
 
         transport_env[i] = t_gain * end_env;
         musical_env[i] = m_gain;
+        master_env[i] = master_g;
+        if (master_g != 1.0f) {
+            master_needs_apply = true;
+        }
     }
 
     engine->transport_gain = t_gain;
     engine->musical_fade_current = m_gain;
+    engine->master_current_gain = master_g;
     seq_atomic_store_float(&engine->musical_fade_current_bits, m_gain);
 
-    // Step 3: Stack-allocated per-bus stereo scratch buffers (6 * 2 * 256 * 4 = 12 KB, L1 hot).
-    float bus_left[SEQ_BUS_COUNT][SEQ_RENDER_SUBBLOCK_FRAMES];
-    float bus_right[SEQ_BUS_COUNT][SEQ_RENDER_SUBBLOCK_FRAMES];
-    memset(bus_left, 0, sizeof(bus_left));
-    memset(bus_right, 0, sizeof(bus_right));
+    // Step 3: Route every track directly from its ring buffer to its assigned output channel(s)
+    // with anti-click ramp down -> switch -> ramp up on route change. Zero intermediate buses!
+    uint64_t touched_channel_mask = 0;
 
-    // Step 4: Mix every track from its ring buffer into its assigned bus (with anti-click ramp on bus change).
     for (uint32_t t = 0; t < track_count; t++) {
         SeqTrackSlot *track = &deck->tracks[t];
         SeqTrackBank *tb = &track->banks[bank_idx];
@@ -1091,90 +1252,82 @@ static inline void seq_rt_mix_slice(
         uint64_t avail = (w >= r) ? (w - r) : 0;
         uint32_t readable = (avail < (uint64_t)aligned_frames) ? (uint32_t)avail : aligned_frames;
 
-        int desired_bus = atomic_load_explicit(&track->bus_index, memory_order_acquire);
-        if (desired_bus < 0 || desired_bus >= SEQ_BUS_COUNT) {
-            desired_bus = SEQ_BUS_COUNT - 1;
-        }
+        uint32_t desired_packed = (uint32_t)atomic_load_explicit(&track->packed_route, memory_order_acquire);
         bool desired_cue = atomic_load_explicit(&track->is_cue_signal, memory_order_acquire);
-
-        int active_bus = track->active_bus_index;
-        if (active_bus < 0 || active_bus >= SEQ_BUS_COUNT) {
-            active_bus = desired_bus;
-            track->active_bus_index = active_bus;
-        }
+        uint32_t active_packed = track->active_packed_route;
         bool active_cue = track->active_is_cue_signal;
 
         float target_g = seq_atomic_load_float(&track->target_gain_bits);
         float g = track->current_gain;
 
-        bool bus_change_pending = (desired_bus != active_bus || desired_cue != active_cue);
-        if (bus_change_pending && g <= 0.0f) {
-            active_bus = desired_bus;
+        bool cue_needs_ramp = (desired_cue != active_cue) && (m_gain < 0.999f || m_target < 0.999f);
+        if (desired_cue != active_cue && !cue_needs_ramp) {
             active_cue = desired_cue;
-            track->active_bus_index = active_bus;
             track->active_is_cue_signal = active_cue;
-            bus_change_pending = false;
         }
 
-        float *bl = bus_left[active_bus];
-        float *br = bus_right[active_bus];
+        bool route_change_pending = (desired_packed != active_packed) || cue_needs_ramp;
+        if (route_change_pending) {
+            SeqRouteMode active_mode = SEQ_ROUTE_UNASSIGNED;
+            uint8_t dummy_l = 255;
+            uint8_t dummy_r = 255;
+            seq_unpack_route(active_packed, &active_mode, &dummy_l, &dummy_r);
+            if (g <= 0.0f || active_mode == SEQ_ROUTE_UNASSIGNED) {
+                if (active_mode == SEQ_ROUTE_UNASSIGNED && desired_packed != active_packed) {
+                    g = 0.0f;
+                }
+                active_packed = desired_packed;
+                active_cue = desired_cue;
+                track->active_packed_route = active_packed;
+                track->active_is_cue_signal = active_cue;
+                route_change_pending = false;
+            }
+        }
+
         const float *src = tb->buffer;
         const uint32_t ch = track->channel_count;
+        float track_peak = 0.0f;
 
         if (src != NULL && readable > 0) {
-            if (ch == 2u) {
-                for (uint32_t i = 0; i < readable; i++) {
-                    if (bus_change_pending) {
-                        g = seq_slew(g, 0.0f, ramp_step);
-                        if (g <= 0.0f) {
-                            active_bus = desired_bus;
-                            active_cue = desired_cue;
-                            track->active_bus_index = active_bus;
-                            track->active_is_cue_signal = active_cue;
-                            bl = bus_left[active_bus];
-                            br = bus_right[active_bus];
-                            bus_change_pending = false;
-                        }
-                    } else {
-                        g = seq_slew(g, target_g, ramp_step);
-                    }
-                    float eff = g * transport_env[i] * (active_cue ? 1.0f : musical_env[i]);
-                    uint32_t idx = (uint32_t)((r + i) & (uint64_t)mask);
-                    bl[i] += src[(size_t)idx * 2u] * eff;
-                    br[i] += src[(size_t)idx * 2u + 1u] * eff;
-                }
-            } else {
-                for (uint32_t i = 0; i < readable; i++) {
-                    if (bus_change_pending) {
-                        g = seq_slew(g, 0.0f, ramp_step);
-                        if (g <= 0.0f) {
-                            active_bus = desired_bus;
-                            active_cue = desired_cue;
-                            track->active_bus_index = active_bus;
-                            track->active_is_cue_signal = active_cue;
-                            bl = bus_left[active_bus];
-                            br = bus_right[active_bus];
-                            bus_change_pending = false;
-                        }
-                    } else {
-                        g = seq_slew(g, target_g, ramp_step);
-                    }
-                    float eff = g * transport_env[i] * (active_cue ? 1.0f : musical_env[i]);
-                    uint32_t idx = (uint32_t)((r + i) & (uint64_t)mask);
-                    float s = src[idx] * eff;
-                    bl[i] += s;
-                    br[i] += s;
+            uint32_t pos = 0;
+            if (route_change_pending) {
+                pos = seq_rt_mix_track_segment(
+                    src, ch, r, mask,
+                    active_packed, active_cue,
+                    transport_env, musical_env,
+                    output_channels, output_channel_count, out_offset,
+                    0, readable,
+                    &g, 0.0f, ramp_step, true,
+                    meter_enabled, &track_peak, &touched_channel_mask
+                );
+                if (g <= 0.0f) {
+                    active_packed = desired_packed;
+                    active_cue = desired_cue;
+                    track->active_packed_route = active_packed;
+                    track->active_is_cue_signal = active_cue;
+                    route_change_pending = false;
                 }
             }
+            if (!route_change_pending && pos < readable) {
+                (void)seq_rt_mix_track_segment(
+                    src, ch, r, mask,
+                    active_packed, active_cue,
+                    transport_env, musical_env,
+                    output_channels, output_channel_count, out_offset,
+                    pos, readable,
+                    &g, target_g, ramp_step, false,
+                    meter_enabled, &track_peak, &touched_channel_mask
+                );
+            }
             for (uint32_t i = readable; i < aligned_frames; i++) {
-                if (bus_change_pending) {
+                if (route_change_pending) {
                     g = seq_slew(g, 0.0f, ramp_step);
                     if (g <= 0.0f) {
-                        active_bus = desired_bus;
+                        active_packed = desired_packed;
                         active_cue = desired_cue;
-                        track->active_bus_index = active_bus;
+                        track->active_packed_route = active_packed;
                         track->active_is_cue_signal = active_cue;
-                        bus_change_pending = false;
+                        route_change_pending = false;
                     }
                 } else {
                     g = seq_slew(g, target_g, ramp_step);
@@ -1182,14 +1335,14 @@ static inline void seq_rt_mix_slice(
             }
         } else {
             for (uint32_t i = 0; i < aligned_frames; i++) {
-                if (bus_change_pending) {
+                if (route_change_pending) {
                     g = seq_slew(g, 0.0f, ramp_step);
                     if (g <= 0.0f) {
-                        active_bus = desired_bus;
+                        active_packed = desired_packed;
                         active_cue = desired_cue;
-                        track->active_bus_index = active_bus;
+                        track->active_packed_route = active_packed;
                         track->active_is_cue_signal = active_cue;
-                        bus_change_pending = false;
+                        route_change_pending = false;
                     }
                 } else {
                     g = seq_slew(g, target_g, ramp_step);
@@ -1197,83 +1350,63 @@ static inline void seq_rt_mix_slice(
             }
         }
 
+        if (meter_enabled) {
+            if (track_peak > seq_atomic_load_float(&track->peak_bits)) {
+                seq_atomic_store_float(&track->peak_bits, track_peak);
+            }
+            if (track_peak >= 1.0f) {
+                atomic_store_explicit(&track->clip_latched, true, memory_order_relaxed);
+            }
+        }
+
         track->current_gain = g;
         atomic_store_explicit(&tb->read_pos, r + readable, memory_order_release);
     }
 
-    // Step 5: Apply per-bus smoothed gain and route directly to assigned discrete output channels
-    // (with anti-click ramp down -> switch -> ramp up on bus output change).
-    for (uint32_t b = 0; b < SEQ_BUS_COUNT; b++) {
-        SeqBusSlot *bus = &engine->buses[b];
-        float target_bg = seq_atomic_load_float(&bus->target_gain_bits);
-        float bg = bus->current_gain;
-
-        uint32_t desired_packed = (uint32_t)atomic_load_explicit(&bus->packed_route, memory_order_acquire);
-        uint32_t active_packed = bus->active_packed_route;
-        bool route_change_pending = (desired_packed != active_packed);
-
-        if (route_change_pending) {
-            SeqBusRouteMode active_mode = SEQ_ROUTE_UNASSIGNED;
-            uint8_t dummy_l = 255;
-            uint8_t dummy_r = 255;
-            seq_unpack_route(active_packed, &active_mode, &dummy_l, &dummy_r);
-            if (bg <= 0.0f || active_mode == SEQ_ROUTE_UNASSIGNED) {
-                if (active_mode == SEQ_ROUTE_UNASSIGNED) {
-                    bg = 0.0f;
+    // Step 4: Apply master fader to all touched output channels and publish master post-fader peak.
+    if ((master_needs_apply || meter_enabled) && touched_channel_mask != 0) {
+        float master_peak = 0.0f;
+        uint64_t ch_bits = touched_channel_mask;
+        while (ch_bits != 0) {
+            uint32_t c = (uint32_t)__builtin_ctzll(ch_bits);
+            ch_bits &= (ch_bits - 1ULL);
+            if (c >= output_channel_count) break;
+            float *dst = output_channels[c].data;
+            uint32_t stride = output_channels[c].stride;
+            if (!dst || stride == 0) continue;
+            float *p = dst + ((size_t)out_offset * stride);
+            if (master_needs_apply && meter_enabled) {
+                for (uint32_t i = 0; i < aligned_frames; i++) {
+                    float v = (*p) * master_env[i];
+                    *p = v;
+                    float a = fabsf(v);
+                    if (a > master_peak) master_peak = a;
+                    p += stride;
                 }
-                active_packed = desired_packed;
-                bus->active_packed_route = active_packed;
-                route_change_pending = false;
+            } else if (master_needs_apply) {
+                for (uint32_t i = 0; i < aligned_frames; i++) {
+                    *p *= master_env[i];
+                    p += stride;
+                }
+            } else {
+                for (uint32_t i = 0; i < aligned_frames; i++) {
+                    float a = fabsf(*p);
+                    if (a > master_peak) master_peak = a;
+                    p += stride;
+                }
             }
         }
-
-        const float *bl = bus_left[b];
-        const float *br = bus_right[b];
-        uint32_t pos = 0;
-
-        if (route_change_pending) {
-            pos = seq_rt_route_bus_samples(
-                active_packed,
-                output_channels,
-                output_channel_count,
-                out_offset,
-                bl,
-                br,
-                0,
-                aligned_frames,
-                &bg,
-                0.0f,
-                ramp_step,
-                true
-            );
-            if (bg <= 0.0f) {
-                active_packed = desired_packed;
-                bus->active_packed_route = active_packed;
-                route_change_pending = false;
+        if (meter_enabled) {
+            if (master_peak > seq_atomic_load_float(&engine->master_peak_bits)) {
+                seq_atomic_store_float(&engine->master_peak_bits, master_peak);
+            }
+            if (master_peak >= 1.0f) {
+                atomic_store_explicit(&engine->master_clip_latched, true, memory_order_relaxed);
             }
         }
-
-        if (!route_change_pending && pos < aligned_frames) {
-            (void)seq_rt_route_bus_samples(
-                active_packed,
-                output_channels,
-                output_channel_count,
-                out_offset,
-                bl,
-                br,
-                pos,
-                aligned_frames,
-                &bg,
-                target_bg,
-                ramp_step,
-                false
-            );
-        }
-
-        bus->current_gain = bg;
     }
 
-    // Step 6: Advance single shared sample clock for all tracks simultaneously.
+    // Step 5: Advance single shared sample clock for all tracks simultaneously.
     atomic_store_explicit(&deck->current_frame, cur_frame + (int64_t)aligned_frames, memory_order_release);
 }
 
@@ -1603,9 +1736,12 @@ static void seq_free_deck_resources_locked(SeqDeck *deck) {
         track->channel_count = 0;
         track->data_offset_bytes = 0;
         track->total_frames = 0;
-        track->active_bus_index = 0;
+        atomic_store_explicit(&track->packed_route, seq_pack_route(SEQ_ROUTE_UNASSIGNED, 255, 255), memory_order_relaxed);
+        track->active_packed_route = seq_pack_route(SEQ_ROUTE_UNASSIGNED, 255, 255);
         track->active_is_cue_signal = false;
         track->current_gain = 0.0f;
+        atomic_store_explicit(&track->peak_bits, 0, memory_order_relaxed);
+        atomic_store_explicit(&track->clip_latched, false, memory_order_relaxed);
         atomic_store_explicit(&track->read_error_reason, SEQ_READ_ERROR_NONE, memory_order_relaxed);
         atomic_store_explicit(&track->read_error_errno, 0, memory_order_relaxed);
     }
@@ -1688,23 +1824,12 @@ SeqEngine *seq_engine_create(SeqEngineConfig config) {
     atomic_init(&engine->restore_musical_fade_when_silent, false);
     engine->musical_fade_current = 1.0f;
 
-    // Initialize default 10-channel routing and unity bus gains.
-    for (int b = 0; b < SEQ_BUS_COUNT; b++) {
-        atomic_init(&engine->buses[b].target_gain_bits, seq_float_to_bits(1.0f));
-        engine->buses[b].current_gain = 1.0f;
-    }
-    uint32_t default_routes[SEQ_BUS_COUNT] = {
-        seq_pack_route(SEQ_ROUTE_MONO, 0, 255),
-        seq_pack_route(SEQ_ROUTE_MONO, 1, 255),
-        seq_pack_route(SEQ_ROUTE_STEREO, 2, 3),
-        seq_pack_route(SEQ_ROUTE_STEREO, 4, 5),
-        seq_pack_route(SEQ_ROUTE_STEREO, 6, 7),
-        seq_pack_route(SEQ_ROUTE_STEREO, 8, 9)
-    };
-    for (int b = 0; b < SEQ_BUS_COUNT; b++) {
-        atomic_init(&engine->buses[b].packed_route, default_routes[b]);
-        engine->buses[b].active_packed_route = default_routes[b];
-    }
+    // Initialize master fader at unity (0 dB) and lock-free metering disabled until observed.
+    atomic_init(&engine->master_target_gain_bits, seq_float_to_bits(1.0f));
+    engine->master_current_gain = 1.0f;
+    atomic_init(&engine->metering_enabled, false);
+    atomic_init(&engine->master_peak_bits, 0);
+    atomic_init(&engine->master_clip_latched, false);
 
     atomic_init(&engine->test_tone_enabled, false);
     atomic_init(&engine->test_tone_channel, 0);
@@ -1757,12 +1882,15 @@ SeqEngine *seq_engine_create(SeqEngineConfig config) {
             atomic_init(&deck->bank_meta[b].start_frame, 0);
         }
         for (uint32_t t = 0; t < SEQ_MAX_TRACKS; t++) {
+            uint32_t unassigned = seq_pack_route(SEQ_ROUTE_UNASSIGNED, 255, 255);
             deck->tracks[t].fd = -1;
-            atomic_init(&deck->tracks[t].bus_index, 0);
+            atomic_init(&deck->tracks[t].packed_route, unassigned);
             atomic_init(&deck->tracks[t].is_cue_signal, false);
-            deck->tracks[t].active_bus_index = 0;
+            deck->tracks[t].active_packed_route = unassigned;
             deck->tracks[t].active_is_cue_signal = false;
             atomic_init(&deck->tracks[t].target_gain_bits, seq_float_to_bits(1.0f));
+            atomic_init(&deck->tracks[t].peak_bits, 0);
+            atomic_init(&deck->tracks[t].clip_latched, false);
             atomic_init(&deck->tracks[t].read_error_reason, SEQ_READ_ERROR_NONE);
             atomic_init(&deck->tracks[t].read_error_errno, 0);
             for (int b = 0; b < SEQ_BANK_COUNT; b++) {
@@ -1950,9 +2078,13 @@ int32_t seq_engine_load_deck(
         staged[t].channel_count = parsed_ch;
         staged[t].data_offset_bytes = data_offset;
         staged[t].total_frames = total_frames;
-        staged[t].bus_index = (spec->bus_index >= 0 && spec->bus_index < SEQ_BUS_COUNT) ? spec->bus_index : (SEQ_BUS_COUNT - 1);
+        staged[t].packed_route = seq_pack_route(
+            spec->route_mode,
+            spec->route_left_channel_zero_based,
+            spec->route_right_channel_zero_based
+        );
         staged[t].is_cue_signal = spec->is_cue_signal;
-        staged[t].target_gain = seq_clampf(spec->target_gain, 0.0f, 2.0f);
+        staged[t].target_gain = seq_clampf(spec->target_gain, 0.0f, SEQ_MAX_TRACK_GAIN);
 
         size_t samples_per_bank = (size_t)engine->ring_buffer_frames * (size_t)parsed_ch;
         for (int b = 0; b < SEQ_BANK_COUNT; b++) {
@@ -2129,12 +2261,14 @@ int32_t seq_engine_load_deck(
         slot->channel_count = staged[t].channel_count;
         slot->data_offset_bytes = staged[t].data_offset_bytes;
         slot->total_frames = staged[t].total_frames;
-        atomic_store_explicit(&slot->bus_index, staged[t].bus_index, memory_order_relaxed);
+        atomic_store_explicit(&slot->packed_route, staged[t].packed_route, memory_order_relaxed);
         atomic_store_explicit(&slot->is_cue_signal, staged[t].is_cue_signal, memory_order_relaxed);
-        slot->active_bus_index = staged[t].bus_index;
+        slot->active_packed_route = staged[t].packed_route;
         slot->active_is_cue_signal = staged[t].is_cue_signal;
         seq_atomic_store_float(&slot->target_gain_bits, staged[t].target_gain);
         slot->current_gain = staged[t].target_gain;
+        atomic_store_explicit(&slot->peak_bits, 0, memory_order_relaxed);
+        atomic_store_explicit(&slot->clip_latched, false, memory_order_relaxed);
         atomic_store_explicit(&slot->read_error_reason, SEQ_READ_ERROR_NONE, memory_order_relaxed);
         atomic_store_explicit(&slot->read_error_errno, 0, memory_order_relaxed);
 
@@ -2492,31 +2626,99 @@ void seq_engine_restore_musical_fade_after_silence(SeqEngine *engine) {
 
 void seq_engine_set_track_gain(SeqEngine *engine, int32_t deck_index, uint32_t track_index, float target_gain) {
     if (!engine || deck_index < 0 || deck_index >= SEQ_DECK_COUNT || track_index >= SEQ_MAX_TRACKS) return;
-    seq_atomic_store_float(&engine->decks[deck_index].tracks[track_index].target_gain_bits, seq_clampf(target_gain, 0.0f, 2.0f));
+    seq_atomic_store_float(
+        &engine->decks[deck_index].tracks[track_index].target_gain_bits,
+        seq_clampf(target_gain, 0.0f, SEQ_MAX_TRACK_GAIN)
+    );
 }
 
-void seq_engine_set_track_bus(SeqEngine *engine, int32_t deck_index, uint32_t track_index, int32_t bus_index, bool is_cue_signal) {
-    if (!engine || deck_index < 0 || deck_index >= SEQ_DECK_COUNT || track_index >= SEQ_MAX_TRACKS) return;
-    if (bus_index < 0 || bus_index >= SEQ_BUS_COUNT) return;
-    atomic_store_explicit(&engine->decks[deck_index].tracks[track_index].is_cue_signal, is_cue_signal, memory_order_release);
-    atomic_store_explicit(&engine->decks[deck_index].tracks[track_index].bus_index, bus_index, memory_order_release);
-}
-
-void seq_engine_set_bus_gain(SeqEngine *engine, int32_t bus_index, float target_gain) {
-    if (!engine || bus_index < 0 || bus_index >= SEQ_BUS_COUNT) return;
-    seq_atomic_store_float(&engine->buses[bus_index].target_gain_bits, seq_clampf(target_gain, 0.0f, 2.0f));
-}
-
-void seq_engine_set_bus_route(
+void seq_engine_set_track_route(
     SeqEngine *engine,
-    int32_t bus_index,
-    SeqBusRouteMode mode,
+    int32_t deck_index,
+    uint32_t track_index,
+    SeqRouteMode mode,
     uint8_t left_channel_zero_based,
     uint8_t right_channel_zero_based
 ) {
-    if (!engine || bus_index < 0 || bus_index >= SEQ_BUS_COUNT) return;
+    if (!engine || deck_index < 0 || deck_index >= SEQ_DECK_COUNT || track_index >= SEQ_MAX_TRACKS) return;
     uint32_t packed = seq_pack_route(mode, left_channel_zero_based, right_channel_zero_based);
-    atomic_store_explicit(&engine->buses[bus_index].packed_route, packed, memory_order_release);
+    atomic_store_explicit(&engine->decks[deck_index].tracks[track_index].packed_route, packed, memory_order_release);
+}
+
+void seq_engine_set_track_cue_signal(SeqEngine *engine, int32_t deck_index, uint32_t track_index, bool is_cue_signal) {
+    if (!engine || deck_index < 0 || deck_index >= SEQ_DECK_COUNT || track_index >= SEQ_MAX_TRACKS) return;
+    atomic_store_explicit(&engine->decks[deck_index].tracks[track_index].is_cue_signal, is_cue_signal, memory_order_release);
+}
+
+void seq_engine_set_master_gain(SeqEngine *engine, float target_gain) {
+    if (!engine) return;
+    seq_atomic_store_float(&engine->master_target_gain_bits, seq_clampf(target_gain, 0.0f, SEQ_MAX_MASTER_GAIN));
+}
+
+float seq_engine_get_master_gain(SeqEngine *engine) {
+    if (!engine) return 1.0f;
+    return seq_atomic_load_float(&engine->master_target_gain_bits);
+}
+
+void seq_engine_set_metering_enabled(SeqEngine *engine, bool enabled) {
+    if (!engine) return;
+    atomic_store_explicit(&engine->metering_enabled, enabled, memory_order_relaxed);
+}
+
+bool seq_engine_is_metering_enabled(SeqEngine *engine) {
+    if (!engine) return false;
+    return atomic_load_explicit(&engine->metering_enabled, memory_order_relaxed);
+}
+
+SeqMeterSnapshot seq_engine_consume_meters(SeqEngine *engine) {
+    SeqMeterSnapshot snap;
+    memset(&snap, 0, sizeof(snap));
+    if (!engine) return snap;
+
+    int active_idx = atomic_load_explicit(&engine->active_deck_index, memory_order_acquire);
+    if (active_idx >= 0 && active_idx < SEQ_DECK_COUNT) {
+        SeqDeck *deck = &engine->decks[active_idx];
+        SeqDeckState ds = (SeqDeckState)atomic_load_explicit(&deck->state, memory_order_acquire);
+        if (ds == SEQ_DECK_ACTIVE || ds == SEQ_DECK_PRELOADED) {
+            uint32_t tc = deck->track_count;
+            if (tc > SEQ_MAX_TRACKS) tc = SEQ_MAX_TRACKS;
+            snap.track_count = tc;
+            uint64_t clip_mask = 0;
+            for (uint32_t t = 0; t < tc; t++) {
+                uint32_t bits = (uint32_t)atomic_exchange_explicit(&deck->tracks[t].peak_bits, 0, memory_order_relaxed);
+                snap.track_peaks[t] = seq_bits_to_float(bits);
+                if (atomic_load_explicit(&deck->tracks[t].clip_latched, memory_order_relaxed)) {
+                    clip_mask |= (1ULL << t);
+                }
+            }
+            snap.track_clip_mask = clip_mask;
+        }
+    }
+
+    uint32_t master_bits = (uint32_t)atomic_exchange_explicit(&engine->master_peak_bits, 0, memory_order_relaxed);
+    snap.master_peak = seq_bits_to_float(master_bits);
+    snap.master_clip = atomic_load_explicit(&engine->master_clip_latched, memory_order_relaxed);
+    return snap;
+}
+
+void seq_engine_clear_track_clip(SeqEngine *engine, int32_t deck_index, uint32_t track_index) {
+    if (!engine || deck_index < 0 || deck_index >= SEQ_DECK_COUNT || track_index >= SEQ_MAX_TRACKS) return;
+    atomic_store_explicit(&engine->decks[deck_index].tracks[track_index].clip_latched, false, memory_order_relaxed);
+}
+
+void seq_engine_clear_master_clip(SeqEngine *engine) {
+    if (!engine) return;
+    atomic_store_explicit(&engine->master_clip_latched, false, memory_order_relaxed);
+}
+
+void seq_engine_clear_all_clips(SeqEngine *engine) {
+    if (!engine) return;
+    atomic_store_explicit(&engine->master_clip_latched, false, memory_order_relaxed);
+    for (int d = 0; d < SEQ_DECK_COUNT; d++) {
+        for (uint32_t t = 0; t < SEQ_MAX_TRACKS; t++) {
+            atomic_store_explicit(&engine->decks[d].tracks[t].clip_latched, false, memory_order_relaxed);
+        }
+    }
 }
 
 bool seq_engine_start_test_tone(

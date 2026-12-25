@@ -1,9 +1,10 @@
 import CSequenceAudio
 import Foundation
 
-/// Motor de audio multipista en tiempo real y mezclador por buses (R3 y R4).
+/// Motor de audio multipista en tiempo real y consola por pista (Entrega 3B).
 /// - Un solo callback de salida y un solo reloj en muestras compartidos por todas las pistas.
-/// - Lectura de disco en un hilo dedicado con buffers circulares de doble banco sin bloqueo.
+/// - Cada pista se rutea directamente a su salida mono, par estéreo o «Sin salida», sin buses intermedios.
+/// - Fader maestro por dispositivo y medidores post-fader publicados con atómicos sin bloqueos.
 /// - El callback de audio vive completamente en C (`CSequenceAudio`): cero reservas de memoria,
 ///   cero bloqueos, cero lectura de disco, cero logs, cero Objective-C, cero Swift y cero ARC.
 public final class AudioEngine: @unchecked Sendable {
@@ -22,14 +23,21 @@ public final class AudioEngine: @unchecked Sendable {
     private var activeSong: Song?
     private var preloadedNextSong: Song?
     private var songsByDeck: [Int32: Song] = [:]
+    private var loadedRoutesByDeck: [Int32: [UUID: OutputChannelAssignment]] = [:]
 
     private var activeDevice: AudioOutputDeviceInfo?
+    private var currentDeviceConfig: DeviceAudioConfiguration?
     private var currentProfile: DeviceRoutingProfile?
     private var currentRoutingValidation: RoutingValidationResult?
     private var requiresRoutingReview = false
     private var deviceConnectionState: DeviceConnectionState = .unselected
     private var lastAlertMessageES: String?
     private var liveModeActive = false
+
+    // Estado en memoria cuando AudioEngine se usa sin `routingStore` (p. ej. pruebas unitarias directas).
+    private var inMemoryMasterVolumeByDeviceUID: [String: Float] = [:]
+    private var inMemorySongRoutesByDeviceUID: [String: [UUID: [UUID: OutputChannelAssignment]]] = [:]
+    private var inMemoryTemplatesByDeviceUID: [String: [TrackCategory: OutputChannelAssignment]] = [:]
 
     private var lastObservedSongFinishedCount: UInt64 = 0
     private var lastObservedAutoAdvancedCount: UInt64 = 0
@@ -79,152 +87,194 @@ public final class AudioEngine: @unchecked Sendable {
         set { lock.withLock { eventHandler = newValue } }
     }
 
-    // MARK: - Interfaces de audio y ruteo (R4)
+    // MARK: - Interfaces de audio, ruteo por pista y fader maestro
 
     /// Lista todas las interfaces de salida detectadas por el backend actual.
     public func availableOutputDevices() -> [AudioOutputDeviceInfo] {
         backend.availableDevices()
     }
 
-    /// Selecciona una interfaz de audio, valida 48 kHz, carga o crea su perfil por dispositivo,
-    /// aplica las rutas al motor y devuelve un informe indicando si se debe revisar el ruteo (R4).
+    /// Selecciona una interfaz de audio, valida 48 kHz, carga su fader maestro y rutas por canción/dispositivo,
+    /// aplica las rutas de las pistas al motor y devuelve un informe indicando si se debe revisar el ruteo.
     @discardableResult
     public func selectOutputDevice(uid: String) throws -> DeviceSwitchReport {
-        // Detener reproducción limpia antes de cambiar de dispositivo físico.
         stop(immediate: true)
         backend.stop()
 
         let selected = try backend.selectDevice(uid: uid)
-        let report: DeviceSwitchReport
+        let baseReport: DeviceSwitchReport
         if let routingStore {
-            report = try routingStore.selectDevice(selected)
+            baseReport = try routingStore.selectDevice(selected)
         } else {
             let previousUID = lock.withLock { activeDevice?.uid }
+            let masterVol = lock.withLock { inMemoryMasterVolumeByDeviceUID[selected.uid] ?? MixerGainBounds.unity }
+            let template = lock.withLock { inMemoryTemplatesByDeviceUID[selected.uid] }
+            let config = DeviceAudioConfiguration(
+                deviceUID: selected.uid,
+                deviceName: selected.name,
+                lastKnownOutputChannelCount: selected.outputChannelCount,
+                masterVolume: masterVol,
+                templateByCategory: template
+            )
             let profile = DefaultRoutingFactory.makeDefaultProfile(for: selected)
-            let validation = DefaultRoutingFactory.validate(profile: profile, availableChannels: selected.outputChannelCount)
-            report = DeviceSwitchReport(
+            let validation = RoutingValidationResult(deviceUID: selected.uid, availableChannels: selected.outputChannelCount)
+            baseReport = DeviceSwitchReport(
                 previousDeviceUID: previousUID,
                 device: selected,
+                deviceConfiguration: config,
                 profile: profile,
                 validation: validation,
-                requiresRoutingReview: (previousUID != nil && previousUID != selected.uid) || !validation.isValid
+                requiresRoutingReview: (previousUID != nil && previousUID != selected.uid)
             )
         }
 
-        let handler: (@Sendable (AudioEngineEvent) -> Void)? = lock.withLock {
+        let (finalReport, handler): (DeviceSwitchReport, (@Sendable (AudioEngineEvent) -> Void)?) = lock.withLock {
+            let sameDevice = (activeDevice?.uid == selected.uid)
             activeDevice = selected
-            currentProfile = report.profile
-            currentRoutingValidation = report.validation
-            requiresRoutingReview = report.requiresRoutingReview
+            currentDeviceConfig = baseReport.deviceConfiguration
+            currentProfile = baseReport.profile
             deviceConnectionState = .connected(selected)
-            if !report.validation.isValid {
-                lastAlertMessageES = report.validation.warningsES.joined(separator: " ")
+
+            let masterVol = MixerGainBounds.clamp(baseReport.deviceConfiguration.masterVolume)
+            inMemoryMasterVolumeByDeviceUID[selected.uid] = masterVol
+            seq_engine_set_master_gain(enginePtr, masterVol)
+
+            // Si cambió de dispositivo, re-resolver rutas para la nueva interfaz.
+            // Si es el mismo dispositivo (p. ej. reducción de canales), conservar rutas cargadas para no reenviar a otra salida (A8).
+            if !sameDevice {
+                applyAllLoadedDeckRoutesLocked(device: selected)
+            }
+
+            let validation = validateActiveSongRoutingLocked(device: selected)
+            currentRoutingValidation = validation
+            let reviewNeeded = baseReport.requiresRoutingReview || !validation.isValid
+            requiresRoutingReview = reviewNeeded
+            if !validation.isValid {
+                lastAlertMessageES = validation.warningsES.joined(separator: " ")
             } else {
                 lastAlertMessageES = nil
             }
-            applyRoutingProfileToEngineLocked(report.profile)
-            return eventHandler
+
+            let report = DeviceSwitchReport(
+                previousDeviceUID: baseReport.previousDeviceUID,
+                device: selected,
+                deviceConfiguration: baseReport.deviceConfiguration,
+                profile: baseReport.profile,
+                validation: validation,
+                requiresRoutingReview: reviewNeeded
+            )
+            return (report, eventHandler)
         }
 
-        handler?(.deviceChanged(report))
-        if !report.validation.isValid {
-            handler?(.routingInvalidated(report.validation))
+        handler?(.deviceChanged(finalReport))
+        if !finalReport.validation.isValid {
+            handler?(.routingInvalidated(finalReport.validation))
         }
-        return report
+        return finalReport
     }
 
     /// Marca como revisada la ruta de salidas tras un cambio de interfaz.
     public func acknowledgeRoutingReview() {
         lock.withLock {
-            if currentRoutingValidation?.isValid == true {
+            if currentRoutingValidation?.isValid != false {
                 requiresRoutingReview = false
             }
         }
     }
 
-    /// Devuelve el perfil de mezcla/ruteo activo para la interfaz seleccionada.
+    /// Devuelve la configuración de dispositivo activa (plantilla y fader maestro).
+    public func currentDeviceConfiguration() -> DeviceAudioConfiguration? {
+        lock.withLock { currentDeviceConfig }
+    }
+
+    /// Devuelve el perfil heredado compatible para vistas auxiliares.
     public func currentRoutingProfile() -> DeviceRoutingProfile? {
         lock.withLock { currentProfile }
     }
 
-    /// Ajusta el volumen de un bus (con rampa suave anti-chasquido) y opcionalmente persiste el cambio por dispositivo.
-    /// Pasar `persist: false` permite actualizar la ganancia en tiempo real durante un arrastre continuo
-    /// sin escribir a disco en cada movimiento; el valor final debe persistirse aparte.
-    public func setBusVolume(_ volume: Float, for busID: BusID, persist: Bool = true) throws {
-        let clamped = MixerGainBounds.clamp(volume)
-        let deviceSnapshot: (AudioOutputDeviceInfo?, DeviceRoutingProfile?) = lock.withLock {
-            guard var profile = currentProfile else {
-                return (activeDevice, nil)
+    /// Devuelve el mapa de salidas resueltas (`trackID -> OutputChannelAssignment`) para la canción activa y el dispositivo actual.
+    public func activeTrackRoutes() -> [UUID: OutputChannelAssignment] {
+        pollEngineTransitions()
+        return lock.withLock {
+            guard let song = activeSong else { return [:] }
+            if let deck = activeDeckIndex, let loaded = loadedRoutesByDeck[deck], !loaded.isEmpty {
+                return loaded
             }
-            var bus = profile.state(for: busID)
-            bus.volume = clamped
-            profile.setState(bus)
-            currentProfile = profile
-            seq_engine_set_bus_gain(enginePtr, busID.engineIndex, bus.effectiveGain)
-            return (activeDevice, profile)
-        }
-
-        if persist, let routingStore, let device = deviceSnapshot.0 {
-            _ = try routingStore.updateBus(
-                deviceUID: device.uid,
-                deviceName: device.name,
-                outputChannelCount: device.outputChannelCount,
-                busID: busID,
-                volume: clamped
-            )
+            return resolveRoutesLocked(for: song, device: activeDevice)
         }
     }
 
-    /// Activa o desactiva mute en un bus (con rampa anti-chasquido) y persiste por dispositivo.
-    public func setBusMuted(_ isMuted: Bool, for busID: BusID) throws {
-        let deviceSnapshot: AudioOutputDeviceInfo? = lock.withLock {
-            guard var profile = currentProfile else {
-                return activeDevice
-            }
-            var bus = profile.state(for: busID)
-            bus.isMuted = isMuted
-            profile.setState(bus)
-            currentProfile = profile
-            seq_engine_set_bus_gain(enginePtr, busID.engineIndex, bus.effectiveGain)
-            return activeDevice
-        }
-
-        if let routingStore, let device = deviceSnapshot {
-            _ = try routingStore.updateBus(
-                deviceUID: device.uid,
-                deviceName: device.name,
-                outputChannelCount: device.outputChannelCount,
-                busID: busID,
-                isMuted: isMuted
-            )
+    /// Resuelve las rutas de una canción cualquiera en el dispositivo activo.
+    public func resolvedTrackRoutes(for song: Song) -> [UUID: OutputChannelAssignment] {
+        lock.withLock {
+            resolveRoutesLocked(for: song, device: activeDevice)
         }
     }
 
-    /// Asigna una salida mono, estéreo o sin asignar a un bus (permitiendo cualquier canal de la interfaz)
-    /// y devuelve el resultado de validación contra los canales actuales del dispositivo (R4).
-    /// Si está sonando, el motor en C baja a silencio con la rampa corta, cambia la ruta y vuelve a subir.
+    /// Asigna la misma salida a una o varias pistas de la canción actual (A1, A3, A6, A8, A9).
+    /// Se aplica al motor en vivo con rampa anti-chasquido si está sonando y se guarda atómicamente por canción y dispositivo.
     @discardableResult
-    public func setBusOutput(
+    public func setTrackOutputs(
         _ assignment: OutputChannelAssignment,
-        for busID: BusID
+        forTrackIDs trackIDs: [UUID],
+        persist: Bool = true
     ) throws -> RoutingValidationResult {
+        pollEngineTransitions()
         for channel in assignment.referencedChannels where channel < 1 {
             let available = lock.withLock { activeDevice?.outputChannelCount ?? 0 }
             throw SequenceCoreError.invalidOutputChannel(channel: channel, availableChannels: available)
         }
 
-        let (device, validation, handler): (AudioOutputDeviceInfo?, RoutingValidationResult, (@Sendable (AudioEngineEvent) -> Void)?) = lock.withLock {
-            guard let device = activeDevice else {
-                let fallback = RoutingValidationResult(deviceUID: "", availableChannels: 0, invalidRoutes: [])
-                return (nil, fallback, eventHandler)
+        let (device, song, updatedRoutes, validation, handler): (
+            AudioOutputDeviceInfo?,
+            Song?,
+            [UUID: OutputChannelAssignment],
+            RoutingValidationResult,
+            (@Sendable (AudioEngineEvent) -> Void)?
+        ) = lock.withLock {
+            guard let song = activeSong else {
+                let fallback = RoutingValidationResult(
+                    deviceUID: activeDevice?.uid ?? "",
+                    availableChannels: activeDevice?.outputChannelCount ?? 0
+                )
+                return (activeDevice, nil, [:], fallback, eventHandler)
             }
-            var profile = currentProfile ?? DefaultRoutingFactory.makeDefaultProfile(for: device)
-            var bus = profile.state(for: busID)
-            bus.outputAssignment = assignment
-            profile.setState(bus)
-            currentProfile = profile
+            var routes = resolveRoutesLocked(for: song, device: activeDevice)
+            let validIDs = Set(song.tracks.map(\.id))
+            for tid in trackIDs where validIDs.contains(tid) {
+                routes[tid] = assignment
+            }
+            if let device = activeDevice {
+                var deviceMap = inMemorySongRoutesByDeviceUID[device.uid] ?? [:]
+                deviceMap[song.id] = routes
+                inMemorySongRoutesByDeviceUID[device.uid] = deviceMap
+            }
 
-            let val = DefaultRoutingFactory.validate(profile: profile, availableChannels: device.outputChannelCount)
+            if let deck = activeDeckIndex {
+                applyDeckTrackRoutesLocked(song: song, deckIndex: deck, routes: routes)
+            }
+            if let preDeck = preloadedDeckIndex, let preSong = preloadedNextSong, preSong.id == song.id {
+                applyDeckTrackRoutesLocked(song: preSong, deckIndex: preDeck, routes: routes)
+            }
+
+            let val: RoutingValidationResult
+            if let device = activeDevice {
+                let trackVal = DefaultRoutingFactory.validateTrackRoutes(
+                    tracks: song.tracks,
+                    routes: routes,
+                    deviceUID: device.uid,
+                    availableChannels: device.outputChannelCount
+                )
+                val = RoutingValidationResult(
+                    deviceUID: device.uid,
+                    availableChannels: device.outputChannelCount,
+                    invalidRoutes: [],
+                    invalidTracks: trackVal.invalidTracks
+                )
+            } else {
+                val = RoutingValidationResult(deviceUID: "", availableChannels: 0)
+            }
+
             currentRoutingValidation = val
             if !val.isValid {
                 requiresRoutingReview = true
@@ -232,18 +282,11 @@ public final class AudioEngine: @unchecked Sendable {
             } else {
                 lastAlertMessageES = nil
             }
-            applyBusRouteToEngineLocked(bus)
-            return (device, val, eventHandler)
+            return (activeDevice, song, routes, val, eventHandler)
         }
 
-        if let routingStore, let device {
-            _ = try routingStore.updateBus(
-                deviceUID: device.uid,
-                deviceName: device.name,
-                outputChannelCount: device.outputChannelCount,
-                busID: busID,
-                outputAssignment: assignment
-            )
+        if persist, let routingStore, let device, let song {
+            try routingStore.setSongRoutes(updatedRoutes, forSongID: song.id, device: device)
         }
 
         if !validation.isValid {
@@ -252,35 +295,194 @@ public final class AudioEngine: @unchecked Sendable {
         return validation
     }
 
-    /// Restablece el ruteo de la interfaz activa a los valores predeterminados según su número de salidas.
+    /// Aplica un mapa completo de salidas a la canción activa (p. ej. «Usar rutas recomendadas», C3).
     @discardableResult
-    public func resetCurrentDeviceRoutingToDefaults() throws -> DeviceRoutingProfile {
-        guard let device = lock.withLock({ activeDevice }) else {
-            throw SequenceCoreError.audioDeviceNotFound("(ninguna)")
-        }
-        let defaults: DeviceRoutingProfile
-        if let routingStore {
-            defaults = try routingStore.resetProfileToDefaults(for: device)
-        } else {
-            defaults = DefaultRoutingFactory.makeDefaultProfile(for: device)
+    public func applySongTrackRoutes(
+        _ routes: [UUID: OutputChannelAssignment],
+        persist: Bool = true
+    ) throws -> RoutingValidationResult {
+        pollEngineTransitions()
+        for assignment in routes.values {
+            for channel in assignment.referencedChannels where channel < 1 {
+                let available = lock.withLock { activeDevice?.outputChannelCount ?? 0 }
+                throw SequenceCoreError.invalidOutputChannel(channel: channel, availableChannels: available)
+            }
         }
 
-        lock.withLock {
-            currentProfile = defaults
-            currentRoutingValidation = DefaultRoutingFactory.validate(profile: defaults, availableChannels: device.outputChannelCount)
-            requiresRoutingReview = false
-            lastAlertMessageES = nil
-            applyRoutingProfileToEngineLocked(defaults)
+        let (device, song, validation, handler): (
+            AudioOutputDeviceInfo?,
+            Song?,
+            RoutingValidationResult,
+            (@Sendable (AudioEngineEvent) -> Void)?
+        ) = lock.withLock {
+            guard let song = activeSong else {
+                let fallback = RoutingValidationResult(
+                    deviceUID: activeDevice?.uid ?? "",
+                    availableChannels: activeDevice?.outputChannelCount ?? 0
+                )
+                return (activeDevice, nil, fallback, eventHandler)
+            }
+            if let device = activeDevice {
+                var deviceMap = inMemorySongRoutesByDeviceUID[device.uid] ?? [:]
+                deviceMap[song.id] = routes
+                inMemorySongRoutesByDeviceUID[device.uid] = deviceMap
+            }
+            if let deck = activeDeckIndex {
+                applyDeckTrackRoutesLocked(song: song, deckIndex: deck, routes: routes)
+            }
+            if let preDeck = preloadedDeckIndex, let preSong = preloadedNextSong, preSong.id == song.id {
+                applyDeckTrackRoutesLocked(song: preSong, deckIndex: preDeck, routes: routes)
+            }
+            let val: RoutingValidationResult
+            if let device = activeDevice {
+                let trackVal = DefaultRoutingFactory.validateTrackRoutes(
+                    tracks: song.tracks,
+                    routes: routes,
+                    deviceUID: device.uid,
+                    availableChannels: device.outputChannelCount
+                )
+                val = RoutingValidationResult(
+                    deviceUID: device.uid,
+                    availableChannels: device.outputChannelCount,
+                    invalidRoutes: [],
+                    invalidTracks: trackVal.invalidTracks
+                )
+            } else {
+                val = RoutingValidationResult(deviceUID: "", availableChannels: 0)
+            }
+            currentRoutingValidation = val
+            if !val.isValid {
+                requiresRoutingReview = true
+                lastAlertMessageES = val.warningsES.joined(separator: " ")
+            } else {
+                lastAlertMessageES = nil
+            }
+            return (activeDevice, song, val, eventHandler)
         }
-        return defaults
+
+        if persist, let routingStore, let device, let song {
+            try routingStore.setSongRoutes(routes, forSongID: song.id, device: device)
+        }
+        if !validation.isValid {
+            handler?(.routingInvalidated(validation))
+        }
+        return validation
     }
 
-    // MARK: - Carga de canción y precarga de la canción siguiente (R3)
+    /// Detecta si Click o Guía comparten salida con pistas musicales en la canción activa (C3).
+    public func currentCueMusicOverlap() -> CueMusicOverlapReport? {
+        pollEngineTransitions()
+        return lock.withLock {
+            guard let song = activeSong, let device = activeDevice else { return nil }
+            let routes: [UUID: OutputChannelAssignment]
+            if let deck = activeDeckIndex, let loaded = loadedRoutesByDeck[deck], !loaded.isEmpty {
+                routes = loaded
+            } else {
+                routes = resolveRoutesLocked(for: song, device: device)
+            }
+            return DefaultRoutingFactory.detectCueMusicOverlap(
+                tracks: song.tracks,
+                routes: routes,
+                outputChannelCount: device.outputChannelCount
+            )
+        }
+    }
 
-    /// Carga una canción como canción activa en estado detenido, lista en `trimStartFrame`,
-    /// abriendo los archivos de disco y precargando sus buffers circulares en el hilo lector.
-    /// Valida y abre todas las pistas antes de soltar la canción actual; si suena otra canción,
-    /// baja con la rampa corta antes de cambiar.
+    // MARK: - Fader maestro por dispositivo (E5, E7)
+
+    public func currentMasterVolume() -> Float {
+        lock.withLock {
+            if let config = currentDeviceConfig {
+                return config.masterVolume
+            }
+            return seq_engine_get_master_gain(enginePtr)
+        }
+    }
+
+    /// Ajusta el fader maestro (afecta todas las salidas, con rampa suave) y opcionalmente persiste por dispositivo.
+    public func setMasterVolume(_ volume: Float, persist: Bool = true) throws {
+        let clamped = MixerGainBounds.clamp(volume)
+        let deviceSnapshot: AudioOutputDeviceInfo? = lock.withLock {
+            seq_engine_set_master_gain(enginePtr, clamped)
+            if let device = activeDevice {
+                inMemoryMasterVolumeByDeviceUID[device.uid] = clamped
+                if var config = currentDeviceConfig {
+                    config.masterVolume = clamped
+                    currentDeviceConfig = config
+                }
+            }
+            return activeDevice
+        }
+
+        if persist, let routingStore, let device = deviceSnapshot {
+            let saved = try routingStore.setMasterVolume(
+                clamped,
+                deviceUID: device.uid,
+                deviceName: device.name,
+                outputChannelCount: device.outputChannelCount
+            )
+            lock.withLock {
+                if activeDevice?.uid == device.uid {
+                    currentDeviceConfig = saved
+                }
+            }
+        }
+    }
+
+    // MARK: - Medidores atómicos sin bloqueos (E4)
+
+    public func setMeteringEnabled(_ enabled: Bool) {
+        seq_engine_set_metering_enabled(enginePtr, enabled)
+    }
+
+    public func isMeteringEnabled() -> Bool {
+        seq_engine_is_metering_enabled(enginePtr)
+    }
+
+    /// Consume atómicamente los picos post-fader por pista y del maestro sin adquirir ningún bloqueo.
+    public func consumeMeters() -> AudioMeterSnapshot {
+        let raw = seq_engine_consume_meters(enginePtr)
+        let count = Int(min(raw.track_count, UInt32(SEQ_MAX_TRACKS)))
+        var peaks: [Float] = []
+        var clips: [Bool] = []
+        peaks.reserveCapacity(count)
+        clips.reserveCapacity(count)
+
+        withUnsafePointer(to: raw.track_peaks) { tuplePtr in
+            tuplePtr.withMemoryRebound(to: Float.self, capacity: Int(SEQ_MAX_TRACKS)) { floatPtr in
+                for i in 0..<count {
+                    peaks.append(floatPtr[i])
+                    clips.append((raw.track_clip_mask & (UInt64(1) << UInt64(i))) != 0)
+                }
+            }
+        }
+
+        return AudioMeterSnapshot(
+            trackPeaks: peaks,
+            trackClipped: clips,
+            masterPeak: raw.master_peak,
+            masterClipped: raw.master_clip
+        )
+    }
+
+    public func clearTrackClip(trackIndex: Int) {
+        guard trackIndex >= 0 && trackIndex < Int(SEQ_MAX_TRACKS) else { return }
+        let deck = lock.withLock { activeDeckIndex }
+        if let deck {
+            seq_engine_clear_track_clip(enginePtr, deck, UInt32(trackIndex))
+        }
+    }
+
+    public func clearMasterClip() {
+        seq_engine_clear_master_clip(enginePtr)
+    }
+
+    public func clearAllClips() {
+        seq_engine_clear_all_clips(enginePtr)
+    }
+
+    // MARK: - Carga de canción y precarga de la canción siguiente (R3 / A9)
+
     public func loadSong(
         _ song: Song,
         library: LibraryStore,
@@ -303,20 +505,24 @@ public final class AudioEngine: @unchecked Sendable {
     ) throws {
         pollEngineTransitions()
 
-        let targetDeck: Int32 = lock.withLock {
+        let (targetDeck, resolvedRoutes): (Int32, [UUID: OutputChannelAssignment]) = lock.withLock {
+            let deck: Int32
             if let existing = activeDeckIndex {
-                return existing
+                deck = existing
+            } else if preloadedDeckIndex == 0 {
+                deck = 1
+            } else {
+                deck = 0
             }
-            if preloadedDeckIndex == 0 {
-                return 1
-            }
-            return 0
+            let routes = resolveRoutesLocked(for: song, device: activeDevice)
+            return (deck, routes)
         }
 
         let rampTimeoutMs: UInt32 = backend.isRunning ? Self.songSwitchRampTimeoutMs : 0
 
         let result = loadSongIntoDeckRaw(
             song,
+            routes: resolvedRoutes,
             deckIndex: targetDeck,
             audioURLResolver: audioURLResolver,
             transitionMode: transitionMode,
@@ -326,8 +532,6 @@ public final class AudioEngine: @unchecked Sendable {
         )
 
         if result.code != SEQ_ERR_OK.rawValue {
-            // Si el deck activo quedó vaciado/desconectado en C (p. ej. fallo tras soltarlo),
-            // reflejar inmediatamente el estado real de C para no dejar un estado falso.
             let cSnap = seq_engine_get_snapshot(enginePtr)
             let hasLoadedActiveDeck = cSnap.active_deck_index >= 0
                 && seq_engine_is_deck_loaded(enginePtr, cSnap.active_deck_index)
@@ -356,16 +560,14 @@ public final class AudioEngine: @unchecked Sendable {
             throw result.makeSwiftError()
         }
 
-        let handler: (@Sendable (AudioEngineEvent) -> Void)? = lock.withLock {
+        let (validation, handler): (RoutingValidationResult?, (@Sendable (AudioEngineEvent) -> Void)?) = lock.withLock {
             let snap = seq_engine_get_snapshot(enginePtr)
             activeDeckIndex = targetDeck
             activeSong = song
             songsByDeck[targetDeck] = song
+            loadedRoutesByDeck[targetDeck] = resolvedRoutes
             observedDeckReadErrorMask[targetDeck] = 0
 
-            // Reconciliar la precarga y el resto de decks con el estado real en C:
-            // - Si una precarga válida sigue intacta en otro deck, se conserva.
-            // - Si otro deck pasó a activo y fue retirado/liberado por C, se limpia también en Swift.
             let cPreload = snap.preloaded_deck_index
             if cPreload >= 0 && cPreload != targetDeck && seq_engine_is_deck_loaded(enginePtr, cPreload) {
                 preloadedDeckIndex = cPreload
@@ -387,16 +589,29 @@ public final class AudioEngine: @unchecked Sendable {
 
             lastObservedSongFinishedCount = snap.song_finished_count
             lastObservedAutoAdvancedCount = snap.auto_advanced_count
-            return eventHandler
+
+            let val: RoutingValidationResult?
+            if let device = activeDevice {
+                let v = validateActiveSongRoutingLocked(device: device)
+                currentRoutingValidation = v
+                if !v.isValid {
+                    requiresRoutingReview = true
+                    lastAlertMessageES = v.warningsES.joined(separator: " ")
+                }
+                val = v
+            } else {
+                val = nil
+            }
+            return (val, eventHandler)
         }
 
         pollEngineTransitions()
         handler?(.activeSongChanged(songID: song.id))
+        if let validation, !validation.isValid {
+            handler?(.routingInvalidated(validation))
+        }
     }
 
-    /// Precarga en disco (en el segundo deck del motor) el inicio de la siguiente canción del setlist (R3).
-    /// Sincroniza primero con el estado real del motor en C para nunca cargar sobre el deck que está sonando.
-    /// Si la precarga falla, deja la canción siguiente en `nil` y nunca permite activar un deck vacío.
     public func preloadNextSong(
         _ song: Song?,
         library: LibraryStore,
@@ -448,10 +663,16 @@ public final class AudioEngine: @unchecked Sendable {
             return
         }
 
+        // Resolver las rutas propias de la canción precargada para el dispositivo activo (A9).
+        let preloadedRoutes = lock.withLock {
+            resolveRoutesLocked(for: song, device: activeDevice)
+        }
+
         for attempt in 0..<2 {
             let targetDeck = chooseInactiveDeck()
             let result = loadSongIntoDeckRaw(
                 song,
+                routes: preloadedRoutes,
                 deckIndex: targetDeck,
                 audioURLResolver: audioURLResolver,
                 transitionMode: transitionMode,
@@ -461,13 +682,11 @@ public final class AudioEngine: @unchecked Sendable {
             )
 
             if result.code == SEQ_ERR_DECK_IS_ACTIVE.rawValue && attempt == 0 {
-                // El callback avanzó automáticamente justo antes de precargar: sincronizar y reintentar en el otro deck.
                 pollEngineTransitions()
                 continue
             }
 
             if result.code != SEQ_ERR_OK.rawValue {
-                // Una precarga fallida debe dejar la canción siguiente en nil y nunca activar un deck vacío.
                 _ = seq_engine_unload_inactive_deck(enginePtr, targetDeck)
                 lock.withLock {
                     if let oldPre = preloadedDeckIndex, oldPre != activeDeckIndex {
@@ -488,6 +707,7 @@ public final class AudioEngine: @unchecked Sendable {
                 preloadedDeckIndex = targetDeck
                 preloadedNextSong = song
                 songsByDeck[targetDeck] = song
+                loadedRoutesByDeck[targetDeck] = preloadedRoutes
                 observedDeckReadErrorMask[targetDeck] = 0
             }
             pollEngineTransitions()
@@ -495,7 +715,6 @@ public final class AudioEngine: @unchecked Sendable {
         }
     }
 
-    /// Actualiza el modo de transición al terminar la canción activa (`waitAtNext` o `continueToNext`).
     public func setActiveSongTransitionMode(_ mode: SongTransitionMode) {
         pollEngineTransitions()
         lock.withLock {
@@ -504,10 +723,6 @@ public final class AudioEngine: @unchecked Sendable {
         }
     }
 
-    /// Promueve inmediatamente la canción siguiente ya precargada a canción activa (detenida en su inicio).
-    /// Si estaba sonando otra canción, baja con la rampa corta antes de cambiar.
-    /// Si durante la espera de la rampa la canción siguiente ya pasó a ser la activa (por avance automático
-    /// o fin de la canción anterior), finaliza dejándola activa y detenida en su inicio (`trimStartFrame`).
     public func activatePreloadedNextSong() throws {
         pollEngineTransitions()
 
@@ -536,7 +751,7 @@ public final class AudioEngine: @unchecked Sendable {
         pollEngineTransitions()
 
         enum PromotionOutcome {
-            case promoted(songID: UUID, oldDeckToUnload: Int32?, handler: (@Sendable (AudioEngineEvent) -> Void)?)
+            case promoted(songID: UUID, oldDeckToUnload: Int32?, validation: RoutingValidationResult?, handler: (@Sendable (AudioEngineEvent) -> Void)?)
             case alreadyActive(deck: Int32, song: Song)
         }
 
@@ -560,16 +775,20 @@ public final class AudioEngine: @unchecked Sendable {
                 let snap = seq_engine_get_snapshot(enginePtr)
                 lastObservedSongFinishedCount = snap.song_finished_count
                 lastObservedAutoAdvancedCount = snap.auto_advanced_count
+
+                let val: RoutingValidationResult? = activeDevice.map { validateActiveSongRoutingLocked(device: $0) }
+                if let val {
+                    currentRoutingValidation = val
+                }
+
                 if let oldDeck, oldDeck != nextDeck {
                     songsByDeck.removeValue(forKey: oldDeck)
                     observedDeckReadErrorMask[oldDeck] = 0
-                    return .promoted(songID: nextSong.id, oldDeckToUnload: oldDeck, handler: eventHandler)
+                    return .promoted(songID: nextSong.id, oldDeckToUnload: oldDeck, validation: val, handler: eventHandler)
                 }
-                return .promoted(songID: nextSong.id, oldDeckToUnload: nil, handler: eventHandler)
+                return .promoted(songID: nextSong.id, oldDeckToUnload: nil, validation: val, handler: eventHandler)
             }
 
-            // Si la canción siguiente ya pasó a ser la activa durante la espera de la rampa
-            // (por avance automático o fin de la canción anterior), dejarla activa y detenida en su inicio.
             let snap = seq_engine_get_snapshot(enginePtr)
             if activeDeckIndex == intendedNext.deck,
                activeSong?.id == intendedNext.song.id,
@@ -582,11 +801,14 @@ public final class AudioEngine: @unchecked Sendable {
         }
 
         switch outcome {
-        case .promoted(let promotedID, let oldDeckToUnload, let handler):
+        case .promoted(let promotedID, let oldDeckToUnload, let validation, let handler):
             if let oldDeckToUnload {
                 _ = seq_engine_unload_inactive_deck(enginePtr, oldDeckToUnload)
             }
             handler?(.activeSongChanged(songID: promotedID))
+            if let validation, !validation.isValid {
+                handler?(.routingInvalidated(validation))
+            }
 
         case .alreadyActive(let deck, let song):
             let snap = seq_engine_get_snapshot(enginePtr)
@@ -602,9 +824,6 @@ public final class AudioEngine: @unchecked Sendable {
 
     // MARK: - Transporte (R3)
 
-    /// Inicia o reanuda la reproducción sincronizada de todas las pistas desde un único callback.
-    /// Verifica conexión de interfaz y frecuencia exacta de 48 kHz antes de sonar.
-    /// Si la última canción ya llegó al final (`trimEndFrame`), reinicia automáticamente desde `trimStartFrame`.
     public func play() throws {
         pollEngineTransitions()
 
@@ -637,7 +856,6 @@ public final class AudioEngine: @unchecked Sendable {
             break
         }
 
-        // Verificar y solicitar 48 kHz antes de iniciar (nunca reproducir a otra velocidad o tono).
         let verifiedDevice: AudioOutputDeviceInfo
         do {
             verifiedDevice = try backend.ensureSampleRate(LibraryAudioFormat.sampleRate)
@@ -662,8 +880,6 @@ public final class AudioEngine: @unchecked Sendable {
             try backend.start(enginePointer: enginePtr)
         }
 
-        // Si la canción estaba detenida o pausada al final (`trimEndFrame`), volver a `trimStartFrame`
-        // y precargar el banco inicial antes de iniciar para evitar volver a emitir fin de canción.
         let latestSnap = seq_engine_get_snapshot(enginePtr)
         let state = Self.swiftTransportState(latestSnap.transport_state)
         if (state == .stopped || state == .paused)
@@ -673,19 +889,15 @@ public final class AudioEngine: @unchecked Sendable {
             _ = seq_engine_wait_for_deck_prefill(enginePtr, activeDeck, 2_000)
         }
 
-        // Desactivar tono de prueba y arrancar transporte con rampa anti-chasquido.
         seq_engine_stop_test_tone(enginePtr)
         seq_engine_play(enginePtr)
     }
 
-    /// Pausa la reproducción con una rampa corta anti-chasquido manteniendo la posición actual.
     public func pause() {
         pollEngineTransitions()
         seq_engine_pause(enginePtr)
     }
 
-    /// Detiene la reproducción (con rampa corta o inmediata) y vuelve al punto de inicio (`trimStartFrame`).
-    /// Restaura el fade musical solo cuando el transporte ya llegó a silencio.
     public func stop(immediate: Bool = false) {
         pollEngineTransitions()
         seq_engine_stop(enginePtr, immediate)
@@ -696,9 +908,6 @@ public final class AudioEngine: @unchecked Sendable {
         seq_engine_restore_musical_fade_after_silence(enginePtr)
     }
 
-    /// Vuelve al punto de inicio de la canción (`trimStartFrame`).
-    /// Si `keepPlaying == false` (predeterminado), detiene suavemente en el inicio; si `true`, salta y continúa.
-    /// Restaura el fade musical solo después de que el transporte baja a silencio (para detener o para el salto).
     public func returnToStart(keepPlaying: Bool = false) {
         pollEngineTransitions()
         guard let startFrame = lock.withLock({ activeSong?.trimStartFrame }) else { return }
@@ -709,8 +918,6 @@ public final class AudioEngine: @unchecked Sendable {
         seq_engine_seek(enginePtr, startFrame)
     }
 
-    /// Salta a una posición exacta en muestras (restringida a `[trimStartFrame, trimEndFrame]`).
-    /// Opcionalmente espera a que el hilo lector rellene los buffers circulares del nuevo punto.
     @discardableResult
     public func seek(toFrame targetFrame: Int64, waitForPrefillTimeoutMs: UInt32 = 0) -> Bool {
         pollEngineTransitions()
@@ -723,7 +930,6 @@ public final class AudioEngine: @unchecked Sendable {
         return true
     }
 
-    /// Espera (en hilo no-RT) hasta que el deck activo termine de precargar desde disco.
     @discardableResult
     public func waitForActiveSongPrefill(timeoutMs: UInt32 = 2_000) -> Bool {
         pollEngineTransitions()
@@ -731,7 +937,6 @@ public final class AudioEngine: @unchecked Sendable {
         return seq_engine_wait_for_deck_prefill(enginePtr, deck, timeoutMs)
     }
 
-    /// Espera (en hilo no-RT) hasta que la canción siguiente precargada termine de llenar sus buffers.
     @discardableResult
     public func waitForPreloadedNextSongPrefill(timeoutMs: UInt32 = 2_000) -> Bool {
         pollEngineTransitions()
@@ -739,18 +944,17 @@ public final class AudioEngine: @unchecked Sendable {
         return seq_engine_wait_for_deck_prefill(enginePtr, deck, timeoutMs)
     }
 
-    /// Inicia un fade de salida suave para todas las pistas musicales mientras click y guía continúan (R3).
+    /// Inicia un fade de salida suave para todas las pistas musicales mientras click y guía continúan (salgan por donde salgan).
     public func triggerMusicalFadeOut(durationSeconds: TimeInterval? = nil) {
         let duration = max(0.01, durationSeconds ?? configuration.defaultMusicalFadeDurationSeconds)
         seq_engine_set_musical_fade(enginePtr, 0.0, duration)
     }
 
-    /// Restaura las pistas musicales a su nivel normal tras un fade de salida.
     public func restoreMusicalFade(durationSeconds: TimeInterval = 0.05) {
         seq_engine_set_musical_fade(enginePtr, 1.0, max(0.005, durationSeconds))
     }
 
-    // MARK: - Mezcla por pista en tiempo real (R4)
+    // MARK: - Mezcla por pista en tiempo real (fader, gain dB, M, S, categoría)
 
     public func activeTracks() -> [Track] {
         pollEngineTransitions()
@@ -766,6 +970,21 @@ public final class AudioEngine: @unchecked Sendable {
                 return
             }
             song.tracks[idx].volume = MixerGainBounds.clamp(volume)
+            activeSong = song
+            songsByDeck[deck] = song
+            syncTrackGainsLocked(song: song, deckIndex: deck)
+        }
+    }
+
+    public func setTrackGainDB(_ gainDB: Float, trackID: UUID) {
+        pollEngineTransitions()
+        lock.withLock {
+            guard var song = activeSong,
+                  let deck = activeDeckIndex,
+                  let idx = song.tracks.firstIndex(where: { $0.id == trackID }) else {
+                return
+            }
+            song.tracks[idx].gainDB = MixerGainBounds.clampGainDB(gainDB)
             activeSong = song
             songsByDeck[deck] = song
             syncTrackGainsLocked(song: song, deckIndex: deck)
@@ -802,7 +1021,8 @@ public final class AudioEngine: @unchecked Sendable {
         }
     }
 
-    public func setTrackBus(_ busID: BusID, trackID: UUID) {
+    /// Actualiza el tipo de instrumento en vivo (solo afecta `isCueSignal` para el fade; nunca cambia la salida asignada, A4).
+    public func setTrackCategory(_ category: TrackCategory, trackID: UUID) {
         pollEngineTransitions()
         lock.withLock {
             guard var song = activeSong,
@@ -810,18 +1030,15 @@ public final class AudioEngine: @unchecked Sendable {
                   let idx = song.tracks.firstIndex(where: { $0.id == trackID }) else {
                 return
             }
-            song.tracks[idx].busID = busID
+            song.tracks[idx].category = category
             activeSong = song
             songsByDeck[deck] = song
-            let isCue = Self.isCueSignal(song.tracks[idx])
-            seq_engine_set_track_bus(enginePtr, deck, UInt32(idx), busID.engineIndex, isCue)
+            seq_engine_set_track_cue_signal(enginePtr, deck, UInt32(idx), category.isCueSignal)
         }
     }
 
-    // MARK: - Tono de prueba por salida (R4)
+    // MARK: - Tono de prueba por salida
 
-    /// Envía un tono sinusoidal de bajo nivel a una única salida elegida (1-based).
-    /// Bloqueado automáticamente durante la reproducción (R4).
     public func startTestTone(
         channel: Int,
         frequencyHz: Float? = nil,
@@ -852,7 +1069,6 @@ public final class AudioEngine: @unchecked Sendable {
             )
         }
 
-        // Asegurar 48 kHz y callback activo para entregar el tono.
         _ = try backend.ensureSampleRate(LibraryAudioFormat.sampleRate)
         if !backend.isRunning {
             try backend.start(enginePointer: enginePtr)
@@ -879,14 +1095,12 @@ public final class AudioEngine: @unchecked Sendable {
         }
     }
 
-    /// Detiene suavemente el tono de prueba activo.
     public func stopTestTone() {
         seq_engine_stop_test_tone(enginePtr)
     }
 
     // MARK: - Modo en vivo y prevención de reposo (R3)
 
-    /// Activa o desactiva el modo en vivo; mientras esté activo, impide que la Mac entre en reposo (R3).
     public func setLiveMode(_ enabled: Bool) {
         lock.withLock {
             liveModeActive = enabled
@@ -896,7 +1110,6 @@ public final class AudioEngine: @unchecked Sendable {
 
     // MARK: - Estado, transiciones y diagnóstico (R3)
 
-    /// Procesa eventos de fin de canción, avance automático y errores de lectura publicados por el motor en C.
     public func pollEngineTransitions() {
         let cSnap = seq_engine_get_snapshot(enginePtr)
         let cDiag = seq_engine_get_diagnostics(enginePtr)
@@ -905,8 +1118,7 @@ public final class AudioEngine: @unchecked Sendable {
         var decksToUnload: [Int32] = []
 
         let handler: (@Sendable (AudioEngineEvent) -> Void)? = lock.withLock {
-            // 1) Procesar errores de lectura de disco publicados con atómicos por el hilo lector
-            //    ANTES de retirar decks en una transición, para conservar siempre el nombre de la pista.
+            // 1) Procesar errores de lectura de disco publicados con atómicos por el hilo lector.
             let masks: [UInt64] = [
                 cDiag.deck_read_error_track_mask.0,
                 cDiag.deck_read_error_track_mask.1
@@ -991,6 +1203,14 @@ public final class AudioEngine: @unchecked Sendable {
                     decksToUnload.append(oldDeck)
                 }
 
+                if let device = activeDevice {
+                    let val = validateActiveSongRoutingLocked(device: device)
+                    currentRoutingValidation = val
+                    if !val.isValid {
+                        eventsToEmit.append(.routingInvalidated(val))
+                    }
+                }
+
                 lastObservedAutoAdvancedCount = cSnap.auto_advanced_count
                 lastObservedSongFinishedCount = cSnap.song_finished_count
 
@@ -1002,8 +1222,6 @@ public final class AudioEngine: @unchecked Sendable {
                 let finishedID = activeSong?.id
                 lastObservedSongFinishedCount = cSnap.song_finished_count
 
-                // En modo `waitAtNext`: detener y dejar lista (detenida) la canción siguiente ya precargada,
-                // siempre verificando que su deck realmente esté cargado y no vacío.
                 if let nextDeck = preloadedDeckIndex,
                    let nextSong = preloadedNextSong,
                    seq_engine_set_active_deck(enginePtr, nextDeck) {
@@ -1017,6 +1235,13 @@ public final class AudioEngine: @unchecked Sendable {
                         songsByDeck.removeValue(forKey: oldDeck)
                         observedDeckReadErrorMask[oldDeck] = 0
                         decksToUnload.append(oldDeck)
+                    }
+                    if let device = activeDevice {
+                        let val = validateActiveSongRoutingLocked(device: device)
+                        currentRoutingValidation = val
+                        if !val.isValid {
+                            eventsToEmit.append(.routingInvalidated(val))
+                        }
                     }
                     if let finishedID {
                         eventsToEmit.append(.songFinished(songID: finishedID, nextSongID: nextSong.id, didAutoAdvance: false))
@@ -1063,7 +1288,6 @@ public final class AudioEngine: @unchecked Sendable {
         }
     }
 
-    /// Devuelve una fotografía sincronizada del estado actual del motor.
     public func snapshot() -> AudioEngineSnapshot {
         pollEngineTransitions()
         let cSnap = seq_engine_get_snapshot(enginePtr)
@@ -1103,7 +1327,6 @@ public final class AudioEngine: @unchecked Sendable {
         }
     }
 
-    /// Devuelve métricas de diagnóstico en vivo (incluyendo underruns y errores de lectura) para el panel de diagnóstico (R3).
     public func diagnostics() -> AudioDiagnosticsSnapshot {
         pollEngineTransitions()
         let cDiag = seq_engine_get_diagnostics(enginePtr)
@@ -1129,7 +1352,6 @@ public final class AudioEngine: @unchecked Sendable {
         }
     }
 
-    /// Reinicia contadores acumulados de diagnóstico (underruns, errores de lectura, máximos, callbacks).
     public func resetDiagnostics() {
         seq_engine_reset_diagnostics(enginePtr)
         lock.withLock {
@@ -1140,7 +1362,6 @@ public final class AudioEngine: @unchecked Sendable {
         }
     }
 
-    /// Devuelve la posición actual en muestras del reloj de cada pista del deck activo (útil para verificación A1).
     public func activeTrackTimelineFrames() -> [Int64] {
         pollEngineTransitions()
         return lock.withLock {
@@ -1205,7 +1426,6 @@ public final class AudioEngine: @unchecked Sendable {
             break
 
         case .deviceDisconnected(let uid, let name):
-            // R3: Detener inmediatamente y avisar; jamás pasar automáticamente a las bocinas de la Mac.
             let cSnap = seq_engine_get_snapshot(enginePtr)
             let wasPlaying = Self.swiftTransportState(cSnap.transport_state).isActivelyPlaying
             seq_engine_stop(enginePtr, true)
@@ -1223,7 +1443,6 @@ public final class AudioEngine: @unchecked Sendable {
             handler?(.deviceDisconnected(deviceUID: uid, deviceName: name, wasPlaying: wasPlaying, messageES: message))
 
         case .deviceReconnected(let device):
-            // R3: Al reconectar, NO reanudar sin orden explícita del operador.
             seq_engine_stop(enginePtr, true)
             let message = "Se reconectó la interfaz de audio «\(device.name)». La reproducción permanece detenida hasta que presiones Reproducir."
 
@@ -1231,16 +1450,12 @@ public final class AudioEngine: @unchecked Sendable {
                 activeDevice = device
                 deviceConnectionState = .reconnectedAwaitingOperator(device)
                 lastAlertMessageES = message
-                if let profile = currentProfile {
-                    let val = DefaultRoutingFactory.validate(profile: profile, availableChannels: device.outputChannelCount)
-                    currentRoutingValidation = val
-                    if !val.isValid {
-                        requiresRoutingReview = true
-                    }
-                    applyRoutingProfileToEngineLocked(profile)
-                    return (val, eventHandler)
+                let val = validateActiveSongRoutingLocked(device: device)
+                currentRoutingValidation = val
+                if !val.isValid {
+                    requiresRoutingReview = true
                 }
-                return (nil, eventHandler)
+                return (val, eventHandler)
             }
 
             handler?(.deviceReconnectedAwaitingOperator(device: device, messageES: message))
@@ -1250,7 +1465,6 @@ public final class AudioEngine: @unchecked Sendable {
 
         case .sampleRateChanged(_, let newSampleRate):
             guard abs(newSampleRate - LibraryAudioFormat.sampleRate) > 1.0 else { return }
-            // Nunca reproducir a una frecuencia distinta de 48 kHz.
             seq_engine_stop(enginePtr, true)
             backend.stop()
 
@@ -1277,18 +1491,17 @@ public final class AudioEngine: @unchecked Sendable {
             handler?(.sampleRateError(deviceName: name, actualSampleRate: newSampleRate, messageES: message))
 
         case .channelConfigurationChanged(let updatedDevice):
+            // A8: si cambian los canales del dispositivo activo (p. ej. 10 -> 2), nunca reenviar pistas
+            // ya cargadas a otra salida; validar las rutas activas para dejar en silencio y avisar las inexistentes.
             let (validation, handler): (RoutingValidationResult?, (@Sendable (AudioEngineEvent) -> Void)?) = lock.withLock {
                 activeDevice = updatedDevice
-                if let profile = currentProfile {
-                    let val = DefaultRoutingFactory.validate(profile: profile, availableChannels: updatedDevice.outputChannelCount)
-                    currentRoutingValidation = val
-                    if !val.isValid {
-                        requiresRoutingReview = true
-                        lastAlertMessageES = val.warningsES.joined(separator: " ")
-                    }
-                    return (val, eventHandler)
+                let val = validateActiveSongRoutingLocked(device: updatedDevice)
+                currentRoutingValidation = val
+                if !val.isValid {
+                    requiresRoutingReview = true
+                    lastAlertMessageES = val.warningsES.joined(separator: " ")
                 }
-                return (nil, eventHandler)
+                return (val, eventHandler)
             }
             if let validation, !validation.isValid {
                 handler?(.routingInvalidated(validation))
@@ -1313,6 +1526,7 @@ public final class AudioEngine: @unchecked Sendable {
 
     private func loadSongIntoDeckRaw(
         _ song: Song,
+        routes: [UUID: OutputChannelAssignment],
         deckIndex: Int32,
         audioURLResolver: (Track) -> URL,
         transitionMode: SongTransitionMode,
@@ -1349,14 +1563,18 @@ public final class AudioEngine: @unchecked Sendable {
         specs.reserveCapacity(song.tracks.count)
         for (idx, track) in song.tracks.enumerated() {
             let effectiveGain = Self.effectiveTrackGain(track: track, anySolo: anySolo)
+            let assignment = routes[track.id] ?? .unassigned
+            let cRoute = Self.cRouteComponents(assignment)
             specs.append(
                 SeqTrackLoadSpec(
                     file_path: cPaths[idx],
                     track_name: cNames[idx],
                     channel_count: UInt32(track.channelCount),
-                    bus_index: track.busID.engineIndex,
+                    route_mode: cRoute.mode,
+                    route_left_channel_zero_based: cRoute.left,
+                    route_right_channel_zero_based: cRoute.right,
                     target_gain: effectiveGain,
-                    is_cue_signal: Self.isCueSignal(track)
+                    is_cue_signal: track.category.isCueSignal
                 )
             )
         }
@@ -1400,6 +1618,97 @@ public final class AudioEngine: @unchecked Sendable {
         return DeckLoadRawResult(code: SEQ_ERR_OK.rawValue, failedTrackName: "", detail: "")
     }
 
+    private func resolveRoutesLocked(
+        for song: Song,
+        device: AudioOutputDeviceInfo?
+    ) -> [UUID: OutputChannelAssignment] {
+        guard let device else {
+            var fallback: [UUID: OutputChannelAssignment] = [:]
+            for track in song.tracks {
+                fallback[track.id] = DefaultRoutingFactory.defaultAssignment(for: track.category, outputChannelCount: 10)
+            }
+            return fallback
+        }
+
+        if let routingStore {
+            return routingStore.resolvedRoutes(for: song, device: device)
+        }
+
+        let explicitMap = inMemorySongRoutesByDeviceUID[device.uid]?[song.id]
+        let template = inMemoryTemplatesByDeviceUID[device.uid]
+        var result: [UUID: OutputChannelAssignment] = [:]
+        result.reserveCapacity(song.tracks.count)
+        for track in song.tracks {
+            if let explicit = explicitMap?[track.id] {
+                result[track.id] = explicit
+            } else if let fromTemplate = template?[track.category] {
+                result[track.id] = fromTemplate
+            } else {
+                result[track.id] = DefaultRoutingFactory.defaultAssignment(
+                    for: track.category,
+                    outputChannelCount: device.outputChannelCount
+                )
+            }
+        }
+        return result
+    }
+
+    private func applyAllLoadedDeckRoutesLocked(device: AudioOutputDeviceInfo) {
+        if let deck = activeDeckIndex, let song = activeSong {
+            let routes = resolveRoutesLocked(for: song, device: device)
+            applyDeckTrackRoutesLocked(song: song, deckIndex: deck, routes: routes)
+        }
+        if let preDeck = preloadedDeckIndex, let preSong = preloadedNextSong {
+            let routes = resolveRoutesLocked(for: preSong, device: device)
+            applyDeckTrackRoutesLocked(song: preSong, deckIndex: preDeck, routes: routes)
+        }
+    }
+
+    private func applyDeckTrackRoutesLocked(
+        song: Song,
+        deckIndex: Int32,
+        routes: [UUID: OutputChannelAssignment]
+    ) {
+        loadedRoutesByDeck[deckIndex] = routes
+        for (idx, track) in song.tracks.enumerated() {
+            let assignment = routes[track.id] ?? .unassigned
+            let cRoute = Self.cRouteComponents(assignment)
+            seq_engine_set_track_route(
+                enginePtr,
+                deckIndex,
+                UInt32(idx),
+                cRoute.mode,
+                cRoute.left,
+                cRoute.right
+            )
+            seq_engine_set_track_cue_signal(enginePtr, deckIndex, UInt32(idx), track.category.isCueSignal)
+        }
+    }
+
+    private func validateActiveSongRoutingLocked(device: AudioOutputDeviceInfo) -> RoutingValidationResult {
+        guard let song = activeSong else {
+            return RoutingValidationResult(deviceUID: device.uid, availableChannels: device.outputChannelCount)
+        }
+        let routes: [UUID: OutputChannelAssignment]
+        if let deck = activeDeckIndex, let loaded = loadedRoutesByDeck[deck], !loaded.isEmpty {
+            routes = loaded
+        } else {
+            routes = resolveRoutesLocked(for: song, device: device)
+        }
+        let trackVal = DefaultRoutingFactory.validateTrackRoutes(
+            tracks: song.tracks,
+            routes: routes,
+            deviceUID: device.uid,
+            availableChannels: device.outputChannelCount
+        )
+        return RoutingValidationResult(
+            deviceUID: device.uid,
+            availableChannels: device.outputChannelCount,
+            invalidRoutes: [],
+            invalidTracks: trackVal.invalidTracks
+        )
+    }
+
     private func resolveSongForDeckLocked(_ deckIndex: Int32) -> Song? {
         if let song = songsByDeck[deckIndex] {
             return song
@@ -1437,25 +1746,17 @@ public final class AudioEngine: @unchecked Sendable {
         }
     }
 
-    private func applyRoutingProfileToEngineLocked(_ profile: DeviceRoutingProfile) {
-        for busID in BusID.allCases {
-            let state = profile.state(for: busID)
-            seq_engine_set_bus_gain(enginePtr, busID.engineIndex, state.effectiveGain)
-            applyBusRouteToEngineLocked(state)
-        }
-    }
-
-    private func applyBusRouteToEngineLocked(_ state: BusMixState) {
-        switch state.outputAssignment {
+    private static func cRouteComponents(_ assignment: OutputChannelAssignment) -> (mode: SeqRouteMode, left: UInt8, right: UInt8) {
+        switch assignment {
         case .unassigned:
-            seq_engine_set_bus_route(enginePtr, state.busID.engineIndex, SEQ_ROUTE_UNASSIGNED, 255, 255)
+            return (SEQ_ROUTE_UNASSIGNED, 255, 255)
         case .mono(let channel):
             let zeroBased: UInt8 = (channel >= 1 && channel <= Int(SEQ_MAX_OUTPUT_CHANNELS)) ? UInt8(channel - 1) : 255
-            seq_engine_set_bus_route(enginePtr, state.busID.engineIndex, SEQ_ROUTE_MONO, zeroBased, 255)
+            return (SEQ_ROUTE_MONO, zeroBased, 255)
         case .stereo(let left, let right):
             let leftZero: UInt8 = (left >= 1 && left <= Int(SEQ_MAX_OUTPUT_CHANNELS)) ? UInt8(left - 1) : 255
             let rightZero: UInt8 = (right >= 1 && right <= Int(SEQ_MAX_OUTPUT_CHANNELS)) ? UInt8(right - 1) : 255
-            seq_engine_set_bus_route(enginePtr, state.busID.engineIndex, SEQ_ROUTE_STEREO, leftZero, rightZero)
+            return (SEQ_ROUTE_STEREO, leftZero, rightZero)
         }
     }
 
@@ -1466,11 +1767,7 @@ public final class AudioEngine: @unchecked Sendable {
         if anySolo && !track.isSolo {
             return 0.0
         }
-        return MixerGainBounds.clamp(track.volume)
-    }
-
-    private static func isCueSignal(_ track: Track) -> Bool {
-        track.category.isCueSignal || track.busID == .click || track.busID == .guide
+        return track.combinedLinearGain
     }
 
     private static func cTransitionMode(_ mode: SongTransitionMode) -> SeqTransitionMode {

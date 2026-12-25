@@ -2,9 +2,34 @@
 
 Aplicación nativa para reproducción en vivo de secuencias multipista en macOS, con núcleo multiplataforma (`SequenceCore`) preparado para macOS 14+ y iPadOS 17+, sin dependencias externas ni conexión a internet.
 
-## Estado actual: Entrega 4 (Aplicación macOS, pantalla en vivo y control remoto en red local)
+## Estado actual: Entrega 3B, Parte 1 (Salidas por pista y consola vertical por instrumento)
 
-Sobre el núcleo `Packages/SequenceCore` (Entregas 1, 2 y 4: **R1**, **R2**, **R3**, **R4** y **R6**), el repositorio incluye la aplicación SwiftUI nativa para macOS en `App/` implementando **R5** y el control remoto en red local (**R6** / **A7** / **A8**) conectado al motor de audio en tiempo real:
+Sobre el núcleo `Packages/SequenceCore` y la app macOS en `App/`, Secuencias reemplaza la mezcla por buses por una **consola vertical por instrumento** y **salidas asignables directamente en cada pista**, sin cortes de audio en vivo:
+
+- **Salidas por pista (`SeqAudioEngine.c`, `AudioEngine`, `RoutingStore`, `LiveMixerView`)**:
+  - Cada pista elige directamente cualquier salida mono, par estéreo adyacente o **«Sin salida»** del dispositivo activo (mostrando número y nombre real de Core Audio si existe, p. ej. `3`, `3–4 Aux`), sin límite de 6 destinos y permitiendo salidas compartidas.
+  - Los 6 buses dejan de intervenir en el sonido: toda la ganancia, el ruteo, el solo, el mute y el fade operan directamente por pista en el callback C11 (cero reservas, cero bloqueos, cero disco, cero Swift/ObjC). Click y Guía nunca bajan con el fade, salgan por donde salgan.
+  - Cambio de salida en vivo con rampa anti-chasquido; selección múltiple para asignar la misma salida a varias pistas a la vez; las canciones precargadas usan sus propias rutas y volúmenes desde la primera muestra incluso en paso continuo (`continueToNext`).
+  - Guardado atómico por canción y por dispositivo, con plantillas por interfaz (**«Usar estas salidas para canciones nuevas»**, con resolución de conflictos si un mismo tipo tiene salidas distintas) y sin tocar canciones existentes.
+  - Salidas inexistentes en la interfaz dejan esa pista en silencio con aviso claro (nunca la reenvían a otra salida). Corregir el tipo de instrumento nunca altera una salida ya asignada.
+- **Rutas predeterminadas seguras (`DefaultRoutingFactory`) y aviso de superposición**:
+  - 1 salida: todo en 1; 2 salidas: 1 Click/Guía, 2 música; 3 salidas: 1 Click/Guía, 2–3 música estéreo; 4–9 salidas: 1 Click, 2 Guía, 3–4 toda la música (nunca asigna automáticamente desde 5 en adelante); 10+ salidas: 1 Click, 2 Guía, 3–4 batería/percusión, 5–6 bajo/loops, 7–8 teclas/pads/guitarras, 9–10 voces/efectos/demás (nunca asigna por encima de 10).
+  - Aviso visible en la pantalla principal (también en Modo en vivo, sin tapar controles) cuando Click o Guía comparten salida con música, con botón **«Usar rutas recomendadas»** y vista previa de confirmación fuera del Modo en vivo.
+  - Panel **Salidas de audio y tono de prueba (`AudioRoutingSheet`)**: selección de interfaz, nota sobre salidas virtuales/digitales, tabla resumen `Salida → Pistas` de la canción actual y tono de prueba de bajo nivel (-20 dBFS).
+- **Consola vertical por instrumento (`LiveMixerView`, `ConsoleMeterStore`)**:
+  - Una sola consola a todo el ancho de la ventana (en 1440 pt caben 16 pistas y el maestro sin desplazamiento horizontal; desplazamiento horizontal si hay más).
+  - Cada canal vertical incluye, de arriba abajo: perilla **GAIN** (-12 a +12 dB, 0 dB por defecto), **fader vertical** (-∞ a +6 dB; hasta +18 dB combinados en el motor) con **medidor post-fader** al lado, escala `0 / -12 / -24 / -48` e indicador de saturación reiniciable al tocar, botones **M** y **S**, selector de salida en la propia pista y nombre del instrumento sobre color por tipo. Doble clic en perilla o fader vuelve a 0 dB.
+  - **Fader maestro vertical** al final de la fila: afecta todas las salidas, se guarda por dispositivo y vale 0 dB por defecto.
+  - Medidores post-fader publicados desde el callback con atómicos sin bloqueos y leídos a <= 30 fps en un almacén aislado (`ConsoleMeterStore`, sin redibujar toda la ventana y con costo mínimo si nadie lee).
+  - En **Modo en vivo** siguen disponibles faders de pista, fader maestro, **M** y **S**; **GAIN**, salida y tipo quedan bloqueados con explicación.
+- **Migración automática segura v1 → v2 (`WorkspaceMigrator`)**:
+  - Respalda los archivos originales en `migration-backups/v1-to-v2/` antes de modificar nada; si después de completar la migración aparece un archivo v1 nuevo, guarda otro respaldo con fecha y hora sin tocar los anteriores y migra desde el archivo actual.
+  - Trata `library.json` y `routing.json` por separado para conservar rutas v2, maestro y plantillas sin duplicar volúmenes de grupo; conserva intacto y avisa cualquier archivo dañado; rechaza sin abrir ni sobrescribir archivos con `schemaVersion` de una versión futura.
+  - Si alguna carpeta de `Songs/` no está en el catálogo al abrir, no se borra: se mueve a `recovered-audio/<fecha>/` dentro de los datos de la app y se muestra un aviso claro.
+  - Cada pista hereda la salida de su grupo anterior en cada dispositivo guardado (que también queda como plantilla del dispositivo) y suma el volumen/mute del grupo del último dispositivo seleccionado (compensando con GAIN si supera +6 dB) para que suene igual tras migrar, avisando si otro dispositivo tenía mezcla distinta.
+- **Control remoto (`LocalRemoteServer`, `RemoteControlRouter`, `RemoteWebClientHTML`)**:
+  - Límite por dirección elevado a **8 de las 16 conexiones globales** (`maxConnectionsPerRemoteAddress = 8`), y la página web limita a **3** las peticiones simultáneas de volumen dejando siempre cupo para reproducir, pausar y estado.
+  - En transición hacia el control por pista remoto, la página oculta los controles de volumen por bus y `setBusVolume` responde `410 Gone` indicando que ya no está disponible.
 
 ### Aplicación macOS (`App/` — R5 e integración R1–R4)
 - **Pantalla en vivo de alto contraste (`MainLiveView`)**:
@@ -19,12 +44,12 @@ Sobre el núcleo `Packages/SequenceCore` (Entregas 1, 2 y 4: **R1**, **R2**, **R
     - Mientras hay música sonando (o en transición a pausa/detención), se rechazan con aviso en español las ediciones que cortarían o desligarían la canción actual (quitar el elemento actual, crear/duplicar/borrar el setlist activo, cambiar de setlist, borrar de biblioteca la canción que suena, cambiar inicio/final de la canción actual o cambiar a otra interfaz de audio). Las ediciones que no afectan la canción actual (como agregar, reordenar o quitar otras canciones) siguen permitidas y actualizan la canción siguiente precargada.
     - Con un setlist vacío o sin canción actual, Reproducir (botón, menú y barra espaciadora) nunca dispara una canción anterior del motor.
     - Si hay música sonando o el Modo en vivo está activo, cerrar la ventana o salir (`Cmd+Q`) pide confirmación en español con **«Cancelar»** como opción por defecto, sin bloquear el apagado ni el cierre de sesión del sistema.
-  - **Mezclador integrado (`LiveMixerView`)**: pestañas de **Buses (6)** (volumen continuo en tiempo real al arrastrar con persistencia en disco separada y guardado garantizado al cerrar, mute, dB, salida asignada y aviso si falta un canal) y **Pistas** (volumen continuo protegido contra saltos por polling, mute, solo, categoría, bus e indicador de pista de dirección o error de lectura).
+  - **Mezclador integrado (`LiveMixerView`)**: consola vertical a todo el ancho por pista (perilla GAIN -12..+12 dB, fader vertical -∞..+6 dB con envío continuo <= 50 ms y guardado aparte, medidor post-fader aislado <= 30 fps con indicador de saturación, M, S, selector directo de salida con asignación múltiple y tipo de instrumento sobre color) más fader maestro vertical por dispositivo.
 - **Gestión completa de Biblioteca, Setlists, Salidas y Diagnóstico**:
   - Importación por carpeta (individual o por lotes, A6) fuera del hilo principal con barra de progreso y reporte claro de archivos incompatibles o dañados sin afectar a las demás canciones.
   - Edición de metadatos de canción (título, tempo, compás, tono, inicio y final) y corrección de categorías/buses de pista.
   - Gestión completa de setlists: crear, renombrar, duplicar, reordenar, borrar **con confirmación explícita**, cambiar modo de transición (*Esperar en la siguiente* / *Continuar con la siguiente*) y recuperación automática del último setlist siempre detenido (R2 / A5).
-  - Panel **Salidas de audio y ruteo de buses (`AudioRoutingSheet`)**: permite elegir cualquier interfaz reconocida por macOS y cualquier canal expuesto (sin asumir que todos son analógicos, compatible con interfaces multicanal como Behringer UMC1820 con 10 salidas de línea + canales digitales/ADAT), muestra avisos de revisión/salidas inexistentes y ofrece **Tono de prueba de bajo nivel (-20 dBFS)** por salida, bloqueado durante la reproducción.
+  - Panel **Salidas de audio y tono de prueba (`AudioRoutingSheet`)**: permite elegir cualquier interfaz reconocida por macOS, muestra el aviso sobre salidas virtuales/digitales, presenta la tabla resumen `Salida → Pistas` de la canción actual y ofrece **Tono de prueba de bajo nivel (-20 dBFS)** por salida, bloqueado durante la reproducción.
   - Panel **Diagnóstico (`DiagnosticsSheet`)**: muestra underruns, muestras perdidas, llenado mínimo de buffer, duración de callbacks (µs), reloj de 48 kHz, estado de conexión de interfaz, prevención de reposo y errores de lectura de disco por pista.
 - **Seguridad de hilos y eventos del motor**:
   - Todas las operaciones potencialmente bloqueantes (`loadSong`, `preloadNextSong`, `activatePreloadedNextSong`, `play`, `seek`, selección de interfaz) se ejecutan en una cola serie dedicada (`AudioEngineController`) fuera del hilo principal.
@@ -155,6 +180,16 @@ La aplicación está compilada de forma nativa para **Apple Silicon (`arm64`)** 
 4. **En el culto**: activa **MODO EN VIVO** antes de comenzar para bloquear cualquier edición accidental e impedir que la MacBook entre en reposo.
 
 > Los datos locales (biblioteca convertida a 48 kHz, setlists, ruteo por interfaz y caché de formas de onda) se guardan automáticamente en `~/Library/Application Support/Secuencias`.
+
+### Compatibilidad entre versiones y cómo volver a una versión anterior con el respaldo
+
+- **Las versiones anteriores (v1) no abren los datos nuevos (v2)**: tras actualizar a la consola por pista, `library.json` y `routing.json` se migran al formato v2. No abras una versión anterior de Secuencias sobre la misma carpeta de datos migrada; además, si alguna vez intentas abrir datos de una versión futura más reciente, Secuencias avisará y no los abrirá ni los sobrescribirá.
+- **Cómo volver a una versión anterior usando el respaldo automático**:
+  1. Cierra **Secuencias** por completo.
+  2. Abre en Finder la carpeta `~/Library/Application Support/Secuencias`.
+  3. Copia tu carpeta completa a un lugar seguro antes de hacer cambios (por precaución).
+  4. Entra en `~/Library/Application Support/Secuencias/migration-backups/v1-to-v2/` y copia `library.json` y `routing.json` (los originales v1) de vuelta a `~/Library/Application Support/Secuencias/`, reemplazando las versiones v2.
+  5. Abre la versión anterior de Secuencias. *(Nota: las canciones que hayas importado después de la migración a v2 no figurarán en el `library.json` respaldado, pero sus archivos de audio seguirán en `Songs/` o en `recovered-audio/` sin borrarse).*
 
 ## Pendiente para entregas posteriores
 

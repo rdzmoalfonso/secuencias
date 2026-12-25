@@ -43,13 +43,22 @@ public enum TimeFormatting {
         return String(format: "%02d:%02d.%d", minutes, secs, tenths)
     }
 
-    /// Formatea una ganancia lineal (`0.0...1.5`) en decibelios legibles.
+    /// Formatea una ganancia lineal (`0.0...+6 dB`) en decibelios legibles.
     public static func decibels(forLinearGain gain: Float) -> String {
         let g = MixerGainBounds.clamp(gain)
         if g <= 0.0005 {
             return "-∞ dB"
         }
         let db = 20.0 * log10(Double(g))
+        if abs(db) < 0.05 {
+            return "0.0 dB"
+        }
+        return String(format: "%+.1f dB", db)
+    }
+
+    /// Formatea un valor en decibelios (p. ej. perilla GAIN de -12 a +12 dB).
+    public static func decibels(fromDB db: Float) -> String {
+        guard db.isFinite else { return "-∞ dB" }
         if abs(db) < 0.05 {
             return "0.0 dB"
         }

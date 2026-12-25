@@ -20,6 +20,7 @@ public enum SequenceCoreError: Error, LocalizedError, Equatable, Sendable {
     case invalidMetadata(String)
     case invalidTrimRange(startFrame: Int64, endFrame: Int64, durationFrames: Int64)
     case persistenceFailed(String)
+    case unsupportedFutureSchemaVersion(fileName: String, foundVersion: Int, maxSupportedVersion: Int)
     case audioDeviceNotFound(String)
     case audioDeviceDisconnected(deviceName: String)
     case sampleRateMismatch(deviceName: String, actualSampleRate: Double, requiredSampleRate: Double)
@@ -68,6 +69,8 @@ public enum SequenceCoreError: Error, LocalizedError, Equatable, Sendable {
             return "Rango de inicio y final inválido (\(startFrame) a \(endFrame) muestras; duración total: \(durationFrames) muestras)."
         case .persistenceFailed(let detail):
             return "No se pudieron guardar o leer los datos locales: \(detail)."
+        case .unsupportedFutureSchemaVersion(let fileName, let foundVersion, let maxSupportedVersion):
+            return "El archivo «\(fileName)» fue creado con una versión más reciente de Secuencias (formato v\(foundVersion); esta versión solo admite hasta v\(maxSupportedVersion)). No se abrió ni se modificó para proteger tus datos. Actualiza Secuencias antes de abrir esta carpeta."
         case .audioDeviceNotFound(let identifier):
             return "No se encontró la interfaz de audio «\(identifier)»."
         case .audioDeviceDisconnected(let deviceName):
