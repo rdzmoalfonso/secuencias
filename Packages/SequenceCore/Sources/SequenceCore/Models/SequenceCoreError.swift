@@ -24,6 +24,7 @@ public enum SequenceCoreError: Error, LocalizedError, Equatable, Sendable {
     case audioDeviceNotFound(String)
     case audioDeviceDisconnected(deviceName: String)
     case sampleRateMismatch(deviceName: String, actualSampleRate: Double, requiredSampleRate: Double)
+    case sampleRateSwitchRequired(deviceName: String, currentSampleRate: Double, targetSampleRate: Double)
     case invalidOutputChannel(channel: Int, availableChannels: Int)
     case testToneUnavailableDuringPlayback
     case audioBackendFailed(String)
@@ -79,6 +80,10 @@ public enum SequenceCoreError: Error, LocalizedError, Equatable, Sendable {
             let actualStr = String(format: "%.0f", actual)
             let requiredStr = String(format: "%.0f", required)
             return "La interfaz «\(deviceName)» está configurada a \(actualStr) Hz y no se pudo cambiar a \(requiredStr) Hz. No se iniciará la reproducción para evitar reproducir a otra velocidad o tono."
+        case .sampleRateSwitchRequired(let deviceName, let current, let target):
+            let currentStr = String(format: "%.1f kHz", current / 1_000.0)
+            let targetStr = String(format: "%.0f kHz", target / 1_000.0)
+            return "La interfaz «\(deviceName)» está en \(currentStr) pero admite \(targetStr). Pulsa «Cambiar a 48 kHz» para cambiarla (esto afecta a otras apps que usan este dispositivo)."
         case .invalidOutputChannel(let channel, let available):
             return "La salida \(channel) no existe en la interfaz actual (salidas disponibles: 1 a \(available))."
         case .testToneUnavailableDuringPlayback:

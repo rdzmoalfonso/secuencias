@@ -56,11 +56,34 @@ public struct DiagnosticsSheet: View {
                     accent: diag.diskReadErrorCount == 0 ? LiveTheme.accentPlay : LiveTheme.accentDanger
                 )
 
+                let srDisplay: (value: String, subtitle: String, accent: Color) = {
+                    let isBT = snap.activeDevice?.isBluetooth == true
+                    switch diag.outputSampleRateMode {
+                    case .native48kHz:
+                        return (
+                            TimeFormatting.sampleRate(diag.sampleRate),
+                            "Nativo a 48 kHz (sin conversión)",
+                            LiveTheme.accentPlay
+                        )
+                    case .awaitingSwitchTo48kHz(let rate):
+                        return (
+                            TimeFormatting.sampleRate(rate),
+                            "Admite 48 kHz (requiere «Cambiar a 48 kHz»)",
+                            LiveTheme.accentWarning
+                        )
+                    case .convertingForRehearsal(let rate):
+                        return (
+                            "48 → \(TimeFormatting.sampleRate(rate))",
+                            isBT ? "Convirtiendo (ensayo • Bluetooth con retraso)" : "Convirtiendo en C (solo para ensayo)",
+                            isBT ? LiveTheme.accentWarning : LiveTheme.accentCue
+                        )
+                    }
+                }()
                 metricCard(
                     title: "FRECUENCIA DE RELOJ",
-                    value: TimeFormatting.sampleRate(diag.sampleRate),
-                    subtitle: abs(diag.sampleRate - LibraryAudioFormat.sampleRate) <= 1.0 ? "Sincronizado a 48 kHz" : "Incompatible (requiere 48 kHz)",
-                    accent: abs(diag.sampleRate - LibraryAudioFormat.sampleRate) <= 1.0 ? LiveTheme.accentPlay : LiveTheme.accentDanger
+                    value: srDisplay.value,
+                    subtitle: srDisplay.subtitle,
+                    accent: srDisplay.accent
                 )
 
                 metricCard(

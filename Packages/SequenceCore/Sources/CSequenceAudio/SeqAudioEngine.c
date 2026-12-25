@@ -17,10 +17,31 @@
 #include <pthread/qos.h>
 #endif
 
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#define SEQ_HAS_NEON 1
+#else
+#define SEQ_HAS_NEON 0
+#endif
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
 #define SEQ_BANK_COUNT 2
 #define SEQ_RENDER_SUBBLOCK_FRAMES 256
 #define SEQ_DEFAULT_DISK_CHUNK_FRAMES 16384
 #define SEQ_TWO_PI 6.28318530717958647692
+
+// Single post-mix polyphase Kaiser-windowed sinc resampler (100% RT-safe, pre-allocated)
+#define SEQ_RESAMPLER_TAPS 128u
+#define SEQ_RESAMPLER_HALF 64u
+#define SEQ_RESAMPLER_CHUNK_IN 256u
+#define SEQ_RESAMPLER_HIST_STRIDE 448u
+#define SEQ_RESAMPLER_MAX_PHASES 512u
+#define SEQ_RESAMPLER_KAISER_BETA 10.0
+#define SEQ_MIN_OUTPUT_SAMPLE_RATE 8000u
+#define SEQ_MAX_OUTPUT_SAMPLE_RATE 384000u
 
 typedef enum {
     SEQ_DECK_EMPTY = 0,
@@ -170,6 +191,27 @@ typedef struct {
     SeqTrackSlot tracks[SEQ_MAX_TRACKS];
 } SeqDeck;
 
+typedef struct {
+    // Configured on control thread under quiescence before audio starts
+    uint32_t output_sample_rate;
+    bool active;
+    uint64_t ratio_p; // reduced numerator: 48000 / gcd(48000, output_rate)
+    uint64_t ratio_q; // reduced denominator: output_rate / gcd(48000, output_rate)
+    uint32_t num_phases;
+    bool use_exact_phases;
+
+    // Pre-allocated once in seq_engine_create (zero RT allocations)
+    float *coeffs;  // (SEQ_RESAMPLER_MAX_PHASES + 1) * SEQ_RESAMPLER_TAPS floats (16-byte aligned)
+    float *history; // SEQ_MAX_OUTPUT_CHANNELS * SEQ_RESAMPLER_HIST_STRIDE floats (16-byte aligned)
+
+    // RT-thread-only streaming state
+    uint32_t read_idx;
+    uint32_t write_idx;
+    uint64_t frac_num; // exact rational phase in [0, ratio_q - 1]
+    uint32_t drain_zeros_remaining;
+    uint32_t non_zero_countdown[SEQ_MAX_OUTPUT_CHANNELS];
+} SeqResampler;
+
 struct SeqEngine {
     uint32_t ring_buffer_frames;
     uint32_t ring_buffer_mask;
@@ -238,6 +280,11 @@ struct SeqEngine {
     // Render epoch counter (odd = inside callback, even = outside) for safe teardown
     atomic_uint_fast64_t render_epoch;
     atomic_uint_fast32_t quiescence_timeout_ms;
+
+    // Single post-mix sample rate converter (bypassed completely at 48000 Hz)
+    SeqResampler resampler;
+    atomic_uint_fast32_t configured_output_sample_rate;
+    atomic_bool resampler_flush_requested;
 
     // Disk reader thread synchronization (NEVER touched by RT audio thread!)
     pthread_t disk_thread;
@@ -840,7 +887,8 @@ static inline void seq_rt_render_test_tone(
     const SeqChannelBuffer *output_channels,
     uint32_t output_channel_count,
     uint32_t start_offset,
-    uint32_t frame_count
+    uint32_t frame_count,
+    uint64_t *io_touched_mask
 ) {
     bool enabled = atomic_load_explicit(&engine->test_tone_enabled, memory_order_acquire);
     if (!enabled && engine->test_tone_gain <= 0.0f) {
@@ -870,6 +918,9 @@ static inline void seq_rt_render_test_tone(
     float gain = engine->test_tone_gain;
 
     bool valid_channel = (channel < output_channel_count && output_channels[channel].data != NULL && output_channels[channel].stride > 0);
+    if (valid_channel && io_touched_mask) {
+        *io_touched_mask |= (1ULL << channel);
+    }
     float *dst = valid_channel ? (output_channels[channel].data + ((size_t)start_offset * output_channels[channel].stride)) : NULL;
     uint32_t stride = valid_channel ? output_channels[channel].stride : 0;
 
@@ -1137,7 +1188,8 @@ static inline void seq_rt_mix_slice(
     uint32_t slice_frames,
     bool transport_ramping_down,
     bool *out_had_underrun,
-    uint32_t *out_underrun_frames
+    uint32_t *out_underrun_frames,
+    uint64_t *io_touched_mask
 ) {
     if (slice_frames == 0) return;
 
@@ -1406,59 +1458,178 @@ static inline void seq_rt_mix_slice(
         }
     }
 
+    if (io_touched_mask) {
+        *io_touched_mask |= touched_channel_mask;
+    }
+
     // Step 5: Advance single shared sample clock for all tracks simultaneously.
     atomic_store_explicit(&deck->current_frame, cur_frame + (int64_t)aligned_frames, memory_order_release);
 }
 
 // ============================================================================
-// Public Real-Time Render Callback (SINGLE CALLBACK, SINGLE SAMPLE CLOCK)
-// Zero allocations, zero locks, zero disk I/O, zero logs, zero ObjC/Swift/ARC.
+// Single Post-Mix Polyphase Kaiser-Windowed Sinc Sample Rate Converter (Pure C)
 // ============================================================================
 
-void seq_engine_render(
-    SeqEngine *engine,
-    const SeqChannelBuffer *output_channels,
-    uint32_t output_channel_count,
-    uint32_t frame_count
-) {
-    if (!engine || !output_channels || frame_count == 0) {
+static uint64_t seq_gcd_u64(uint64_t a, uint64_t b) {
+    while (b != 0) {
+        uint64_t t = a % b;
+        a = b;
+        b = t;
+    }
+    return a > 0 ? a : 1;
+}
+
+static double seq_bessel_i0(double x) {
+    double sum = 1.0;
+    double term = 1.0;
+    double half_x = 0.5 * x;
+    for (int k = 1; k <= 40; k++) {
+        term *= (half_x / (double)k);
+        double term_sq = term * term;
+        sum += term_sq;
+        if (term_sq < sum * 1e-16) {
+            break;
+        }
+    }
+    return sum;
+}
+
+static void seq_resampler_reset_state(SeqResampler *rs) {
+    if (!rs) return;
+    if (rs->history) {
+        memset(rs->history, 0, (size_t)SEQ_MAX_OUTPUT_CHANNELS * (size_t)SEQ_RESAMPLER_HIST_STRIDE * sizeof(float));
+    }
+    rs->read_idx = 0;
+    rs->write_idx = SEQ_RESAMPLER_HALF - 1u;
+    rs->frac_num = 0;
+    rs->drain_zeros_remaining = 0;
+    memset(rs->non_zero_countdown, 0, sizeof(rs->non_zero_countdown));
+}
+
+static void seq_resampler_build_coeffs(SeqResampler *rs, uint32_t output_rate_hz) {
+    rs->output_sample_rate = output_rate_hz;
+    if (output_rate_hz == (uint32_t)SEQ_SAMPLE_RATE || !rs->coeffs || !rs->history) {
+        rs->active = false;
+        rs->ratio_p = 1;
+        rs->ratio_q = 1;
+        rs->num_phases = 1;
+        rs->use_exact_phases = true;
+        seq_resampler_reset_state(rs);
         return;
     }
 
-    if (output_channel_count > SEQ_MAX_OUTPUT_CHANNELS) {
-        output_channel_count = SEQ_MAX_OUTPUT_CHANNELS;
+    uint64_t g = seq_gcd_u64((uint64_t)SEQ_SAMPLE_RATE, (uint64_t)output_rate_hz);
+    rs->ratio_p = (uint64_t)SEQ_SAMPLE_RATE / g;
+    rs->ratio_q = (uint64_t)output_rate_hz / g;
+    rs->use_exact_phases = (rs->ratio_q <= (uint64_t)SEQ_RESAMPLER_MAX_PHASES);
+    uint32_t num_phases = rs->use_exact_phases ? (uint32_t)rs->ratio_q : SEQ_RESAMPLER_MAX_PHASES;
+    rs->num_phases = num_phases;
+
+    // Anti-aliasing low-pass cutoff (cycles per 48 kHz input sample).
+    // For 128-tap Kaiser (beta=10.0), half transition width is ~0.0252 (~1210 Hz),
+    // giving ~100 dB stopband attenuation starting right below output Nyquist (22.05 kHz at 44.1 kHz).
+    double fc;
+    if (output_rate_hz < (uint32_t)SEQ_SAMPLE_RATE) {
+        double f_nyq = 0.5 * ((double)output_rate_hz / (double)SEQ_SAMPLE_RATE);
+        fc = f_nyq - 0.0265;
+        if (fc < f_nyq * 0.5) {
+            fc = f_nyq * 0.5;
+        }
+    } else {
+        fc = 0.5 - 0.0265;
     }
 
-    // seq_cst protocol with seq_wait_for_render_quiescence (prevents arm64 store-load reordering).
-    atomic_fetch_add_explicit(&engine->render_epoch, 1u, memory_order_seq_cst);
+    double inv_i0_beta = 1.0 / seq_bessel_i0(SEQ_RESAMPLER_KAISER_BETA);
+    uint32_t phases_to_build = rs->use_exact_phases ? num_phases : (num_phases + 1u);
+    double tmp[SEQ_RESAMPLER_TAPS];
 
-#ifdef __APPLE__
-    uint64_t t_start = mach_absolute_time();
+    for (uint32_t p = 0; p < phases_to_build; p++) {
+        double mu = (double)p / (double)num_phases;
+        double sum = 0.0;
+        for (uint32_t k = 0; k < SEQ_RESAMPLER_TAPS; k++) {
+            double tau = (double)k - (double)(SEQ_RESAMPLER_HALF - 1u) - mu;
+            double u = tau / (double)SEQ_RESAMPLER_HALF;
+            double w;
+            if (fabs(u) >= 1.0) {
+                w = 0.0;
+            } else {
+                w = seq_bessel_i0(SEQ_RESAMPLER_KAISER_BETA * sqrt(1.0 - u * u)) * inv_i0_beta;
+            }
+            double x = 2.0 * fc * tau;
+            double s = (fabs(x) < 1e-12) ? 1.0 : (sin(M_PI * x) / (M_PI * x));
+            double val = 2.0 * fc * s * w;
+            tmp[k] = val;
+            sum += val;
+        }
+        double inv_sum = (fabs(sum) > 1e-12) ? (1.0 / sum) : 1.0;
+        float *dst = rs->coeffs + ((size_t)p * (size_t)SEQ_RESAMPLER_TAPS);
+        for (uint32_t k = 0; k < SEQ_RESAMPLER_TAPS; k++) {
+            dst[k] = (float)(tmp[k] * inv_sum);
+        }
+    }
+
+    rs->active = true;
+    seq_resampler_reset_state(rs);
+}
+
+static inline float seq_resampler_dot128(const float * restrict x, const float * restrict h) {
+#if SEQ_HAS_NEON
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    float32x4_t acc2 = vdupq_n_f32(0.0f);
+    float32x4_t acc3 = vdupq_n_f32(0.0f);
+    for (uint32_t k = 0; k < SEQ_RESAMPLER_TAPS; k += 16u) {
+        acc0 = vfmaq_f32(acc0, vld1q_f32(x + k),       vld1q_f32(h + k));
+        acc1 = vfmaq_f32(acc1, vld1q_f32(x + k + 4u),  vld1q_f32(h + k + 4u));
+        acc2 = vfmaq_f32(acc2, vld1q_f32(x + k + 8u),  vld1q_f32(h + k + 8u));
+        acc3 = vfmaq_f32(acc3, vld1q_f32(x + k + 12u), vld1q_f32(h + k + 12u));
+    }
+    float32x4_t sum = vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3));
+    return vaddvq_f32(sum);
+#else
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (uint32_t k = 0; k < SEQ_RESAMPLER_TAPS; k += 4u) {
+        s0 += x[k]      * h[k];
+        s1 += x[k + 1u] * h[k + 1u];
+        s2 += x[k + 2u] * h[k + 2u];
+        s3 += x[k + 3u] * h[k + 3u];
+    }
+    return (s0 + s1) + (s2 + s3);
 #endif
+}
+
+static inline float seq_resampler_dot128_interp(
+    const float * restrict x,
+    const float * restrict h0,
+    const float * restrict h1,
+    float alpha
+) {
+    float v0 = seq_resampler_dot128(x, h0);
+    float v1 = seq_resampler_dot128(x, h1);
+    return v0 + (v1 - v0) * alpha;
+}
+
+// ============================================================================
+// Core 48 kHz Real-Time Mixer (called directly at 48 kHz or by the resampler)
+// ============================================================================
+
+static uint32_t seq_rt_render_48k(
+    SeqEngine *engine,
+    const SeqChannelBuffer *output_channels,
+    uint32_t output_channel_count,
+    uint32_t frame_count,
+    bool stop_at_silent_boundary,
+    bool *io_had_underrun,
+    uint32_t *io_underrun_frames,
+    uint64_t *io_touched_mask,
+    bool *out_boundary_hit
+) {
+    if (out_boundary_hit) {
+        *out_boundary_hit = false;
+    }
 
     // Always start with clean silence on every discrete output channel.
     seq_rt_zero_output(output_channels, output_channel_count, 0, frame_count);
-
-    // Handle immediate stop (e.g., audio interface disconnect).
-    if (atomic_exchange_explicit(&engine->immediate_stop_flag, false, memory_order_acq_rel)) {
-        engine->transport_gain = 0.0f;
-        engine->gains_need_snap = true;
-        atomic_store_explicit(&engine->actual_transport, SEQ_TRANSPORT_STOPPED, memory_order_release);
-        atomic_store_explicit(&engine->desired_transport, SEQ_TRANSPORT_STOPPED, memory_order_release);
-        atomic_store_explicit(&engine->test_tone_enabled, false, memory_order_release);
-        engine->test_tone_gain = 0.0f;
-        seq_rt_apply_deferred_fade_restore(engine);
-    }
-
-    // Handle atomic musical fade snap (e.g., when loading/switching active song).
-    if (atomic_exchange_explicit(&engine->musical_fade_snap_flag, false, memory_order_acq_rel)) {
-        float target = seq_atomic_load_float(&engine->musical_fade_target_bits);
-        engine->musical_fade_current = target;
-        seq_atomic_store_float(&engine->musical_fade_current_bits, target);
-    }
-
-    bool callback_had_underrun = false;
-    uint32_t callback_underrun_frames = 0;
 
     uint32_t rendered = 0;
     while (rendered < frame_count) {
@@ -1518,7 +1689,7 @@ void seq_engine_render(
                 }
             } else {
                 // Remain stopped/paused; render test tone if enabled.
-                seq_rt_render_test_tone(engine, output_channels, output_channel_count, rendered, chunk);
+                seq_rt_render_test_tone(engine, output_channels, output_channel_count, rendered, chunk, io_touched_mask);
                 rendered += chunk;
                 continue;
             }
@@ -1579,6 +1750,10 @@ void seq_engine_render(
                 if (seq_rt_try_claim_ready_bank(deck, req_gen)) {
                     // Restore musical fade only after transport reached silence for the jump.
                     seq_rt_apply_deferred_fade_restore(engine);
+                    if (stop_at_silent_boundary) {
+                        if (out_boundary_hit) *out_boundary_hit = true;
+                        break;
+                    }
                     // Switched cleanly to the new seek bank; loop immediately to ramp back in!
                     continue;
                 } else {
@@ -1607,6 +1782,10 @@ void seq_engine_render(
             if (tmode == SEQ_TRANSITION_CONTINUE_TO_NEXT
                 && desired == SEQ_TRANSPORT_PLAYING
                 && seq_rt_try_auto_advance(engine, active_idx)) {
+                if (stop_at_silent_boundary) {
+                    if (out_boundary_hit) *out_boundary_hit = true;
+                    break;
+                }
                 // Seamlessly switched to preloaded next song on exact sample boundary!
                 continue;
             } else {
@@ -1644,8 +1823,9 @@ void seq_engine_render(
             rendered,
             slice,
             ramp_down,
-            &callback_had_underrun,
-            &callback_underrun_frames
+            io_had_underrun,
+            io_underrun_frames,
+            io_touched_mask
         );
 
         rendered += slice;
@@ -1663,9 +1843,249 @@ void seq_engine_render(
             } else if (seek_pending) {
                 if (seq_rt_try_claim_ready_bank(deck, req_gen)) {
                     seq_rt_apply_deferred_fade_restore(engine);
+                    if (stop_at_silent_boundary) {
+                        if (out_boundary_hit) *out_boundary_hit = true;
+                        break;
+                    }
                 }
             }
         }
+    }
+
+    return rendered;
+}
+
+static void seq_rt_render_resampled(
+    SeqEngine *engine,
+    const SeqChannelBuffer *output_channels,
+    uint32_t output_channel_count,
+    uint32_t frame_count,
+    bool *io_had_underrun,
+    uint32_t *io_underrun_frames
+) {
+    SeqResampler *rs = &engine->resampler;
+    const uint64_t P = rs->ratio_p;
+    const uint64_t Q = rs->ratio_q;
+
+    if (atomic_exchange_explicit(&engine->resampler_flush_requested, false, memory_order_acq_rel)) {
+        seq_resampler_reset_state(rs);
+    }
+
+    SeqChannelBuffer staging[SEQ_MAX_OUTPUT_CHANNELS];
+    uint32_t out_pos = 0;
+
+    while (out_pos < frame_count) {
+        // Fill 48 kHz history buffer until we have at least SEQ_RESAMPLER_TAPS samples available.
+        while ((rs->write_idx - rs->read_idx) < SEQ_RESAMPLER_TAPS) {
+            uint32_t avail = rs->write_idx - rs->read_idx;
+            if (rs->write_idx + SEQ_RESAMPLER_CHUNK_IN > SEQ_RESAMPLER_HIST_STRIDE) {
+                if (avail > 0 && rs->read_idx > 0) {
+                    for (uint32_t c = 0; c < output_channel_count; c++) {
+                        float *ch_buf = rs->history + ((size_t)c * (size_t)SEQ_RESAMPLER_HIST_STRIDE);
+                        memmove(ch_buf, ch_buf + rs->read_idx, (size_t)avail * sizeof(float));
+                    }
+                }
+                rs->read_idx = 0;
+                rs->write_idx = avail;
+            }
+
+            uint32_t space = SEQ_RESAMPLER_HIST_STRIDE - rs->write_idx;
+            uint32_t remaining_out = frame_count - out_pos;
+            uint64_t needed_in_u64 = (((uint64_t)remaining_out * P + rs->frac_num) / Q) + (uint64_t)SEQ_RESAMPLER_TAPS;
+            uint32_t needed_in = (needed_in_u64 > (uint64_t)SEQ_RESAMPLER_HIST_STRIDE)
+                ? SEQ_RESAMPLER_HIST_STRIDE
+                : (uint32_t)needed_in_u64;
+            uint32_t min_pull = SEQ_RESAMPLER_TAPS - avail;
+            uint32_t to_pull = (needed_in > avail) ? (needed_in - avail) : min_pull;
+            if (to_pull < min_pull) to_pull = min_pull;
+            if (to_pull > SEQ_RESAMPLER_CHUNK_IN) to_pull = SEQ_RESAMPLER_CHUNK_IN;
+            if (to_pull > space) to_pull = space;
+
+            if (rs->drain_zeros_remaining > 0) {
+                uint32_t z = (to_pull < rs->drain_zeros_remaining) ? to_pull : rs->drain_zeros_remaining;
+                for (uint32_t c = 0; c < output_channel_count; c++) {
+                    float *dst = rs->history + ((size_t)c * (size_t)SEQ_RESAMPLER_HIST_STRIDE) + rs->write_idx;
+                    memset(dst, 0, (size_t)z * sizeof(float));
+                }
+                rs->write_idx += z;
+                rs->drain_zeros_remaining -= z;
+                continue;
+            }
+
+            for (uint32_t c = 0; c < output_channel_count; c++) {
+                staging[c].data = rs->history + ((size_t)c * (size_t)SEQ_RESAMPLER_HIST_STRIDE) + rs->write_idx;
+                staging[c].stride = 1u;
+            }
+
+            uint64_t touched_mask = 0;
+            bool boundary_hit = false;
+            uint32_t pulled = seq_rt_render_48k(
+                engine,
+                staging,
+                output_channel_count,
+                to_pull,
+                true,
+                io_had_underrun,
+                io_underrun_frames,
+                &touched_mask,
+                &boundary_hit
+            );
+
+            if (pulled > 0) {
+                uint64_t bits = touched_mask;
+                while (bits != 0) {
+                    uint32_t c = (uint32_t)__builtin_ctzll(bits);
+                    bits &= (bits - 1ULL);
+                    if (c < output_channel_count) {
+                        uint32_t span = SEQ_RESAMPLER_TAPS + pulled;
+                        if (rs->non_zero_countdown[c] < span) {
+                            rs->non_zero_countdown[c] = span;
+                        }
+                    }
+                }
+                rs->write_idx += pulled;
+            }
+
+            if (boundary_hit) {
+                // Insert a full FIR window of zeros at the silent boundary so the old ramp-down
+                // finishes cleanly and ZERO samples from before the seek/song change remain.
+                rs->drain_zeros_remaining = SEQ_RESAMPLER_TAPS;
+            } else if (pulled == 0) {
+                // Safety fallback: should never happen, avoid spinning.
+                for (uint32_t c = 0; c < output_channel_count; c++) {
+                    float *dst = rs->history + ((size_t)c * (size_t)SEQ_RESAMPLER_HIST_STRIDE) + rs->write_idx;
+                    memset(dst, 0, (size_t)to_pull * sizeof(float));
+                }
+                rs->write_idx += to_pull;
+            }
+        }
+
+        // Produce resampled output samples for all channels simultaneously using the single shared phase.
+        while (out_pos < frame_count && (rs->write_idx - rs->read_idx) >= SEQ_RESAMPLER_TAPS) {
+            if (rs->use_exact_phases) {
+                const float *h = rs->coeffs + ((size_t)rs->frac_num * (size_t)SEQ_RESAMPLER_TAPS);
+                for (uint32_t c = 0; c < output_channel_count; c++) {
+                    float *dst = output_channels[c].data;
+                    uint32_t stride = output_channels[c].stride;
+                    if (!dst || stride == 0) continue;
+                    if (rs->non_zero_countdown[c] == 0) {
+                        dst[(size_t)out_pos * (size_t)stride] = 0.0f;
+                    } else {
+                        const float *x = rs->history + ((size_t)c * (size_t)SEQ_RESAMPLER_HIST_STRIDE) + rs->read_idx;
+                        dst[(size_t)out_pos * (size_t)stride] = seq_resampler_dot128(x, h);
+                    }
+                }
+            } else {
+                double phase_pos = ((double)rs->frac_num / (double)Q) * (double)rs->num_phases;
+                uint32_t p0 = (uint32_t)phase_pos;
+                if (p0 >= rs->num_phases) p0 = rs->num_phases - 1u;
+                float alpha = (float)(phase_pos - (double)p0);
+                const float *h0 = rs->coeffs + ((size_t)p0 * (size_t)SEQ_RESAMPLER_TAPS);
+                const float *h1 = rs->coeffs + ((size_t)(p0 + 1u) * (size_t)SEQ_RESAMPLER_TAPS);
+                for (uint32_t c = 0; c < output_channel_count; c++) {
+                    float *dst = output_channels[c].data;
+                    uint32_t stride = output_channels[c].stride;
+                    if (!dst || stride == 0) continue;
+                    if (rs->non_zero_countdown[c] == 0) {
+                        dst[(size_t)out_pos * (size_t)stride] = 0.0f;
+                    } else {
+                        const float *x = rs->history + ((size_t)c * (size_t)SEQ_RESAMPLER_HIST_STRIDE) + rs->read_idx;
+                        dst[(size_t)out_pos * (size_t)stride] = seq_resampler_dot128_interp(x, h0, h1, alpha);
+                    }
+                }
+            }
+
+            rs->frac_num += P;
+            uint32_t step = (uint32_t)(rs->frac_num / Q);
+            rs->frac_num %= Q;
+            rs->read_idx += step;
+
+            for (uint32_t c = 0; c < output_channel_count; c++) {
+                if (rs->non_zero_countdown[c] > step) {
+                    rs->non_zero_countdown[c] -= step;
+                } else {
+                    rs->non_zero_countdown[c] = 0;
+                }
+            }
+
+            out_pos++;
+        }
+    }
+}
+
+// ============================================================================
+// Public Real-Time Render Callback (SINGLE CALLBACK, SINGLE SAMPLE CLOCK)
+// Zero allocations, zero locks, zero disk I/O, zero logs, zero ObjC/Swift/ARC.
+// ============================================================================
+
+void seq_engine_render(
+    SeqEngine *engine,
+    const SeqChannelBuffer *output_channels,
+    uint32_t output_channel_count,
+    uint32_t frame_count
+) {
+    if (!engine || !output_channels || frame_count == 0) {
+        return;
+    }
+
+    if (output_channel_count > SEQ_MAX_OUTPUT_CHANNELS) {
+        output_channel_count = SEQ_MAX_OUTPUT_CHANNELS;
+    }
+
+    // seq_cst protocol with seq_wait_for_render_quiescence (prevents arm64 store-load reordering).
+    atomic_fetch_add_explicit(&engine->render_epoch, 1u, memory_order_seq_cst);
+
+#ifdef __APPLE__
+    uint64_t t_start = mach_absolute_time();
+#endif
+
+    // Handle immediate stop (e.g., audio interface disconnect).
+    if (atomic_exchange_explicit(&engine->immediate_stop_flag, false, memory_order_acq_rel)) {
+        engine->transport_gain = 0.0f;
+        engine->gains_need_snap = true;
+        atomic_store_explicit(&engine->actual_transport, SEQ_TRANSPORT_STOPPED, memory_order_release);
+        atomic_store_explicit(&engine->desired_transport, SEQ_TRANSPORT_STOPPED, memory_order_release);
+        atomic_store_explicit(&engine->test_tone_enabled, false, memory_order_release);
+        engine->test_tone_gain = 0.0f;
+        seq_rt_apply_deferred_fade_restore(engine);
+        if (engine->resampler.active) {
+            seq_resampler_reset_state(&engine->resampler);
+        }
+    }
+
+    // Handle atomic musical fade snap (e.g., when loading/switching active song).
+    if (atomic_exchange_explicit(&engine->musical_fade_snap_flag, false, memory_order_acq_rel)) {
+        float target = seq_atomic_load_float(&engine->musical_fade_target_bits);
+        engine->musical_fade_current = target;
+        seq_atomic_store_float(&engine->musical_fade_current_bits, target);
+    }
+
+    bool callback_had_underrun = false;
+    uint32_t callback_underrun_frames = 0;
+
+    if (!engine->resampler.active) {
+        // Native 48 kHz path: converter is completely bypassed (bit-for-bit untouched).
+        (void)seq_rt_render_48k(
+            engine,
+            output_channels,
+            output_channel_count,
+            frame_count,
+            false,
+            &callback_had_underrun,
+            &callback_underrun_frames,
+            NULL,
+            NULL
+        );
+    } else {
+        // Non-48 kHz path: single post-mix polyphase converter for all channels simultaneously.
+        seq_rt_render_resampled(
+            engine,
+            output_channels,
+            output_channel_count,
+            frame_count,
+            &callback_had_underrun,
+            &callback_underrun_frames
+        );
     }
 
     // Update diagnostics atomically (zero locks).
@@ -1858,6 +2278,27 @@ SeqEngine *seq_engine_create(SeqEngineConfig config) {
     atomic_init(&engine->render_epoch, 0);
     atomic_init(&engine->quiescence_timeout_ms, SEQ_DEFAULT_QUIESCENCE_TIMEOUT_MS);
 
+    // Pre-allocate single post-mix resampler memory once (zero RT allocations).
+    atomic_init(&engine->configured_output_sample_rate, (uint_fast32_t)SEQ_SAMPLE_RATE);
+    atomic_init(&engine->resampler_flush_requested, false);
+    {
+        void *coeffs_mem = NULL;
+        void *history_mem = NULL;
+        size_t coeffs_bytes = (size_t)(SEQ_RESAMPLER_MAX_PHASES + 1u) * (size_t)SEQ_RESAMPLER_TAPS * sizeof(float);
+        size_t history_bytes = (size_t)SEQ_MAX_OUTPUT_CHANNELS * (size_t)SEQ_RESAMPLER_HIST_STRIDE * sizeof(float);
+        if (posix_memalign(&coeffs_mem, 16, coeffs_bytes) != 0 || posix_memalign(&history_mem, 16, history_bytes) != 0) {
+            free(coeffs_mem);
+            free(history_mem);
+            free(engine);
+            return NULL;
+        }
+        memset(coeffs_mem, 0, coeffs_bytes);
+        memset(history_mem, 0, history_bytes);
+        engine->resampler.coeffs = (float *)coeffs_mem;
+        engine->resampler.history = (float *)history_mem;
+        seq_resampler_build_coeffs(&engine->resampler, (uint32_t)SEQ_SAMPLE_RATE);
+    }
+
 #ifdef __APPLE__
     mach_timebase_info_data_t tb;
     mach_timebase_info(&tb);
@@ -1950,7 +2391,39 @@ void seq_engine_destroy(SeqEngine *engine) {
     pthread_cond_destroy(&engine->prefill_cond);
     pthread_cond_destroy(&engine->disk_cond);
     pthread_mutex_destroy(&engine->disk_mutex);
+    free(engine->resampler.coeffs);
+    free(engine->resampler.history);
     free(engine);
+}
+
+int32_t seq_engine_configure_output_sample_rate(SeqEngine *engine, uint32_t output_sample_rate_hz) {
+    if (!engine || output_sample_rate_hz < SEQ_MIN_OUTPUT_SAMPLE_RATE || output_sample_rate_hz > SEQ_MAX_OUTPUT_SAMPLE_RATE) {
+        return SEQ_ERR_INVALID_ARGUMENT;
+    }
+
+    if (!seq_wait_for_render_quiescence(engine)) {
+        return SEQ_ERR_QUIESCENCE_TIMEOUT;
+    }
+
+    seq_resampler_build_coeffs(&engine->resampler, output_sample_rate_hz);
+    atomic_store_explicit(&engine->configured_output_sample_rate, (uint_fast32_t)output_sample_rate_hz, memory_order_release);
+    atomic_store_explicit(&engine->resampler_flush_requested, true, memory_order_release);
+    return SEQ_ERR_OK;
+}
+
+uint32_t seq_engine_get_output_sample_rate(SeqEngine *engine) {
+    if (!engine) return (uint32_t)SEQ_SAMPLE_RATE;
+    return (uint32_t)atomic_load_explicit(&engine->configured_output_sample_rate, memory_order_acquire);
+}
+
+bool seq_engine_is_resampling_active(SeqEngine *engine) {
+    if (!engine) return false;
+    return seq_engine_get_output_sample_rate(engine) != (uint32_t)SEQ_SAMPLE_RATE;
+}
+
+void seq_engine_flush_resampler(SeqEngine *engine) {
+    if (!engine) return;
+    atomic_store_explicit(&engine->resampler_flush_requested, true, memory_order_release);
 }
 
 int32_t seq_engine_load_deck(
@@ -2300,6 +2773,7 @@ int32_t seq_engine_load_deck(
         seq_atomic_store_float(&engine->musical_fade_target_bits, 1.0f);
         seq_atomic_store_float(&engine->musical_fade_current_bits, 1.0f);
         atomic_store_explicit(&engine->musical_fade_snap_flag, true, memory_order_release);
+        atomic_store_explicit(&engine->resampler_flush_requested, true, memory_order_release);
     } else {
         atomic_store_explicit(&deck->state, SEQ_DECK_PRELOADED, memory_order_seq_cst);
         atomic_store_explicit(&engine->preloaded_deck_index, deck_index, memory_order_seq_cst);
@@ -2418,6 +2892,7 @@ bool seq_engine_set_active_deck(SeqEngine *engine, int32_t deck_index) {
     seq_atomic_store_float(&engine->musical_fade_target_bits, 1.0f);
     seq_atomic_store_float(&engine->musical_fade_current_bits, 1.0f);
     atomic_store_explicit(&engine->musical_fade_snap_flag, true, memory_order_release);
+    atomic_store_explicit(&engine->resampler_flush_requested, true, memory_order_release);
     seq_wake_disk_thread(engine);
     return true;
 }
@@ -2537,6 +3012,7 @@ void seq_engine_stop(SeqEngine *engine, bool immediate) {
         atomic_store_explicit(&engine->test_tone_enabled, false, memory_order_release);
         atomic_store_explicit(&engine->immediate_stop_flag, true, memory_order_release);
         atomic_store_explicit(&engine->actual_transport, SEQ_TRANSPORT_STOPPED, memory_order_release);
+        atomic_store_explicit(&engine->resampler_flush_requested, true, memory_order_release);
     }
     seq_wake_disk_thread(engine);
 }
@@ -2591,6 +3067,10 @@ void seq_engine_seek(SeqEngine *engine, int64_t target_frame) {
 
     atomic_store_explicit(&deck->seek_target_frame, target_frame, memory_order_release);
     atomic_fetch_add_explicit(&deck->requested_generation, 1u, memory_order_acq_rel);
+    SeqTransportState actual = (SeqTransportState)atomic_load_explicit(&engine->actual_transport, memory_order_acquire);
+    if (actual == SEQ_TRANSPORT_STOPPED || actual == SEQ_TRANSPORT_PAUSED) {
+        atomic_store_explicit(&engine->resampler_flush_requested, true, memory_order_release);
+    }
     seq_wake_disk_thread(engine);
 }
 
@@ -2619,6 +3099,7 @@ void seq_engine_restore_musical_fade_after_silence(SeqEngine *engine) {
         seq_atomic_store_float(&engine->musical_fade_target_bits, 1.0f);
         seq_atomic_store_float(&engine->musical_fade_current_bits, 1.0f);
         atomic_store_explicit(&engine->musical_fade_snap_flag, true, memory_order_release);
+        atomic_store_explicit(&engine->resampler_flush_requested, true, memory_order_release);
     } else {
         atomic_store_explicit(&engine->restore_musical_fade_when_silent, true, memory_order_release);
     }

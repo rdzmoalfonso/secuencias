@@ -244,6 +244,8 @@ public struct AudioOutputDeviceInfo: Identifiable, Codable, Equatable, Hashable,
     public let supportedSampleRates: [Double]
     /// Indica si corresponde a las bocinas/salida integrada del equipo (nunca usar como respaldo automático).
     public let isBuiltIn: Bool
+    /// Indica si el dispositivo se conecta por Bluetooth (suena con retraso; usar solo para ensayo).
+    public let isBluetooth: Bool
 
     public init(
         uid: String,
@@ -253,7 +255,8 @@ public struct AudioOutputDeviceInfo: Identifiable, Codable, Equatable, Hashable,
         channelNames: [String]? = nil,
         nominalSampleRate: Double = LibraryAudioFormat.sampleRate,
         supportedSampleRates: [Double] = [LibraryAudioFormat.sampleRate],
-        isBuiltIn: Bool = false
+        isBuiltIn: Bool = false,
+        isBluetooth: Bool = false
     ) {
         self.uid = uid
         self.name = name
@@ -268,11 +271,46 @@ public struct AudioOutputDeviceInfo: Identifiable, Codable, Equatable, Hashable,
         self.nominalSampleRate = nominalSampleRate
         self.supportedSampleRates = supportedSampleRates
         self.isBuiltIn = isBuiltIn
+        self.isBluetooth = isBluetooth
     }
 
-    /// Indica si la interfaz soporta la frecuencia obligatoria de 48 kHz.
+    private enum CodingKeys: String, CodingKey {
+        case uid, name, manufacturer, outputChannelCount, channelNames
+        case nominalSampleRate, supportedSampleRates, isBuiltIn, isBluetooth
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let uid = try c.decode(String.self, forKey: .uid)
+        let name = try c.decode(String.self, forKey: .name)
+        let manufacturer = try c.decodeIfPresent(String.self, forKey: .manufacturer) ?? ""
+        let outputChannelCount = try c.decode(Int.self, forKey: .outputChannelCount)
+        let channelNames = try c.decodeIfPresent([String].self, forKey: .channelNames)
+        let nominalSampleRate = try c.decodeIfPresent(Double.self, forKey: .nominalSampleRate) ?? LibraryAudioFormat.sampleRate
+        let supportedSampleRates = try c.decodeIfPresent([Double].self, forKey: .supportedSampleRates) ?? [nominalSampleRate]
+        let isBuiltIn = try c.decodeIfPresent(Bool.self, forKey: .isBuiltIn) ?? false
+        let isBluetooth = try c.decodeIfPresent(Bool.self, forKey: .isBluetooth) ?? false
+        self.init(
+            uid: uid,
+            name: name,
+            manufacturer: manufacturer,
+            outputChannelCount: outputChannelCount,
+            channelNames: channelNames,
+            nominalSampleRate: nominalSampleRate,
+            supportedSampleRates: supportedSampleRates,
+            isBuiltIn: isBuiltIn,
+            isBluetooth: isBluetooth
+        )
+    }
+
+    /// Indica si la interfaz está operando actualmente a 48 kHz.
+    public var isOperatingAt48kHz: Bool {
+        abs(nominalSampleRate - LibraryAudioFormat.sampleRate) <= 1.0
+    }
+
+    /// Indica si la interfaz soporta la frecuencia nativa de 48 kHz.
     public var supports48kHz: Bool {
-        if abs(nominalSampleRate - LibraryAudioFormat.sampleRate) <= 1.0 {
+        if isOperatingAt48kHz {
             return true
         }
         return supportedSampleRates.contains { abs($0 - LibraryAudioFormat.sampleRate) <= 1.0 }

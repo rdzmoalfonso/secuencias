@@ -15,6 +15,7 @@ public struct OperationalAlert: Identifiable, Equatable, Sendable {
         case deviceDisconnected
         case deviceReconnected
         case sampleRateError
+        case sampleRateConversion
         case routingReview
         case routingInvalid
         case migrationNotice
@@ -744,6 +745,8 @@ public final class AppSessionStore {
             || old.underrunFrames != new.underrunFrames
             || old.diskReadErrorCount != new.diskReadErrorCount
             || old.sampleRate != new.sampleRate
+            || old.isSampleRateConverting != new.isSampleRateConverting
+            || old.outputSampleRateMode != new.outputSampleRateMode
             || old.outputChannelCount != new.outputChannelCount
             || old.deviceName != new.deviceName
             || old.deviceConnectionState != new.deviceConnectionState
@@ -771,6 +774,7 @@ public final class AppSessionStore {
             removeAlert(kind: .deviceDisconnected)
             removeAlert(kind: .deviceReconnected)
             removeAlert(kind: .sampleRateError)
+            removeAlert(kind: .sampleRateConversion)
 
             if !report.validation.isValid {
                 removeAlert(kind: .routingReview)
@@ -812,6 +816,8 @@ public final class AppSessionStore {
             clearPendingSongSwitch()
             remotePendingSongSwitches.removeAll()
             removeAlert(kind: .deviceReconnected)
+            removeAlert(kind: .sampleRateError)
+            removeAlert(kind: .sampleRateConversion)
             upsertAlert(
                 OperationalAlert(
                     kind: .deviceDisconnected,
@@ -850,11 +856,54 @@ public final class AppSessionStore {
                 OperationalAlert(
                     kind: .sampleRateError,
                     severity: .critical,
-                    title: "Frecuencia incompatible en «\(deviceName)»",
+                    title: "Cambio de frecuencia en «\(deviceName)»",
                     message: messageES,
                     isDismissible: false
                 )
             )
+            Task { @MainActor [weak self] in
+                await self?.refreshEnginePoll()
+            }
+
+        case .sampleRateSwitchRequired(let deviceName, let currentRate, let messageES):
+            pendingPlaybackStart = false
+            activeTestToneChannel = nil
+            removeAlert(kind: .sampleRateConversion)
+            removeAlert(kind: .generalError)
+            upsertAlert(
+                OperationalAlert(
+                    kind: .sampleRateError,
+                    severity: .warning,
+                    title: "«\(deviceName)» está en \(TimeFormatting.sampleRate(currentRate)) (admite 48 kHz)",
+                    message: messageES,
+                    isDismissible: false
+                )
+            )
+            Task { @MainActor [weak self] in
+                await self?.refreshEnginePoll()
+            }
+
+        case .sampleRateConversionChanged(_, let outputRate, let isBluetooth, let isActive, let messageES):
+            if isActive {
+                let rateText = TimeFormatting.sampleRate(outputRate)
+                let title = isBluetooth
+                    ? "Convirtiendo a \(rateText) (ensayo • Bluetooth con retraso)"
+                    : "Convirtiendo a \(rateText) (solo para ensayo)"
+                upsertAlert(
+                    OperationalAlert(
+                        kind: .sampleRateConversion,
+                        severity: isBluetooth ? .warning : .info,
+                        title: title,
+                        message: messageES,
+                        isDismissible: false
+                    )
+                )
+            } else {
+                removeAlert(kind: .sampleRateConversion)
+                if !snapshot.canSwitchDeviceTo48kHz && !alerts.contains(where: { $0.kind == .sampleRateError && $0.severity == .critical }) {
+                    removeAlert(kind: .sampleRateError)
+                }
+            }
             Task { @MainActor [weak self] in
                 await self?.refreshEnginePoll()
             }
@@ -1044,6 +1093,27 @@ public final class AppSessionStore {
             removeAlert(kind: .generalError)
             await refreshEnginePoll()
             return .started
+        } catch let error as SequenceCoreError {
+            pendingPlaybackStart = false
+            if case .sampleRateSwitchRequired(let deviceName, let currentRate, _) = error {
+                let message = error.localizedDescription
+                removeAlert(kind: .generalError)
+                upsertAlert(
+                    OperationalAlert(
+                        kind: .sampleRateError,
+                        severity: .warning,
+                        title: "«\(deviceName)» está en \(TimeFormatting.sampleRate(currentRate)) (admite 48 kHz)",
+                        message: message,
+                        isDismissible: false
+                    )
+                )
+                await refreshEnginePoll()
+                return .rejected(messageES: message)
+            }
+            let message = error.localizedDescription
+            presentErrorAlert(kind: .generalError, title: "No se pudo iniciar la reproducción", error: error)
+            await refreshEnginePoll()
+            return .rejected(messageES: message)
         } catch {
             pendingPlaybackStart = false
             let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
@@ -1405,6 +1475,27 @@ public final class AppSessionStore {
         await refreshEnginePoll()
     }
 
+    /// Cambia explícitamente la frecuencia de la interfaz activa a 48 kHz cuando el usuario pulsa «Cambiar a 48 kHz» (B.1).
+    public func switchActiveDeviceSampleRateTo48kHz() async {
+        guard ensureNotPlaying(action: "cambiar la frecuencia de la interfaz a 48 kHz") else { return }
+        do {
+            _ = try await engineController.switchOutputDeviceSampleRateTo48kHz()
+            removeAlert(kind: .sampleRateError)
+            removeAlert(kind: .sampleRateConversion)
+            removeAlert(kind: .generalError)
+            await refreshAvailableDevices()
+            await refreshEnginePoll()
+        } catch {
+            presentErrorAlert(
+                kind: .sampleRateError,
+                title: "No se pudo cambiar a 48 kHz",
+                error: error
+            )
+            await refreshAvailableDevices()
+            await refreshEnginePoll()
+        }
+    }
+
     /// Ajusta el fader maestro de forma continua en el motor (<= 16 ms, sin escribir disco en cada movimiento)
     /// y programa la persistencia por dispositivo en una espera aparte (E5, E7). Disponible en Modo en vivo (E9).
     public func setMasterVolume(_ volume: Float) {
@@ -1623,6 +1714,23 @@ public final class AppSessionStore {
             try await engineController.startTestTone(channel: channel, amplitude: amplitude)
             activeTestToneChannel = channel
             removeAlert(kind: .generalError)
+            await refreshEnginePoll()
+        } catch let error as SequenceCoreError {
+            activeTestToneChannel = nil
+            if case .sampleRateSwitchRequired(let deviceName, let currentRate, _) = error {
+                removeAlert(kind: .generalError)
+                upsertAlert(
+                    OperationalAlert(
+                        kind: .sampleRateError,
+                        severity: .warning,
+                        title: "«\(deviceName)» está en \(TimeFormatting.sampleRate(currentRate)) (admite 48 kHz)",
+                        message: error.localizedDescription,
+                        isDismissible: false
+                    )
+                )
+            } else {
+                presentErrorAlert(kind: .generalError, title: "Tono de prueba no disponible", error: error)
+            }
             await refreshEnginePoll()
         } catch {
             activeTestToneChannel = nil

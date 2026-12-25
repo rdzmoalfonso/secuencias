@@ -31,7 +31,9 @@ public final class SimulatedAudioOutputBackend: AudioOutputBackend, @unchecked S
         outputChannelCount: Int = 10,
         channelNames: [String]? = nil,
         nominalSampleRate: Double = LibraryAudioFormat.sampleRate,
-        supportedSampleRates: [Double] = [LibraryAudioFormat.sampleRate]
+        supportedSampleRates: [Double] = [LibraryAudioFormat.sampleRate],
+        isBuiltIn: Bool = false,
+        isBluetooth: Bool = false
     ) {
         let device = AudioOutputDeviceInfo(
             uid: uid,
@@ -41,7 +43,8 @@ public final class SimulatedAudioOutputBackend: AudioOutputBackend, @unchecked S
             channelNames: channelNames,
             nominalSampleRate: nominalSampleRate,
             supportedSampleRates: supportedSampleRates,
-            isBuiltIn: false
+            isBuiltIn: isBuiltIn,
+            isBluetooth: isBluetooth
         )
         self.init(devices: [device])
     }
@@ -80,8 +83,12 @@ public final class SimulatedAudioOutputBackend: AudioOutputBackend, @unchecked S
         }
     }
 
+    public func refreshCurrentDevice() -> AudioOutputDeviceInfo? {
+        currentDevice
+    }
+
     @discardableResult
-    public func ensureSampleRate(_ targetSampleRate: Double) throws -> AudioOutputDeviceInfo {
+    public func setSampleRate(_ targetSampleRate: Double) throws -> AudioOutputDeviceInfo {
         try lock.withLock {
             guard let uid = selectedUID, let device = devicesByUID[uid] else {
                 throw SequenceCoreError.audioDeviceNotFound(selectedUID ?? "(ninguna)")
@@ -105,7 +112,8 @@ public final class SimulatedAudioOutputBackend: AudioOutputBackend, @unchecked S
                 channelNames: device.channelNames,
                 nominalSampleRate: targetSampleRate,
                 supportedSampleRates: device.supportedSampleRates,
-                isBuiltIn: device.isBuiltIn
+                isBuiltIn: device.isBuiltIn,
+                isBluetooth: device.isBluetooth
             )
             devicesByUID[uid] = updated
             return updated
@@ -117,7 +125,7 @@ public final class SimulatedAudioOutputBackend: AudioOutputBackend, @unchecked S
             guard let uid = selectedUID, let device = devicesByUID[uid] else {
                 throw SequenceCoreError.audioDeviceNotFound(selectedUID ?? "(ninguna)")
             }
-            guard abs(device.nominalSampleRate - LibraryAudioFormat.sampleRate) <= 1.0 else {
+            guard device.nominalSampleRate >= 8_000.0 && device.nominalSampleRate <= 384_000.0 else {
                 throw SequenceCoreError.sampleRateMismatch(
                     deviceName: device.name,
                     actualSampleRate: device.nominalSampleRate,
@@ -270,13 +278,44 @@ public final class SimulatedAudioOutputBackend: AudioOutputBackend, @unchecked S
                 channelNames: existing.channelNames,
                 nominalSampleRate: newSampleRate,
                 supportedSampleRates: existing.supportedSampleRates,
-                isBuiltIn: existing.isBuiltIn
+                isBuiltIn: existing.isBuiltIn,
+                isBluetooth: existing.isBluetooth
             )
             devicesByUID[uid] = updated
             return (uid, eventHandler)
         }
         if let uid {
             handler?(.sampleRateChanged(deviceUID: uid, newSampleRate: newSampleRate))
+        }
+    }
+
+    /// Cambia las frecuencias soportadas y la frecuencia activa del dispositivo simulado (para probar solo 44.1 kHz o 48 kHz sin activar).
+    public func simulateSampleRateCapabilities(
+        nominalSampleRate: Double,
+        supportedSampleRates: [Double],
+        isBluetooth: Bool? = nil
+    ) {
+        let (uid, list, handler): (String?, [AudioOutputDeviceInfo], (@Sendable (AudioBackendEvent) -> Void)?) = lock.withLock {
+            guard let uid = selectedUID, let existing = devicesByUID[uid] else {
+                return (nil, deviceOrder.compactMap { devicesByUID[$0] }, eventHandler)
+            }
+            let updated = AudioOutputDeviceInfo(
+                uid: existing.uid,
+                name: existing.name,
+                manufacturer: existing.manufacturer,
+                outputChannelCount: existing.outputChannelCount,
+                channelNames: existing.channelNames,
+                nominalSampleRate: nominalSampleRate,
+                supportedSampleRates: supportedSampleRates,
+                isBuiltIn: existing.isBuiltIn,
+                isBluetooth: isBluetooth ?? existing.isBluetooth
+            )
+            devicesByUID[uid] = updated
+            return (uid, deviceOrder.compactMap { devicesByUID[$0] }, eventHandler)
+        }
+        handler?(.deviceListChanged(list))
+        if let uid {
+            handler?(.sampleRateChanged(deviceUID: uid, newSampleRate: nominalSampleRate))
         }
     }
 
@@ -294,7 +333,8 @@ public final class SimulatedAudioOutputBackend: AudioOutputBackend, @unchecked S
                 channelNames: channelNames,
                 nominalSampleRate: existing.nominalSampleRate,
                 supportedSampleRates: existing.supportedSampleRates,
-                isBuiltIn: existing.isBuiltIn
+                isBuiltIn: existing.isBuiltIn,
+                isBluetooth: existing.isBluetooth
             )
             devicesByUID[uid] = next
             return (next, eventHandler)

@@ -500,8 +500,11 @@ public struct MainLiveView: View {
         if store.engineState.routingValidation?.isValid == false {
             return LiveTheme.accentDanger
         }
-        if abs(store.diagnosticsSampleRate - LibraryAudioFormat.sampleRate) > 1.0 {
-            return LiveTheme.accentDanger
+        if store.engineState.canSwitchDeviceTo48kHz {
+            return LiveTheme.accentWarning
+        }
+        if store.engineState.isConvertingSampleRate {
+            return store.engineState.activeDevice?.isBluetooth == true ? LiveTheme.accentWarning : LiveTheme.accentCue
         }
         if case .reconnectedAwaitingOperator = store.engineState.deviceConnectionState {
             return LiveTheme.accentWarning
@@ -522,7 +525,17 @@ public struct MainLiveView: View {
             return "Reconectada • \(dev.outputChannelCount) sal. • Detenida"
         case .connected(let dev):
             let rate = TimeFormatting.sampleRate(dev.nominalSampleRate)
-            return "\(dev.outputChannelCount) salidas • \(rate)"
+            switch store.engineState.outputSampleRateMode {
+            case .native48kHz:
+                return "\(dev.outputChannelCount) salidas • \(rate)"
+            case .awaitingSwitchTo48kHz:
+                return "\(dev.outputChannelCount) sal. • \(rate) (cambiar a 48 kHz)"
+            case .convertingForRehearsal:
+                if dev.isBluetooth {
+                    return "\(dev.outputChannelCount) sal. • 48→\(rate) • Ensayo • BT con retraso"
+                }
+                return "\(dev.outputChannelCount) sal. • 48→\(rate) • Ensayo"
+            }
         }
     }
 
@@ -557,7 +570,20 @@ public struct MainLiveView: View {
 
                     Spacer(minLength: 6)
 
-                    if alert.kind == .deviceUnselected || alert.kind == .routingInvalid || alert.kind == .routingReview || alert.kind == .deviceDisconnected || alert.kind == .sampleRateError {
+                    if alert.kind == .sampleRateError && store.engineState.canSwitchDeviceTo48kHz {
+                        Button("Cambiar a 48 kHz") {
+                            Task {
+                                await store.switchActiveDeviceSampleRateTo48kHz()
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(LiveTheme.accentWarning)
+                        .controlSize(.mini)
+                        .disabled(store.engineState.transportState.isActivelyPlaying)
+                        .help("Cambia la frecuencia de la interfaz a 48 kHz (afecta a otras apps que la usan)")
+                    }
+
+                    if alert.kind == .deviceUnselected || alert.kind == .routingInvalid || alert.kind == .routingReview || alert.kind == .deviceDisconnected || alert.kind == .sampleRateError || alert.kind == .sampleRateConversion {
                         Button("Abrir salidas") {
                             store.isRoutingSheetPresented = true
                         }

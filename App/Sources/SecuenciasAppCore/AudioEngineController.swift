@@ -100,6 +100,10 @@ public final class AudioEngineController: @unchecked Sendable {
         try await runThrowing { try $0.selectOutputDevice(uid: uid) }
     }
 
+    public func switchOutputDeviceSampleRateTo48kHz() async throws -> AudioOutputDeviceInfo {
+        try await runThrowing { try $0.switchDeviceSampleRateTo48kHz() }
+    }
+
     public func acknowledgeRoutingReview() async {
         await run { $0.acknowledgeRoutingReview() }
     }

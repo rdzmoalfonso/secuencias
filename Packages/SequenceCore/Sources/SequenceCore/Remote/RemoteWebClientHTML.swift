@@ -251,7 +251,7 @@ public enum RemoteWebClientHTML {
       overflow-y: hidden;
       -webkit-overflow-scrolling: touch;
       overscroll-behavior-x: contain;
-      touch-action: pan-x;
+      touch-action: pan-x pan-y;
       padding-bottom: 8px;
       scrollbar-color: rgba(255,255,255,0.28) rgba(255,255,255,0.06);
     }
@@ -441,7 +441,7 @@ public enum RemoteWebClientHTML {
       font-weight: 900;
       letter-spacing: 0.04em;
       cursor: pointer;
-      touch-action: manipulation;
+      touch-action: pan-x pan-y;
     }
     .ch-mute-btn:active { transform: scale(0.97); }
     .ch-mute-btn.is-muted {
@@ -1451,13 +1451,19 @@ public enum RemoteWebClientHTML {
         });
       }
 
-      mixerTracksScroll.addEventListener("scroll", () => {
+      function cancelPendingMixerRowGestures() {
         trackDomMap.forEach((dom) => {
           if (dom && dom.railEl && typeof dom.railEl._cancelPendingFaderGesture === "function") {
             dom.railEl._cancelPendingFaderGesture();
           }
+          if (dom && dom.muteBtn && typeof dom.muteBtn._cancelPendingMuteGesture === "function") {
+            dom.muteBtn._cancelPendingMuteGesture();
+          }
         });
-      }, { passive: true });
+      }
+
+      mixerTracksScroll.addEventListener("scroll", cancelPendingMixerRowGestures, { passive: true });
+      window.addEventListener("scroll", cancelPendingMixerRowGestures, { passive: true });
 
       function buildFaderBox(channelKey, stripEl, ariaLabel, isMaster) {
         const box = document.createElement("div");
@@ -1621,11 +1627,77 @@ public enum RemoteWebClientHTML {
             muteBtn.className = "ch-mute-btn";
             muteBtn.textContent = "M";
             muteBtn.setAttribute("aria-label", "Silenciar " + t.name);
-            muteBtn.addEventListener("click", () => {
-              const mc = getMuteController(t.id);
-              const nextMuted = !mc.displayMuted;
-              enqueueTrackMute(t.id, nextMuted);
-            });
+            (function attachSwipeSafeMute(btn, trackId) {
+              let mutePointerId = null;
+              let startX = 0;
+              let startY = 0;
+              let startScrollLeft = 0;
+              let startScrollY = 0;
+              let dragged = false;
+              let suppressClickUntil = 0;
+
+              function markDragged() {
+                dragged = true;
+                suppressClickUntil = Date.now() + 450;
+              }
+
+              btn._cancelPendingMuteGesture = () => {
+                if (mutePointerId !== null) {
+                  markDragged();
+                }
+              };
+
+              btn.addEventListener("pointerdown", (e) => {
+                if (e.pointerType === "mouse" && e.button !== 0) return;
+                mutePointerId = e.pointerId;
+                startX = e.clientX;
+                startY = e.clientY;
+                startScrollLeft = mixerTracksScroll.scrollLeft;
+                startScrollY = window.scrollY || window.pageYOffset || 0;
+                dragged = false;
+              });
+
+              btn.addEventListener("pointermove", (e) => {
+                if (mutePointerId === null || e.pointerId !== mutePointerId) return;
+                const dx = e.clientX - startX;
+                const dy = e.clientY - startY;
+                const sdx = Math.abs(mixerTracksScroll.scrollLeft - startScrollLeft);
+                const sdy = Math.abs((window.scrollY || window.pageYOffset || 0) - startScrollY);
+                if (Math.hypot(dx, dy) >= 8 || sdx >= 4 || sdy >= 4) {
+                  markDragged();
+                }
+              });
+
+              btn.addEventListener("pointerup", (e) => {
+                if (mutePointerId === null || e.pointerId !== mutePointerId) return;
+                const dx = e.clientX - startX;
+                const dy = e.clientY - startY;
+                const sdx = Math.abs(mixerTracksScroll.scrollLeft - startScrollLeft);
+                const sdy = Math.abs((window.scrollY || window.pageYOffset || 0) - startScrollY);
+                if (Math.hypot(dx, dy) >= 8 || sdx >= 4 || sdy >= 4) {
+                  markDragged();
+                }
+                mutePointerId = null;
+              });
+
+              btn.addEventListener("pointercancel", () => {
+                if (mutePointerId !== null) {
+                  markDragged();
+                }
+                mutePointerId = null;
+              });
+
+              btn.addEventListener("click", (e) => {
+                if (dragged || Date.now() < suppressClickUntil) {
+                  dragged = false;
+                  e.preventDefault();
+                  return;
+                }
+                const mc = getMuteController(trackId);
+                const nextMuted = !mc.displayMuted;
+                enqueueTrackMute(trackId, nextMuted);
+              });
+            })(muteBtn, t.id);
 
             const footer = document.createElement("div");
             footer.className = "ch-footer";

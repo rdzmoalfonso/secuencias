@@ -2,12 +2,25 @@
 
 Aplicación nativa para reproducción en vivo de secuencias multipista en macOS, con núcleo multiplataforma (`SequenceCore`) preparado para macOS 14+ y iPadOS 17+, sin dependencias externas ni conexión a internet.
 
-## Estado actual: Entrega 3C + Entrega 3B Parte 2 (Consola en el control remoto)
+## Estado actual: Entrega 3C + Entrega 3B Partes 2 y 3 (Consola remota y frecuencia de salida)
+
+### Frecuencia de salida y convertidor único en C (Entrega 3B, Parte 3)
+- **Sin cambios automáticos de frecuencia (`CoreAudioHALOutputBackend`, `SimulatedAudioOutputBackend`, `AudioEngine`, `AppSessionStore`, `MainLiveView`, `AudioRoutingSheet`, `DiagnosticsSheet`)**:
+  - Secuencias ya no cambia la frecuencia de muestreo de ninguna interfaz sin acción explícita del usuario.
+  - Si la interfaz admite **48 kHz** pero está en otra frecuencia (p. ej. 44.1 kHz), se ofrece el botón **«Cambiar a 48 kHz»** (en la barra de avisos y en *Salidas de audio y tono de prueba*) indicando que el cambio afecta a otras apps que usan ese dispositivo; pulsar **Reproducir** muestra esa opción en lugar de un error confuso.
+- **Un solo convertidor en C al final de la mezcla (`SeqAudioEngine.c`)**:
+  - Cuando el dispositivo no admite 48 kHz (por ejemplo un parlante Bluetooth que solo ofrece 44.1 kHz), un único convertidor polifásico en C11 (filtro FIR sinc con ventana de Kaiser de 128 coeficientes, β = 10, atenuación > 100 dB por encima de 22.05 kHz, acelerado con NEON en Apple Silicon) procesa todos los canales de salida a la vez al final de la mezcla con memoria reservada de antemano (cero reservas, cero bloqueos, cero disco, cero logs y cero Swift/Objective-C en el callback).
+  - Usa avance de fase racional exacto (`uint64_t`, 160/147 para 48 → 44.1 kHz) sin deriva acumulada en canciones largas, acepta cualquier tamaño de bloque (`1, 64, 441, 512, 4096`), mantiene todas las pistas alineadas muestra a muestra (incluida la pista generada **«Indicaciones»**) sin fuga entre canales, y limpia el estado del filtro al saltar o cambiar de canción sin restos del audio anterior.
+  - A **48 kHz** el convertidor queda completamente fuera del camino de señal (paso bit a bit intacto).
+  - Posición, duración, recortes y fin de canción permanecen siempre en muestras de 48 kHz. La app indica claramente cuándo está convirtiendo para ensayo y, si el dispositivo es **Bluetooth**, avisa que suena con retraso.
+  - Si la frecuencia cambia mientras reproduce, se detiene de inmediato con aviso y jamás elige las bocinas de la Mac automáticamente. La escucha previa de voces propias (`CueVoiceRecorder.playPreview`) sigue operando aparte sin alterar la frecuencia del dispositivo.
+- **Desplazamiento vertical en consola remota (`RemoteWebClientHTML`)**:
+  - `.mixer-tracks-scroll` y el botón **M** usan `touch-action: pan-x pan-y` para permitir deslizar la página hacia arriba o abajo desde nombre, dB, escala o botón **M** (incluso con el teléfono en horizontal), conservando el comportamiento exacto de los faders (`.fader-rail` en `pan-x` y maestro en `none`) y cancelando el clic de **M** si el dedo se deslizó o desplazó la vista.
 
 ### Consola por instrumento en el control remoto (Entrega 3B, Parte 2)
 - **Consola táctil por pista y maestro (`RemoteWebClientHTML`, `RemoteModels`, `RemoteControlRouter`, `AppSessionStore`)**:
   - Reemplaza los volúmenes por grupo por una **consola vertical por instrumento** de la canción actual en teléfono y iPad: cada canal ofrece **fader vertical (−∞ a +6 dB)** con la misma curva y escala que la Mac, **botón M** de silencio explícito, nombre y color por tipo de instrumento, y **fader MAESTRO** fijo a la derecha.
-  - Desplazamiento horizontal cómodo para el dedo con desambiguación de gestos (`touch-action: pan-x` en pistas, `touch-action: none` en maestro, cancelación al desplazar la fila y bloqueo del scroll vertical al arrastrar un fader) para que desplazar la fila nunca mueva un fader por accidente ni mover un fader desplace la página.
+  - Desplazamiento horizontal y vertical cómodo para el dedo con desambiguación de gestos (`touch-action: pan-x pan-y` en la fila de pistas y botón M, `touch-action: pan-x` en `.fader-rail`, `touch-action: none` en maestro, cancelación al desplazar la fila o la página, bloqueo del scroll vertical al arrastrar un fader y protección contra silencio accidental al deslizar desde M).
   - **Órdenes explícitas por `AppSessionStore`**: `setTrackVolume`, `setTrackMuted` (estado booleano deseado, nunca alternar) y `setMasterVolume`, cada una con `songId` obligatorio (si llega tras cambiar de canción, se rechaza sin tocar la nueva) y validación estricta de UUIDs, rango `[0.0, +6 dB]` y valores finitos. Se eliminó `setBusVolume` (`403 Forbidden`); tampoco se permiten cambios de gain, solo, salida, tipo, setlist, biblioteca, interfaz ni Modo en vivo.
   - **Sincronización bidireccional sin saltos**: los cambios en la Mac se ven en los teléfonos y al revés; con dos teléfonos moviendo el mismo canal gana el último valor y todos lo muestran. El cliente envía de uno en uno por pista (máximo 3 peticiones simultáneas de volumen), conservando solo el valor más reciente y aplicando siempre el final.
   - **Canal «Indicaciones» (`CueTrackSupport`)**: cuando la canción cargada incluye la pista generada «Indicaciones», aparece como un canal más justo junto a la guía. Su volumen y silencio se guardan en `CueStore` (nunca en `library.json`) a través de `AppSessionStore`; si el archivo de indicaciones está en solo lectura (versión futura, ilegible o permisos de solo lectura), responde con un error claro en español sin tocar memoria ni disco.
@@ -214,7 +227,7 @@ La aplicación está compilada de forma nativa para **Apple Silicon (`arm64`)** 
      xattr -cr /Applications/Secuencias.app
      codesign --force --deep --sign - /Applications/Secuencias.app
      ```
-3. **Configurar interfaz de audio**: conecta la Behringer UMC1820 (o cualquier interfaz USB compatible), abre **Secuencias**, entra en **Salidas de audio y tono de prueba** en la barra superior, selecciona la interfaz (la app verificará y solicitará 48 kHz automáticamente), revisa la asignación de cada bus y pulsa **Confirmar ruta**.
+3. **Configurar interfaz de audio**: conecta la Behringer UMC1820 (o cualquier interfaz USB compatible), abre **Secuencias**, entra en **Salidas de audio y tono de prueba** en la barra superior, selecciona la interfaz (si admite 48 kHz y está en otra frecuencia, pulsa **«Cambiar a 48 kHz»**; si solo admite 44.1 kHz, p. ej. un parlante Bluetooth para ensayo, la app convertirá al final de la mezcla con aviso), revisa la asignación de cada pista y pulsa **Confirmar ruta**.
 4. **En el culto**: activa **MODO EN VIVO** antes de comenzar para bloquear cualquier edición accidental e impedir que la MacBook entre en reposo.
 
 > Los datos locales (biblioteca convertida a 48 kHz, setlists, ruteo por interfaz y caché de formas de onda) se guardan automáticamente en `~/Library/Application Support/Secuencias`.

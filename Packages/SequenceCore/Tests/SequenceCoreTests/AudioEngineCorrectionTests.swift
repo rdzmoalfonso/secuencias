@@ -1181,9 +1181,13 @@ private final class CrossingAudioOutputBackend: AudioOutputBackend, @unchecked S
     @discardableResult
     func selectDevice(uid: String) throws -> AudioOutputDeviceInfo { try inner.selectDevice(uid: uid) }
 
+    func refreshCurrentDevice() -> AudioOutputDeviceInfo? {
+        inner.refreshCurrentDevice()
+    }
+
     @discardableResult
-    func ensureSampleRate(_ targetSampleRate: Double) throws -> AudioOutputDeviceInfo {
-        try inner.ensureSampleRate(targetSampleRate)
+    func setSampleRate(_ targetSampleRate: Double) throws -> AudioOutputDeviceInfo {
+        try inner.setSampleRate(targetSampleRate)
     }
 
     func start(enginePointer: OpaquePointer) throws { try inner.start(enginePointer: enginePointer) }

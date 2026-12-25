@@ -23,7 +23,7 @@ public struct AudioRoutingSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Salidas de audio y tono de prueba")
                         .font(.title2.bold())
-                    Text("Las salidas se eligen en cada pista de la consola y se guardan por canción y por interfaz. Frecuencia requerida: 48 kHz.")
+                    Text("Las salidas se eligen en cada pista de la consola y se guardan por canción y por interfaz. Frecuencia recomendada para vivo: 48 kHz.")
                         .font(.system(size: 12))
                         .foregroundStyle(LiveTheme.textSecondary)
                 }
@@ -101,6 +101,79 @@ public struct AudioRoutingSheet: View {
                 }
             }
             .stageCard(padding: 12)
+
+            // Estado de frecuencia de la interfaz activa (B.1 y B.4)
+            if let device = activeDevice {
+                switch store.snapshot.outputSampleRateMode {
+                case .native48kHz:
+                    EmptyView()
+                case .awaitingSwitchTo48kHz(let currentRate):
+                    HStack(spacing: 12) {
+                        Image(systemName: "waveform.badge.exclamationmark")
+                            .font(.system(size: 18, weight: .bold))
+                            .foregroundStyle(LiveTheme.accentWarning)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("«\(device.name)» está en \(TimeFormatting.sampleRate(currentRate)) y admite 48 kHz")
+                                .font(.system(size: 12.5, weight: .bold))
+                                .foregroundStyle(LiveTheme.textPrimary)
+                            Text("Secuencias no cambia la frecuencia sin tu permiso porque afecta a otras apps que usan este dispositivo.")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(LiveTheme.textSecondary)
+                        }
+                        Spacer()
+                        Button("Cambiar a 48 kHz") {
+                            Task {
+                                await store.switchActiveDeviceSampleRateTo48kHz()
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(LiveTheme.accentWarning)
+                        .disabled(store.snapshot.transportState.isActivelyPlaying)
+                    }
+                    .padding(11)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(LiveTheme.accentWarning.opacity(0.16))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(LiveTheme.accentWarning.opacity(0.65), lineWidth: 1)
+                            )
+                    )
+                case .convertingForRehearsal(let outputRate):
+                    let accent = device.isBluetooth ? LiveTheme.accentWarning : LiveTheme.accentCue
+                    HStack(spacing: 10) {
+                        Image(systemName: device.isBluetooth ? "wave.3.right.circle.fill" : "arrow.triangle.2.circlepath.circle.fill")
+                            .font(.system(size: 18, weight: .bold))
+                            .foregroundStyle(accent)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(
+                                device.isBluetooth
+                                    ? "Convirtiendo 48 kHz → \(TimeFormatting.sampleRate(outputRate)) (solo para ensayo • Bluetooth con retraso)"
+                                    : "Convirtiendo 48 kHz → \(TimeFormatting.sampleRate(outputRate)) (solo para ensayo)"
+                            )
+                            .font(.system(size: 12.5, weight: .bold))
+                            .foregroundStyle(LiveTheme.textPrimary)
+                            Text(
+                                device.isBluetooth
+                                    ? "«\(device.name)» no admite 48 kHz. Se convierte al final de la mezcla manteniendo todas las pistas alineadas. Por ser Bluetooth suena con retraso; úsalo solo para ensayo."
+                                    : "«\(device.name)» no admite 48 kHz. Se convierte al final de la mezcla manteniendo todas las pistas alineadas (recomendado solo para ensayo)."
+                            )
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(LiveTheme.textSecondary)
+                        }
+                        Spacer()
+                    }
+                    .padding(11)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(accent.opacity(0.15))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(accent.opacity(0.55), lineWidth: 1)
+                            )
+                    )
+                }
+            }
 
             // Avisos de revisión o salidas inexistentes
             if let validation, !validation.isValid {
@@ -374,16 +447,27 @@ public struct AudioRoutingSheet: View {
                                 .background(Capsule().fill(LiveTheme.accentWarning.opacity(0.22)))
                                 .foregroundStyle(LiveTheme.accentWarning)
                         }
+                        if device.isBluetooth {
+                            Text("Bluetooth • con retraso")
+                                .font(.system(size: 10, weight: .bold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(LiveTheme.accentWarning.opacity(0.22)))
+                                .foregroundStyle(LiveTheme.accentWarning)
+                        }
                     }
                     HStack(spacing: 10) {
                         Text("\(device.outputChannelCount) canales de salida")
                         Text("Actual: \(TimeFormatting.sampleRate(device.nominalSampleRate))")
-                        if device.supports48kHz {
-                            Text("Admite 48 kHz")
+                        if device.isOperatingAt48kHz {
+                            Text("Nativo 48 kHz")
                                 .foregroundStyle(LiveTheme.accentPlay)
+                        } else if device.supports48kHz {
+                            Text("Admite 48 kHz (requiere cambiar)")
+                                .foregroundStyle(LiveTheme.accentWarning)
                         } else {
-                            Text("No admite 48 kHz")
-                                .foregroundStyle(LiveTheme.accentDanger)
+                            Text("Conversión para ensayo")
+                                .foregroundStyle(LiveTheme.accentCue)
                         }
                     }
                     .font(.system(size: 11))

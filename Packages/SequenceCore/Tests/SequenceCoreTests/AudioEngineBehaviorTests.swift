@@ -222,7 +222,9 @@ final class AudioEngineBehaviorTests: XCTestCase {
         XCTAssertEqual(resumedOut[6][400], 0.4, accuracy: 1e-4)
     }
 
-    /// Detecta frecuencia distinta de 48 kHz, pide 48 kHz y bloquea con mensaje claro si el dispositivo no la soporta.
+    /// B.1/B.2/B.5: Nunca cambia la frecuencia sin permiso si el dispositivo admite 48 kHz;
+    /// ofrece cambiar explícitamente a 48 kHz; detiene con aviso si cambia durante reproducción;
+    /// y convierte en C al final de la mezcla si el dispositivo solo soporta 44.1 kHz.
     func testSampleRateEnforcementRequests48kHzAndBlocksUnsupportedDevices() throws {
         let totalFrames: Int64 = 12_000
         let fileURL = tempDir.appendingPathComponent("sr.wav")
@@ -242,7 +244,8 @@ final class AudioEngineBehaviorTests: XCTestCase {
             name: "Interfaz Solo 44.1",
             outputChannelCount: 2,
             nominalSampleRate: 44_100,
-            supportedSampleRates: [44_100]
+            supportedSampleRates: [44_100],
+            isBluetooth: true
         )
 
         let backend = SimulatedAudioOutputBackend(devices: [switchableDevice, locked44kDevice])
@@ -250,11 +253,28 @@ final class AudioEngineBehaviorTests: XCTestCase {
         let recorder = EventRecorder()
         engine.onEvent = { recorder.append($0) }
 
-        // 1) Interfaz a 44.1 kHz capaz de cambiar a 48 kHz -> cambia a 48 kHz y reproduce correctamente.
+        // 1) Interfaz a 44.1 kHz capaz de cambiar a 48 kHz: NO cambia sola; play() exige acción explícita.
         _ = try engine.selectOutputDevice(uid: switchableDevice.uid)
+        XCTAssertEqual(backend.currentDevice?.nominalSampleRate, 44_100, "No debe cambiar la frecuencia al seleccionar")
+        XCTAssertEqual(engine.snapshot().outputSampleRateMode, .awaitingSwitchTo48kHz(currentSampleRate: 44_100))
+
         try engine.loadSong(song, audioURLResolver: { _ in fileURL })
+        XCTAssertThrowsError(try engine.play()) { error in
+            XCTAssertEqual(
+                error as? SequenceCoreError,
+                .sampleRateSwitchRequired(deviceName: switchableDevice.name, currentSampleRate: 44_100, targetSampleRate: 48_000)
+            )
+        }
+        XCTAssertEqual(backend.currentDevice?.nominalSampleRate, 44_100, "play() no debe cambiar la frecuencia sin permiso")
+        XCTAssertEqual(engine.snapshot().transportState, .stopped)
+
+        // Tras la acción explícita «Cambiar a 48 kHz», cambia a 48 kHz y reproduce sin convertidor.
+        let switched = try engine.switchDeviceSampleRateTo48kHz()
+        XCTAssertEqual(switched.nominalSampleRate, 48_000)
+        XCTAssertFalse(engine.isSampleRateConverterActive())
         try engine.play()
-        XCTAssertEqual(backend.currentDevice?.nominalSampleRate, 48_000)
+        _ = backend.renderTotalFrames(512, blockSize: 256)
+        XCTAssertEqual(engine.snapshot().transportState, .playing)
 
         // Si un proceso externo cambia la frecuencia durante la reproducción -> se detiene y avisa.
         backend.simulateExternalSampleRateChange(to: 44_100)
@@ -266,15 +286,15 @@ final class AudioEngineBehaviorTests: XCTestCase {
             return false
         })
 
-        // 2) Interfaz bloqueada en 44.1 kHz -> rechaza iniciar con error claro, nunca reproduce a otra velocidad/tono.
+        // 2) Interfaz bloqueada en 44.1 kHz (no admite 48 kHz) -> convierte en vivo en C para ensayo sin tocar su frecuencia.
         _ = try engine.selectOutputDevice(uid: locked44kDevice.uid)
-        XCTAssertThrowsError(try engine.play()) { error in
-            XCTAssertEqual(
-                error as? SequenceCoreError,
-                .sampleRateMismatch(deviceName: locked44kDevice.name, actualSampleRate: 44_100, requiredSampleRate: 48_000)
-            )
-        }
-        XCTAssertEqual(engine.snapshot().transportState, .stopped)
+        XCTAssertEqual(backend.currentDevice?.nominalSampleRate, 44_100)
+        XCTAssertEqual(engine.snapshot().outputSampleRateMode, .convertingForRehearsal(outputSampleRate: 44_100))
+        XCTAssertTrue(engine.isSampleRateConverterActive())
+        try engine.play()
+        let out44 = backend.renderTotalFrames(1_024, blockSize: 256)
+        XCTAssertEqual(engine.snapshot().transportState, .playing)
+        XCTAssertGreaterThan(out44[1][600], 0.25, "Debe reproducir audio convertido a 44.1 kHz por la salida de música")
     }
 
     /// R3: Impedir que la Mac duerma mientras haya un setlist en modo en vivo.

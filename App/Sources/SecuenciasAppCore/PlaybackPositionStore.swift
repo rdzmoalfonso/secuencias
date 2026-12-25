@@ -67,6 +67,9 @@ public struct EngineStructuralState: Equatable, Sendable {
     public var isPreventingSleep: Bool
     public var deviceConnectionState: DeviceConnectionState
     public var activeDevice: AudioOutputDeviceInfo?
+    public var outputSampleRateMode: OutputSampleRateMode
+    public var isConvertingSampleRate: Bool
+    public var canSwitchDeviceTo48kHz: Bool
     public var routingValidation: RoutingValidationResult?
     public var requiresRoutingReview: Bool
 
@@ -83,6 +86,9 @@ public struct EngineStructuralState: Equatable, Sendable {
         self.isPreventingSleep = snapshot.isPreventingSleep
         self.deviceConnectionState = snapshot.deviceConnectionState
         self.activeDevice = snapshot.activeDevice
+        self.outputSampleRateMode = snapshot.outputSampleRateMode
+        self.isConvertingSampleRate = snapshot.isConvertingSampleRate
+        self.canSwitchDeviceTo48kHz = snapshot.canSwitchDeviceTo48kHz
         self.routingValidation = snapshot.routingValidation
         self.requiresRoutingReview = snapshot.requiresRoutingReview
     }

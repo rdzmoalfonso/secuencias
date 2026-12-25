@@ -4,10 +4,10 @@ import Foundation
 #if os(macOS)
 import CoreAudio
 
-/// Backend de salida multicanal directa sobre Core Audio HAL en macOS (R3, R4).
+/// Backend de salida multicanal directa sobre Core Audio HAL en macOS (R3, R4, Entrega 3B Parte 3).
 /// - Registra directamente `seq_hal_io_proc` (C puro) como `AudioDeviceIOProc`: cero Swift/ARC en el hilo de audio.
 /// - Funciona con cualquier interfaz reconocida por macOS y expone todos sus canales sin asumir que son analógicos.
-/// - Detecta y solicita 48 kHz; si el dispositivo no lo soporta, bloquea el inicio para no alterar velocidad ni tono.
+/// - Jamás cambia la frecuencia del dispositivo por su cuenta: solo la cambia cuando el usuario solicita `setSampleRate`.
 /// - Detecta desconexión y reconexión; jamás cambia automáticamente a las bocinas de la Mac.
 public final class CoreAudioHALOutputBackend: AudioOutputBackend, @unchecked Sendable {
     private let lock = NSLock()
@@ -76,8 +76,24 @@ public final class CoreAudioHALOutputBackend: AudioOutputBackend, @unchecked Sen
         return match.info
     }
 
+    public func refreshCurrentDevice() -> AudioOutputDeviceInfo? {
+        let deviceID: AudioDeviceID = lock.withLock { activeDeviceID }
+        guard deviceID != kAudioObjectUnknown else {
+            return lock.withLock { activeDeviceInfo }
+        }
+        guard let refreshed = Self.queryDeviceInfo(deviceID: deviceID) else {
+            return lock.withLock { activeDeviceInfo }
+        }
+        lock.withLock {
+            if activeDeviceID == deviceID {
+                activeDeviceInfo = refreshed
+            }
+        }
+        return refreshed
+    }
+
     @discardableResult
-    public func ensureSampleRate(_ targetSampleRate: Double) throws -> AudioOutputDeviceInfo {
+    public func setSampleRate(_ targetSampleRate: Double) throws -> AudioOutputDeviceInfo {
         let (deviceID, currentInfo): (AudioDeviceID, AudioOutputDeviceInfo) = try lock.withLock {
             guard activeDeviceID != kAudioObjectUnknown, let info = activeDeviceInfo else {
                 throw SequenceCoreError.audioDeviceNotFound(watchedDeviceUID ?? "(ninguna)")
@@ -152,8 +168,10 @@ public final class CoreAudioHALOutputBackend: AudioOutputBackend, @unchecked Sen
     }
 
     public func start(enginePointer: OpaquePointer) throws {
-        // Garantizar 48 kHz antes de abrir el flujo de salida.
-        let verifiedInfo = try ensureSampleRate(LibraryAudioFormat.sampleRate)
+        // Consultar el estado real sin cambiar jamás la frecuencia del dispositivo por nuestra cuenta.
+        guard let verifiedInfo = refreshCurrentDevice() else {
+            throw SequenceCoreError.audioDeviceNotFound(watchedDeviceUID ?? "(ninguna)")
+        }
         guard verifiedInfo.outputChannelCount > 0 else {
             throw SequenceCoreError.audioBackendFailed("La interfaz «\(verifiedInfo.name)» no expone canales de salida.")
         }
@@ -500,7 +518,10 @@ public final class CoreAudioHALOutputBackend: AudioOutputBackend, @unchecked Sen
 
         let nominalRate = queryNominalSampleRate(deviceID: deviceID) ?? LibraryAudioFormat.sampleRate
         let supportedRates = querySupportedSampleRates(deviceID: deviceID, fallbackRate: nominalRate)
-        let isBuiltIn = queryIsBuiltIn(deviceID: deviceID)
+        let transportType = queryTransportType(deviceID: deviceID)
+        let isBuiltIn = (transportType == kAudioDeviceTransportTypeBuiltIn)
+        let isBluetooth = (transportType == kAudioDeviceTransportTypeBluetooth
+            || transportType == kAudioDeviceTransportTypeBluetoothLE)
         let channelNames = queryOutputChannelNames(deviceID: deviceID, channelCount: outputChannels)
 
         return AudioOutputDeviceInfo(
@@ -511,7 +532,8 @@ public final class CoreAudioHALOutputBackend: AudioOutputBackend, @unchecked Sen
             channelNames: channelNames,
             nominalSampleRate: nominalRate,
             supportedSampleRates: supportedRates,
-            isBuiltIn: isBuiltIn
+            isBuiltIn: isBuiltIn,
+            isBluetooth: isBluetooth
         )
     }
 
@@ -611,7 +633,7 @@ public final class CoreAudioHALOutputBackend: AudioOutputBackend, @unchecked Sen
         return rates.sorted()
     }
 
-    private static func queryIsBuiltIn(deviceID: AudioDeviceID) -> Bool {
+    private static func queryTransportType(deviceID: AudioDeviceID) -> UInt32? {
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyTransportType,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -620,9 +642,9 @@ public final class CoreAudioHALOutputBackend: AudioOutputBackend, @unchecked Sen
         var transportType: UInt32 = 0
         var size = UInt32(MemoryLayout<UInt32>.size)
         guard AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &transportType) == noErr else {
-            return false
+            return nil
         }
-        return transportType == kAudioDeviceTransportTypeBuiltIn
+        return transportType
     }
 
     private static func queryOutputStreams(deviceID: AudioDeviceID) -> [AudioStreamID] {

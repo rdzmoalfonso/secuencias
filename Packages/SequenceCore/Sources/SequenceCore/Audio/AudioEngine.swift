@@ -26,6 +26,8 @@ public final class AudioEngine: @unchecked Sendable {
     private var loadedRoutesByDeck: [Int32: [UUID: OutputChannelAssignment]] = [:]
 
     private var activeDevice: AudioOutputDeviceInfo?
+    private var outputSampleRateMode: OutputSampleRateMode = .native48kHz
+    private var activeConfiguredOutputSampleRate: Double = LibraryAudioFormat.sampleRate
     private var currentDeviceConfig: DeviceAudioConfiguration?
     private var currentProfile: DeviceRoutingProfile?
     private var currentRoutingValidation: RoutingValidationResult?
@@ -128,12 +130,30 @@ public final class AudioEngine: @unchecked Sendable {
             )
         }
 
-        let (finalReport, handler): (DeviceSwitchReport, (@Sendable (AudioEngineEvent) -> Void)?) = lock.withLock {
+        let (finalReport, sampleRateMode, handler): (
+            DeviceSwitchReport,
+            OutputSampleRateMode,
+            (@Sendable (AudioEngineEvent) -> Void)?
+        ) = lock.withLock {
             let sameDevice = (activeDevice?.uid == selected.uid)
             activeDevice = selected
+            let mode = Self.resolveSampleRateMode(for: selected)
+            outputSampleRateMode = mode
             currentDeviceConfig = baseReport.deviceConfiguration
             currentProfile = baseReport.profile
             deviceConnectionState = .connected(selected)
+
+            let targetEngineRate: Double
+            switch mode {
+            case .convertingForRehearsal(let rate):
+                targetEngineRate = rate
+            case .native48kHz, .awaitingSwitchTo48kHz:
+                targetEngineRate = LibraryAudioFormat.sampleRate
+            }
+            if targetEngineRate >= 8_000.0 && targetEngineRate <= 384_000.0 {
+                _ = seq_engine_configure_output_sample_rate(enginePtr, UInt32(targetEngineRate.rounded()))
+                activeConfiguredOutputSampleRate = targetEngineRate
+            }
 
             let masterVol = MixerGainBounds.clamp(baseReport.deviceConfiguration.masterVolume)
             inMemoryMasterVolumeByDeviceUID[selected.uid] = masterVol
@@ -163,14 +183,80 @@ public final class AudioEngine: @unchecked Sendable {
                 validation: validation,
                 requiresRoutingReview: reviewNeeded
             )
-            return (report, eventHandler)
+            return (report, mode, eventHandler)
         }
 
         handler?(.deviceChanged(finalReport))
         if !finalReport.validation.isValid {
             handler?(.routingInvalidated(finalReport.validation))
         }
+        switch sampleRateMode {
+        case .native48kHz:
+            break
+        case .awaitingSwitchTo48kHz(let currentRate):
+            let msg = Self.formatSampleRateSwitchMessageES(deviceName: selected.name, currentSampleRate: currentRate)
+            handler?(.sampleRateSwitchRequired(deviceName: selected.name, currentSampleRate: currentRate, messageES: msg))
+        case .convertingForRehearsal(let outputRate):
+            let msg = Self.formatRehearsalConversionMessageES(
+                deviceName: selected.name,
+                outputSampleRate: outputRate,
+                isBluetooth: selected.isBluetooth
+            )
+            handler?(.sampleRateConversionChanged(
+                deviceName: selected.name,
+                outputSampleRate: outputRate,
+                isBluetooth: selected.isBluetooth,
+                isActive: true,
+                messageES: msg
+            ))
+        }
         return finalReport
+    }
+
+    /// Cambia explícitamente la frecuencia de la interfaz activa a 48 kHz bajo acción del usuario (B.1).
+    /// Nunca se llama automáticamente sin que el operador pulse «Cambiar a 48 kHz».
+    @discardableResult
+    public func switchDeviceSampleRateTo48kHz() throws -> AudioOutputDeviceInfo {
+        pollEngineTransitions()
+        let cSnap = seq_engine_get_snapshot(enginePtr)
+        let state = Self.swiftTransportState(cSnap.transport_state)
+        guard !state.isActivelyPlaying else {
+            throw SequenceCoreError.audioBackendFailed("Detén la reproducción antes de cambiar la frecuencia de la interfaz a 48 kHz.")
+        }
+
+        backend.stop()
+        let updated = try backend.setSampleRate(LibraryAudioFormat.sampleRate)
+
+        let handler: (@Sendable (AudioEngineEvent) -> Void)? = lock.withLock {
+            activeDevice = updated
+            outputSampleRateMode = Self.resolveSampleRateMode(for: updated)
+            deviceConnectionState = .connected(updated)
+            _ = seq_engine_configure_output_sample_rate(enginePtr, UInt32(SEQ_SAMPLE_RATE))
+            activeConfiguredOutputSampleRate = LibraryAudioFormat.sampleRate
+            if currentRoutingValidation?.isValid != false {
+                lastAlertMessageES = nil
+            }
+            return eventHandler
+        }
+
+        handler?(.sampleRateConversionChanged(
+            deviceName: updated.name,
+            outputSampleRate: updated.nominalSampleRate,
+            isBluetooth: updated.isBluetooth,
+            isActive: false,
+            messageES: ""
+        ))
+        return updated
+    }
+
+    /// Indica si el convertidor de frecuencia en C está activo (falso a 48 kHz).
+    public func isSampleRateConverterActive() -> Bool {
+        seq_engine_is_resampling_active(enginePtr)
+    }
+
+    /// Frecuencia de salida configurada en el motor C en Hz.
+    public func configuredOutputSampleRateHz() -> Double {
+        Double(seq_engine_get_output_sample_rate(enginePtr))
     }
 
     /// Marca como revisada la ruta de salidas tras un cambio de interfaz.
@@ -857,24 +943,89 @@ public final class AudioEngine: @unchecked Sendable {
             break
         }
 
-        let verifiedDevice: AudioOutputDeviceInfo
-        do {
-            verifiedDevice = try backend.ensureSampleRate(LibraryAudioFormat.sampleRate)
-        } catch let error as SequenceCoreError {
-            if case .sampleRateMismatch(let name, let actual, _) = error {
-                let message = error.localizedDescription
-                let handler: (@Sendable (AudioEngineEvent) -> Void)? = lock.withLock {
-                    lastAlertMessageES = message
-                    return eventHandler
-                }
-                handler?(.sampleRateError(deviceName: name, actualSampleRate: actual, messageES: message))
+        let liveDevice: AudioOutputDeviceInfo = try lock.withLock {
+            if let refreshed = backend.refreshCurrentDevice() {
+                return refreshed
             }
-            throw error
+            guard let existing = activeDevice else {
+                throw SequenceCoreError.audioDeviceNotFound("(ninguna seleccionada)")
+            }
+            return existing
         }
 
-        lock.withLock {
-            activeDevice = verifiedDevice
-            deviceConnectionState = .connected(verifiedDevice)
+        let mode = Self.resolveSampleRateMode(for: liveDevice)
+        switch mode {
+        case .awaitingSwitchTo48kHz(let currentRate):
+            let msg = Self.formatSampleRateSwitchMessageES(deviceName: liveDevice.name, currentSampleRate: currentRate)
+            let handler: (@Sendable (AudioEngineEvent) -> Void)? = lock.withLock {
+                activeDevice = liveDevice
+                outputSampleRateMode = mode
+                lastAlertMessageES = msg
+                return eventHandler
+            }
+            handler?(.sampleRateSwitchRequired(deviceName: liveDevice.name, currentSampleRate: currentRate, messageES: msg))
+            throw SequenceCoreError.sampleRateSwitchRequired(
+                deviceName: liveDevice.name,
+                currentSampleRate: currentRate,
+                targetSampleRate: LibraryAudioFormat.sampleRate
+            )
+
+        case .native48kHz:
+            let needsReconfig = lock.withLock {
+                abs(activeConfiguredOutputSampleRate - LibraryAudioFormat.sampleRate) > 1.0
+                    || seq_engine_get_output_sample_rate(enginePtr) != UInt32(SEQ_SAMPLE_RATE)
+            }
+            if needsReconfig {
+                if backend.isRunning {
+                    backend.stop()
+                }
+                let rc = seq_engine_configure_output_sample_rate(enginePtr, UInt32(SEQ_SAMPLE_RATE))
+                guard rc == SEQ_ERR_OK.rawValue else {
+                    throw SequenceCoreError.audioBackendFailed("No se pudo configurar el motor de audio a 48 kHz.")
+                }
+            }
+            lock.withLock {
+                activeDevice = liveDevice
+                outputSampleRateMode = .native48kHz
+                activeConfiguredOutputSampleRate = LibraryAudioFormat.sampleRate
+                deviceConnectionState = .connected(liveDevice)
+            }
+
+        case .convertingForRehearsal(let outputRate):
+            guard outputRate >= 8_000.0 && outputRate <= 384_000.0 else {
+                let err = SequenceCoreError.sampleRateMismatch(
+                    deviceName: liveDevice.name,
+                    actualSampleRate: outputRate,
+                    requiredSampleRate: LibraryAudioFormat.sampleRate
+                )
+                let msg = err.localizedDescription
+                let handler: (@Sendable (AudioEngineEvent) -> Void)? = lock.withLock {
+                    lastAlertMessageES = msg
+                    return eventHandler
+                }
+                handler?(.sampleRateError(deviceName: liveDevice.name, actualSampleRate: outputRate, messageES: msg))
+                throw err
+            }
+            let targetRateU32 = UInt32(outputRate.rounded())
+            let needsReconfig = lock.withLock {
+                abs(activeConfiguredOutputSampleRate - outputRate) > 1.0
+                    || seq_engine_get_output_sample_rate(enginePtr) != targetRateU32
+            }
+            if needsReconfig {
+                if backend.isRunning {
+                    backend.stop()
+                }
+                let rc = seq_engine_configure_output_sample_rate(enginePtr, targetRateU32)
+                guard rc == SEQ_ERR_OK.rawValue else {
+                    throw SequenceCoreError.audioBackendFailed("No se pudo preparar el convertidor de frecuencia a \(targetRateU32) Hz.")
+                }
+            }
+            lock.withLock {
+                activeDevice = liveDevice
+                outputSampleRateMode = mode
+                activeConfiguredOutputSampleRate = outputRate
+                deviceConnectionState = .connected(liveDevice)
+            }
         }
 
         if !backend.isRunning {
@@ -1070,7 +1221,55 @@ public final class AudioEngine: @unchecked Sendable {
             )
         }
 
-        _ = try backend.ensureSampleRate(LibraryAudioFormat.sampleRate)
+        let liveDevice = backend.refreshCurrentDevice() ?? device
+        let mode = Self.resolveSampleRateMode(for: liveDevice)
+        switch mode {
+        case .awaitingSwitchTo48kHz(let currentRate):
+            let msg = Self.formatSampleRateSwitchMessageES(deviceName: liveDevice.name, currentSampleRate: currentRate)
+            let handler: (@Sendable (AudioEngineEvent) -> Void)? = lock.withLock {
+                activeDevice = liveDevice
+                outputSampleRateMode = mode
+                lastAlertMessageES = msg
+                return eventHandler
+            }
+            handler?(.sampleRateSwitchRequired(deviceName: liveDevice.name, currentSampleRate: currentRate, messageES: msg))
+            throw SequenceCoreError.sampleRateSwitchRequired(
+                deviceName: liveDevice.name,
+                currentSampleRate: currentRate,
+                targetSampleRate: LibraryAudioFormat.sampleRate
+            )
+
+        case .native48kHz:
+            if seq_engine_get_output_sample_rate(enginePtr) != UInt32(SEQ_SAMPLE_RATE) {
+                if backend.isRunning { backend.stop() }
+                _ = seq_engine_configure_output_sample_rate(enginePtr, UInt32(SEQ_SAMPLE_RATE))
+            }
+            lock.withLock {
+                activeDevice = liveDevice
+                outputSampleRateMode = .native48kHz
+                activeConfiguredOutputSampleRate = LibraryAudioFormat.sampleRate
+            }
+
+        case .convertingForRehearsal(let outputRate):
+            guard outputRate >= 8_000.0 && outputRate <= 384_000.0 else {
+                throw SequenceCoreError.sampleRateMismatch(
+                    deviceName: liveDevice.name,
+                    actualSampleRate: outputRate,
+                    requiredSampleRate: LibraryAudioFormat.sampleRate
+                )
+            }
+            let targetRateU32 = UInt32(outputRate.rounded())
+            if seq_engine_get_output_sample_rate(enginePtr) != targetRateU32 {
+                if backend.isRunning { backend.stop() }
+                _ = seq_engine_configure_output_sample_rate(enginePtr, targetRateU32)
+            }
+            lock.withLock {
+                activeDevice = liveDevice
+                outputSampleRateMode = mode
+                activeConfiguredOutputSampleRate = outputRate
+            }
+        }
+
         if !backend.isRunning {
             try backend.start(enginePointer: enginePtr)
         }
@@ -1322,6 +1521,7 @@ public final class AudioEngine: @unchecked Sendable {
                 isPreventingSleep: sleepController.isPreventingSleep,
                 deviceConnectionState: deviceConnectionState,
                 activeDevice: activeDevice,
+                outputSampleRateMode: outputSampleRateMode,
                 routingValidation: currentRoutingValidation,
                 requiresRoutingReview: requiresRoutingReview
             )
@@ -1331,6 +1531,7 @@ public final class AudioEngine: @unchecked Sendable {
     public func diagnostics() -> AudioDiagnosticsSnapshot {
         pollEngineTransitions()
         let cDiag = seq_engine_get_diagnostics(enginePtr)
+        let isConverting = seq_engine_is_resampling_active(enginePtr)
         return lock.withLock {
             AudioDiagnosticsSnapshot(
                 underrunCount: cDiag.underrun_count,
@@ -1342,6 +1543,9 @@ public final class AudioEngine: @unchecked Sendable {
                 lastCallbackDurationMicroseconds: cDiag.last_callback_duration_us,
                 maxCallbackDurationMicroseconds: cDiag.max_callback_duration_us,
                 sampleRate: activeDevice?.nominalSampleRate ?? LibraryAudioFormat.sampleRate,
+                internalSampleRate: LibraryAudioFormat.sampleRate,
+                isSampleRateConverting: isConverting,
+                outputSampleRateMode: outputSampleRateMode,
                 outputChannelCount: activeDevice?.outputChannelCount ?? 0,
                 deviceName: activeDevice?.name,
                 deviceConnectionState: deviceConnectionState,
@@ -1437,6 +1641,7 @@ public final class AudioEngine: @unchecked Sendable {
             let handler: (@Sendable (AudioEngineEvent) -> Void)? = lock.withLock {
                 deviceConnectionState = .disconnected(deviceUID: uid, deviceName: name, wasPlaying: wasPlaying)
                 activeDevice = nil
+                outputSampleRateMode = .native48kHz
                 lastAlertMessageES = message
                 return eventHandler
             }
@@ -1447,8 +1652,23 @@ public final class AudioEngine: @unchecked Sendable {
             seq_engine_stop(enginePtr, true)
             let message = "Se reconectó la interfaz de audio «\(device.name)». La reproducción permanece detenida hasta que presiones Reproducir."
 
-            let (validation, handler): (RoutingValidationResult?, (@Sendable (AudioEngineEvent) -> Void)?) = lock.withLock {
+            let (validation, mode, handler): (
+                RoutingValidationResult?,
+                OutputSampleRateMode,
+                (@Sendable (AudioEngineEvent) -> Void)?
+            ) = lock.withLock {
                 activeDevice = device
+                let resolvedMode = Self.resolveSampleRateMode(for: device)
+                outputSampleRateMode = resolvedMode
+                let targetRate: Double
+                switch resolvedMode {
+                case .convertingForRehearsal(let r): targetRate = r
+                case .native48kHz, .awaitingSwitchTo48kHz: targetRate = LibraryAudioFormat.sampleRate
+                }
+                if targetRate >= 8_000.0 && targetRate <= 384_000.0 {
+                    _ = seq_engine_configure_output_sample_rate(enginePtr, UInt32(targetRate.rounded()))
+                    activeConfiguredOutputSampleRate = targetRate
+                }
                 deviceConnectionState = .reconnectedAwaitingOperator(device)
                 lastAlertMessageES = message
                 let val = validateActiveSongRoutingLocked(device: device)
@@ -1456,23 +1676,47 @@ public final class AudioEngine: @unchecked Sendable {
                 if !val.isValid {
                     requiresRoutingReview = true
                 }
-                return (val, eventHandler)
+                return (val, resolvedMode, eventHandler)
             }
 
             handler?(.deviceReconnectedAwaitingOperator(device: device, messageES: message))
             if let validation, !validation.isValid {
                 handler?(.routingInvalidated(validation))
             }
+            switch mode {
+            case .native48kHz:
+                break
+            case .awaitingSwitchTo48kHz(let rate):
+                let msg = Self.formatSampleRateSwitchMessageES(deviceName: device.name, currentSampleRate: rate)
+                handler?(.sampleRateSwitchRequired(deviceName: device.name, currentSampleRate: rate, messageES: msg))
+            case .convertingForRehearsal(let rate):
+                let msg = Self.formatRehearsalConversionMessageES(deviceName: device.name, outputSampleRate: rate, isBluetooth: device.isBluetooth)
+                handler?(.sampleRateConversionChanged(deviceName: device.name, outputSampleRate: rate, isBluetooth: device.isBluetooth, isActive: true, messageES: msg))
+            }
 
         case .sampleRateChanged(_, let newSampleRate):
-            guard abs(newSampleRate - LibraryAudioFormat.sampleRate) > 1.0 else { return }
-            seq_engine_stop(enginePtr, true)
-            backend.stop()
+            let cSnap = seq_engine_get_snapshot(enginePtr)
+            let wasPlaying = Self.swiftTransportState(cSnap.transport_state).isActivelyPlaying
+            let wasRunning = backend.isRunning
+            let configuredRate = lock.withLock { activeConfiguredOutputSampleRate }
+            let changedWhileActive = (wasPlaying || wasRunning) && abs(newSampleRate - configuredRate) > 1.0
 
-            let (name, handler): (String, (@Sendable (AudioEngineEvent) -> Void)?) = lock.withLock {
-                let deviceName = activeDevice?.name ?? "interfaz de audio"
-                if let existing = activeDevice {
-                    activeDevice = AudioOutputDeviceInfo(
+            if changedWhileActive {
+                seq_engine_stop(enginePtr, true)
+                backend.stop()
+            }
+
+            let refreshedFromBackend = backend.refreshCurrentDevice()
+            let (updatedDevice, newMode, handler): (
+                AudioOutputDeviceInfo?,
+                OutputSampleRateMode,
+                (@Sendable (AudioEngineEvent) -> Void)?
+            ) = lock.withLock {
+                let updated: AudioOutputDeviceInfo?
+                if let refreshed = refreshedFromBackend, abs(refreshed.nominalSampleRate - newSampleRate) <= 1.0 {
+                    updated = refreshed
+                } else if let existing = activeDevice {
+                    updated = AudioOutputDeviceInfo(
                         uid: existing.uid,
                         name: existing.name,
                         manufacturer: existing.manufacturer,
@@ -1480,16 +1724,74 @@ public final class AudioEngine: @unchecked Sendable {
                         channelNames: existing.channelNames,
                         nominalSampleRate: newSampleRate,
                         supportedSampleRates: existing.supportedSampleRates,
-                        isBuiltIn: existing.isBuiltIn
+                        isBuiltIn: existing.isBuiltIn,
+                        isBluetooth: existing.isBluetooth
                     )
+                } else {
+                    updated = refreshedFromBackend
                 }
-                let msg = "La interfaz «\(deviceName)» cambió a \(Int(newSampleRate.rounded())) Hz. Se detuvo la reproducción para evitar reproducir a otra velocidad o tono."
-                lastAlertMessageES = msg
-                return (deviceName, eventHandler)
+                activeDevice = updated
+                let mode = updated.map { Self.resolveSampleRateMode(for: $0) } ?? .native48kHz
+                outputSampleRateMode = mode
+
+                if !backend.isRunning {
+                    let targetRate: Double
+                    switch mode {
+                    case .convertingForRehearsal(let r): targetRate = r
+                    case .native48kHz, .awaitingSwitchTo48kHz: targetRate = LibraryAudioFormat.sampleRate
+                    }
+                    if targetRate >= 8_000.0 && targetRate <= 384_000.0 {
+                        _ = seq_engine_configure_output_sample_rate(enginePtr, UInt32(targetRate.rounded()))
+                        activeConfiguredOutputSampleRate = targetRate
+                    }
+                }
+
+                let deviceName = updated?.name ?? "interfaz de audio"
+                if changedWhileActive {
+                    let msg = "La interfaz «\(deviceName)» cambió a \(Int(newSampleRate.rounded())) Hz durante la reproducción. Se detuvo por seguridad para evitar alterar velocidad o tono."
+                    lastAlertMessageES = msg
+                } else if case .awaitingSwitchTo48kHz(let rate) = mode {
+                    lastAlertMessageES = Self.formatSampleRateSwitchMessageES(deviceName: deviceName, currentSampleRate: rate)
+                } else if case .native48kHz = mode, currentRoutingValidation?.isValid != false {
+                    lastAlertMessageES = nil
+                }
+                return (updated, mode, eventHandler)
             }
 
-            let message = "La interfaz «\(name)» cambió a \(Int(newSampleRate.rounded())) Hz. Se detuvo la reproducción para evitar reproducir a otra velocidad o tono."
-            handler?(.sampleRateError(deviceName: name, actualSampleRate: newSampleRate, messageES: message))
+            let deviceName = updatedDevice?.name ?? "interfaz de audio"
+            if changedWhileActive {
+                let message = "La interfaz «\(deviceName)» cambió a \(Int(newSampleRate.rounded())) Hz durante la reproducción. Se detuvo por seguridad para evitar alterar velocidad o tono."
+                handler?(.sampleRateError(deviceName: deviceName, actualSampleRate: newSampleRate, messageES: message))
+            }
+
+            switch newMode {
+            case .native48kHz:
+                handler?(.sampleRateConversionChanged(
+                    deviceName: deviceName,
+                    outputSampleRate: newSampleRate,
+                    isBluetooth: updatedDevice?.isBluetooth ?? false,
+                    isActive: false,
+                    messageES: ""
+                ))
+            case .awaitingSwitchTo48kHz(let rate):
+                let switchMsg = Self.formatSampleRateSwitchMessageES(deviceName: deviceName, currentSampleRate: rate)
+                if !changedWhileActive {
+                    handler?(.sampleRateSwitchRequired(deviceName: deviceName, currentSampleRate: rate, messageES: switchMsg))
+                }
+            case .convertingForRehearsal(let rate):
+                let convMsg = Self.formatRehearsalConversionMessageES(
+                    deviceName: deviceName,
+                    outputSampleRate: rate,
+                    isBluetooth: updatedDevice?.isBluetooth ?? false
+                )
+                handler?(.sampleRateConversionChanged(
+                    deviceName: deviceName,
+                    outputSampleRate: rate,
+                    isBluetooth: updatedDevice?.isBluetooth ?? false,
+                    isActive: true,
+                    messageES: convMsg
+                ))
+            }
 
         case .channelConfigurationChanged(let updatedDevice):
             // A8: si cambian los canales del dispositivo activo (p. ej. 10 -> 2), nunca reenviar pistas
@@ -1737,6 +2039,41 @@ public final class AudioEngine: @unchecked Sendable {
             return preloadedNextSong
         }
         return nil
+    }
+
+    private static func resolveSampleRateMode(for device: AudioOutputDeviceInfo) -> OutputSampleRateMode {
+        if device.isOperatingAt48kHz {
+            return .native48kHz
+        }
+        if device.supports48kHz {
+            return .awaitingSwitchTo48kHz(currentSampleRate: device.nominalSampleRate)
+        }
+        return .convertingForRehearsal(outputSampleRate: device.nominalSampleRate)
+    }
+
+    private static func formatRateKHz(_ rate: Double) -> String {
+        let khz = rate / 1_000.0
+        if abs(khz - khz.rounded()) < 0.05 {
+            return String(format: "%.0f kHz", khz)
+        }
+        return String(format: "%.1f kHz", khz)
+    }
+
+    private static func formatSampleRateSwitchMessageES(deviceName: String, currentSampleRate: Double) -> String {
+        let rateLabel = formatRateKHz(currentSampleRate)
+        return "La interfaz «\(deviceName)» está en \(rateLabel) y admite 48 kHz. Pulsa «Cambiar a 48 kHz» para ajustarla antes de reproducir (afecta a otras apps que usan este dispositivo)."
+    }
+
+    private static func formatRehearsalConversionMessageES(
+        deviceName: String,
+        outputSampleRate: Double,
+        isBluetooth: Bool
+    ) -> String {
+        let rateLabel = formatRateKHz(outputSampleRate)
+        if isBluetooth {
+            return "«\(deviceName)» no admite 48 kHz. Convirtiendo de 48 kHz a \(rateLabel) solo para ensayo. Al ser Bluetooth suena con retraso; no usar en vivo."
+        }
+        return "«\(deviceName)» no admite 48 kHz. Convirtiendo de 48 kHz a \(rateLabel) al final de la mezcla (solo para ensayo)."
     }
 
     private static func formatDiskReadErrorES(

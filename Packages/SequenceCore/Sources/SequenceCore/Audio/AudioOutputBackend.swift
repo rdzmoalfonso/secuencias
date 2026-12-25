@@ -51,6 +51,26 @@ public enum AudioTransportState: String, Codable, Equatable, Sendable {
     }
 }
 
+/// Modo de operación respecto a la frecuencia de muestreo de salida (Entrega 3B Parte 3).
+public enum OutputSampleRateMode: Equatable, Sendable {
+    /// Operando de forma nativa a 48 kHz (el convertidor de frecuencia no actúa).
+    case native48kHz
+    /// El dispositivo admite 48 kHz pero está en otra frecuencia; requiere acción explícita del usuario.
+    case awaitingSwitchTo48kHz(currentSampleRate: Double)
+    /// El dispositivo no admite 48 kHz; el motor convierte en C al final de la mezcla (solo para ensayo).
+    case convertingForRehearsal(outputSampleRate: Double)
+
+    public var isConverting: Bool {
+        if case .convertingForRehearsal = self { return true }
+        return false
+    }
+
+    public var isAwaitingSwitchTo48kHz: Bool {
+        if case .awaitingSwitchTo48kHz = self { return true }
+        return false
+    }
+}
+
 /// Estado de conexión de la interfaz de audio seleccionada (R3).
 public enum DeviceConnectionState: Equatable, Sendable {
     /// Todavía no se selecciona ninguna interfaz.
@@ -83,6 +103,9 @@ public struct AudioDiagnosticsSnapshot: Equatable, Sendable {
     public let lastCallbackDurationMicroseconds: Double
     public let maxCallbackDurationMicroseconds: Double
     public let sampleRate: Double
+    public let internalSampleRate: Double
+    public let isSampleRateConverting: Bool
+    public let outputSampleRateMode: OutputSampleRateMode
     public let outputChannelCount: Int
     public let deviceName: String?
     public let deviceConnectionState: DeviceConnectionState
@@ -101,6 +124,9 @@ public struct AudioDiagnosticsSnapshot: Equatable, Sendable {
         lastCallbackDurationMicroseconds: Double,
         maxCallbackDurationMicroseconds: Double,
         sampleRate: Double,
+        internalSampleRate: Double = LibraryAudioFormat.sampleRate,
+        isSampleRateConverting: Bool = false,
+        outputSampleRateMode: OutputSampleRateMode = .native48kHz,
         outputChannelCount: Int,
         deviceName: String?,
         deviceConnectionState: DeviceConnectionState,
@@ -118,6 +144,9 @@ public struct AudioDiagnosticsSnapshot: Equatable, Sendable {
         self.lastCallbackDurationMicroseconds = lastCallbackDurationMicroseconds
         self.maxCallbackDurationMicroseconds = maxCallbackDurationMicroseconds
         self.sampleRate = sampleRate
+        self.internalSampleRate = internalSampleRate
+        self.isSampleRateConverting = isSampleRateConverting
+        self.outputSampleRateMode = outputSampleRateMode
         self.outputChannelCount = outputChannelCount
         self.deviceName = deviceName
         self.deviceConnectionState = deviceConnectionState
@@ -147,8 +176,17 @@ public struct AudioEngineSnapshot: Equatable, Sendable {
     public let isPreventingSleep: Bool
     public let deviceConnectionState: DeviceConnectionState
     public let activeDevice: AudioOutputDeviceInfo?
+    public let outputSampleRateMode: OutputSampleRateMode
     public let routingValidation: RoutingValidationResult?
     public let requiresRoutingReview: Bool
+
+    public var isConvertingSampleRate: Bool {
+        outputSampleRateMode.isConverting
+    }
+
+    public var canSwitchDeviceTo48kHz: Bool {
+        outputSampleRateMode.isAwaitingSwitchTo48kHz
+    }
 
     public init(
         transportState: AudioTransportState,
@@ -168,6 +206,7 @@ public struct AudioEngineSnapshot: Equatable, Sendable {
         isPreventingSleep: Bool,
         deviceConnectionState: DeviceConnectionState,
         activeDevice: AudioOutputDeviceInfo?,
+        outputSampleRateMode: OutputSampleRateMode = .native48kHz,
         routingValidation: RoutingValidationResult?,
         requiresRoutingReview: Bool
     ) {
@@ -188,6 +227,7 @@ public struct AudioEngineSnapshot: Equatable, Sendable {
         self.isPreventingSleep = isPreventingSleep
         self.deviceConnectionState = deviceConnectionState
         self.activeDevice = activeDevice
+        self.outputSampleRateMode = outputSampleRateMode
         self.routingValidation = routingValidation
         self.requiresRoutingReview = requiresRoutingReview
     }
@@ -199,6 +239,8 @@ public enum AudioEngineEvent: Equatable, Sendable {
     case deviceDisconnected(deviceUID: String, deviceName: String, wasPlaying: Bool, messageES: String)
     case deviceReconnectedAwaitingOperator(device: AudioOutputDeviceInfo, messageES: String)
     case sampleRateError(deviceName: String, actualSampleRate: Double, messageES: String)
+    case sampleRateSwitchRequired(deviceName: String, currentSampleRate: Double, messageES: String)
+    case sampleRateConversionChanged(deviceName: String, outputSampleRate: Double, isBluetooth: Bool, isActive: Bool, messageES: String)
     case songFinished(songID: UUID, nextSongID: UUID?, didAutoAdvance: Bool)
     case activeSongChanged(songID: UUID?)
     case routingInvalidated(RoutingValidationResult)
@@ -228,16 +270,25 @@ public protocol AudioOutputBackend: AnyObject, Sendable {
     @discardableResult
     func selectDevice(uid: String) throws -> AudioOutputDeviceInfo
 
-    /// Detecta la frecuencia actual de la interfaz, solicita `targetSampleRate` (48 kHz) si difiere
-    /// y lanza error claro si el dispositivo no puede operar a esa frecuencia.
-    @discardableResult
-    func ensureSampleRate(_ targetSampleRate: Double) throws -> AudioOutputDeviceInfo
+    /// Consulta el estado actual (frecuencia y canales) de la interfaz seleccionada sin modificar el hardware.
+    func refreshCurrentDevice() -> AudioOutputDeviceInfo?
 
-    /// Inicia la entrega de bloques hacia el callback de render C (`SeqEngine *`).
+    /// Cambia explícitamente la frecuencia nominal de la interfaz seleccionada (solo bajo acción del usuario).
+    /// Lanza `SequenceCoreError.sampleRateMismatch` si el dispositivo no admite esa frecuencia o rechaza el cambio.
+    @discardableResult
+    func setSampleRate(_ targetSampleRate: Double) throws -> AudioOutputDeviceInfo
+
+    /// Inicia la entrega de bloques hacia el callback de render C (`SeqEngine *`) a la frecuencia actual del dispositivo.
     func start(enginePointer: OpaquePointer) throws
 
     /// Detiene la entrega de bloques del dispositivo.
     func stop()
+}
+
+public extension AudioOutputBackend {
+    func refreshCurrentDevice() -> AudioOutputDeviceInfo? {
+        currentDevice
+    }
 }
 
 extension BusID {

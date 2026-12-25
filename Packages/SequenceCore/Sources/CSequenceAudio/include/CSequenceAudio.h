@@ -133,6 +133,15 @@ typedef struct {
 SeqEngine * _Nullable seq_engine_create(SeqEngineConfig config);
 void seq_engine_destroy(SeqEngine * _Nullable engine);
 
+// Output sample rate configuration (non-RT, called before starting audio output).
+// At 48000 Hz the converter is completely bypassed (bit-for-bit passthrough).
+// At any other supported rate (e.g. 44100 Hz), a single pre-allocated post-mix polyphase
+// Kaiser-windowed sinc converter processes all output channels together with 0-sample skew.
+int32_t seq_engine_configure_output_sample_rate(SeqEngine * _Nullable engine, uint32_t output_sample_rate_hz);
+uint32_t seq_engine_get_output_sample_rate(SeqEngine * _Nullable engine);
+bool seq_engine_is_resampling_active(SeqEngine * _Nullable engine);
+void seq_engine_flush_resampler(SeqEngine * _Nullable engine);
+
 // Real-time render callback (100% RT-safe: no allocs, no locks, no disk I/O, no logs, no ObjC/Swift/ARC)
 void seq_engine_render(
     SeqEngine * _Nullable engine,
