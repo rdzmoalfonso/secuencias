@@ -254,4 +254,6 @@ La aplicación está compilada de forma nativa para **Apple Silicon (`arm64`)** 
 
 ## Pendiente para entregas posteriores
 
+Lista completa y al día en [`PENDIENTES.md`](PENDIENTES.md).
+
 - **Validación en equipo real del culto** (MacBook Air M1 + Behringer UMC1820): A3 (60 min con 16 pistas estéreo y cero underruns), A4 (desconexión/reconexión física) y A9 (setlist real completo dos veces seguidas con la consola del servicio).
