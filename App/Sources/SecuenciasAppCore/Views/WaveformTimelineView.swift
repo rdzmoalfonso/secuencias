@@ -215,12 +215,13 @@ public enum WaveformTimeRuler {
     }
 }
 
-// MARK: - Vista principal de relojes, regla, forma de onda y barra de indicaciones
+// MARK: - Vista principal de regla, franja de indicaciones, forma de onda y barra de acciones
 
-/// Indicación actual/siguiente en vivo (sin recuadro),
-/// regla de tiempo, forma de onda plana con marcadores arrastrables y `cueActionsToolbar`.
-/// El tiempo, el cabezal y el lector de indicación viven en subvistas aisladas que solo observan
-/// `store.playbackPosition`, evitando redibujar la forma de onda y la ventana 20 veces por segundo (Punto 6).
+/// Regla de tiempo, franja dedicada de indicaciones (hasta 2 filas + abreviación + grupos «+N»),
+/// forma de onda dual (gris pendiente + verde menta reproducida con máscara aislada sin redibujar)
+/// con cabezal blanco de 2 pt y `cueActionsToolbar` (solo en Modo edición).
+/// Ninguna vista grande observa `store.playbackPosition`: solo las subvistas aisladas de máscara,
+/// cabezal, estado de salto/fade, seguimiento de página y puente de indicación actual/próxima.
 public struct WaveformTimelineView: View {
     @Bindable var store: AppSessionStore
     let metrics: LiveLayoutMetrics
@@ -241,9 +242,6 @@ public struct WaveformTimelineView: View {
 
     private var effectiveViewport: WaveformViewport {
         guard let song = store.currentSong else { return .empty }
-        if store.isLiveModeActive {
-            return .full(durationFrames: song.durationFrames, sampleRate: song.sampleRate)
-        }
         if viewportSongID == song.id
             && viewport.durationFrames == song.durationFrames
             && viewport.sampleRate == song.sampleRate {
@@ -263,24 +261,23 @@ public struct WaveformTimelineView: View {
 
     public var body: some View {
         let activeViewport = effectiveViewport
+        let cues = store.activeCueDocument?.cues ?? []
+        let hasCues = !cues.isEmpty
+        let warnings = store.activeCuePlan?.warnings ?? []
+        let reservedCueHeight: CGFloat = hasCues ? CueMarkerLayout.singleRowStripHeight : 0
 
         VStack(spacing: metrics.waveformInnerSpacing) {
-            // Indicación actual y siguiente; solo ocupa lugar si la canción tiene indicaciones
-            if store.activeCueDocument?.cues.isEmpty == false {
-                IsolatedLiveCueRow(
-                    store: store,
-                    positionStore: store.playbackPosition,
-                    isLiveMode: store.isLiveModeActive,
-                    metrics: metrics
-                )
-            }
-
-            // Regla de tiempo + forma de onda plana + marcadores + cabezal verde con punto arriba
+            // Regla de tiempo + franja dedicada de indicaciones + forma de onda dual + cabezal blanco
             GeometryReader { geometry in
                 let width = max(1, geometry.size.width)
                 let rulerHeight = LiveLayoutMetrics.waveformRulerHeight
-                let waveformAreaHeight = max(1, geometry.size.height - rulerHeight)
-                let waveformInnerHeight = max(1, waveformAreaHeight - 1)
+                let cueStripHeight = computedCueStripHeight(
+                    cues: cues,
+                    warnings: warnings,
+                    viewport: activeViewport,
+                    width: width
+                )
+                let waveformInnerHeight = max(1, geometry.size.height - rulerHeight - 1 - cueStripHeight)
 
                 VStack(spacing: 0) {
                     WaveformTimeRulerView(
@@ -290,22 +287,84 @@ public struct WaveformTimelineView: View {
                         height: rulerHeight
                     )
                     .frame(width: width, height: rulerHeight)
+                    .contentShape(Rectangle())
+                    .gesture(seekDragGesture(viewport: activeViewport, width: width))
 
                     Rectangle()
                         .fill(LiveTheme.borderSubtle)
                         .frame(height: 1)
 
+                    if let song = store.currentSong, hasCues, cueStripHeight > 0 {
+                        IsolatedCueStripView(
+                            store: store,
+                            positionStore: store.playbackPosition,
+                            song: song,
+                            cues: cues,
+                            warnings: warnings,
+                            viewport: activeViewport,
+                            width: width,
+                            stripHeight: cueStripHeight,
+                            draggingCueID: $draggingCueID,
+                            draggingCueFrame: $draggingCueFrame
+                        )
+                        .frame(width: width, height: cueStripHeight)
+                        .background(LiveTheme.canvasBackground)
+                    }
+
                     ZStack {
                         LiveTheme.canvasBackground
 
                         if let song = store.currentSong {
+                            // 1) Forma de onda pendiente en gris (estática, no observa `playbackPosition`).
                             StaticWaveformCanvas(
-                                song: song,
+                                songID: song.id,
+                                durationFrames: song.durationFrames,
+                                trimStartFrame: song.trimStartFrame,
+                                trimEndFrame: song.trimEndFrame,
                                 waveform: displayedWaveform,
                                 beatGrid: store.activeCueDocument?.beatGrid,
-                                viewport: activeViewport
+                                viewport: activeViewport,
+                                variant: .pending
+                            )
+                            .equatable()
+
+                            // 2) Forma de onda reproducida en verde menta: la misma onda estática, recortada
+                            // por un contenedor aislado cuyo ancho sigue al cabezal (sin máscara ni redibujo).
+                            IsolatedPlayedWaveformClip(
+                                positionStore: store.playbackPosition,
+                                song: song,
+                                viewport: activeViewport,
+                                width: width,
+                                height: waveformInnerHeight,
+                                dragNormalizedPosition: dragNormalizedPosition,
+                                content: StaticWaveformCanvas(
+                                    songID: song.id,
+                                    durationFrames: song.durationFrames,
+                                    trimStartFrame: song.trimStartFrame,
+                                    trimEndFrame: song.trimEndFrame,
+                                    waveform: displayedWaveform,
+                                    beatGrid: store.activeCueDocument?.beatGrid,
+                                    viewport: activeViewport,
+                                    variant: .played
+                                )
                             )
 
+                            // 3) Líneas verticales finas y de bajo contraste en el punto exacto de cada indicación.
+                            if hasCues {
+                                IsolatedCueGuideLinesOverlay(
+                                    positionStore: store.playbackPosition,
+                                    song: song,
+                                    cues: cues,
+                                    viewport: activeViewport,
+                                    width: width,
+                                    height: waveformInnerHeight,
+                                    selectedCueID: store.selectedCueID,
+                                    draggingCueID: draggingCueID,
+                                    draggingCueFrame: draggingCueFrame
+                                )
+                            }
+
+                            // 4) Cabezal blanco de 2 pt con triángulo invertido arriba, sin sombras.
                             IsolatedPlayheadOverlay(
                                 positionStore: store.playbackPosition,
                                 song: song,
@@ -313,11 +372,11 @@ public struct WaveformTimelineView: View {
                                 dragNormalizedPosition: dragNormalizedPosition
                             )
 
+                            // 5) Seguimiento automático de página con zoom (activo en Edición y En vivo).
                             IsolatedPlayheadFollowObserver(
                                 positionStore: store.playbackPosition,
                                 viewport: activeViewport,
-                                isEnabled: !store.isLiveModeActive
-                                    && !isFollowPausedByManualScroll
+                                isEnabled: !isFollowPausedByManualScroll
                                     && !isDragging
                                     && draggingCueID == nil
                                     && !isDraggingScrollbar,
@@ -326,20 +385,6 @@ public struct WaveformTimelineView: View {
                                     viewport = nextViewport
                                 }
                             )
-
-                            if let cues = store.activeCueDocument?.cues, !cues.isEmpty {
-                                CueMarkersOverlay(
-                                    store: store,
-                                    song: song,
-                                    cues: cues,
-                                    warnings: store.activeCuePlan?.warnings ?? [],
-                                    viewport: activeViewport,
-                                    width: width,
-                                    height: waveformInnerHeight,
-                                    draggingCueID: $draggingCueID,
-                                    draggingCueFrame: $draggingCueFrame
-                                )
-                            }
                         } else {
                             Text("Importa una canción o agrégala al setlist para ver su forma de onda")
                                 .font(LiveTypography.bodySmallRegular)
@@ -372,8 +417,36 @@ public struct WaveformTimelineView: View {
                             dragNormalizedPosition: isDragging ? dragNormalizedPosition : nil
                         )
                     }
+                    .overlay(alignment: .bottomTrailing) {
+                        if store.isLiveModeActive && activeViewport.isZoomed {
+                            Button {
+                                resetViewportToFull()
+                            } label: {
+                                Text("Ver todo")
+                                    .font(LiveTypography.microSemibold)
+                                    .foregroundStyle(LiveTheme.textPrimary)
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                            .fill(LiveTheme.panelBackground.opacity(0.92))
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                            .strokeBorder(LiveTheme.borderSubtle, lineWidth: 1)
+                                    )
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.trailing, 8)
+                            .padding(.bottom, 12)
+                            .help("Ver la canción completa")
+                            .accessibilityLabel("Ver todo")
+                        }
+                    }
                     .overlay(alignment: .bottom) {
-                        if !store.isLiveModeActive && activeViewport.isZoomed {
+                        if activeViewport.isZoomed {
                             WaveformViewportScrollbar(
                                 viewport: activeViewport,
                                 width: width,
@@ -384,10 +457,12 @@ public struct WaveformTimelineView: View {
                             )
                         }
                     }
+                    .contentShape(Rectangle())
+                    .gesture(seekDragGesture(viewport: activeViewport, width: width))
                 }
                 .background(
                     WaveformEventMonitorOverlay(
-                        isEnabled: !store.isLiveModeActive && store.currentSong != nil,
+                        isEnabled: store.currentSong != nil,
                         isZoomed: activeViewport.isZoomed,
                         onZoom: { factor, anchorX, viewWidth in
                             let current = effectiveViewport
@@ -406,54 +481,27 @@ public struct WaveformTimelineView: View {
                         }
                     )
                 )
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { value in
-                            guard store.currentSong != nil,
-                                  draggingCueID == nil,
-                                  !isDraggingScrollbar else { return }
-                            isDragging = true
-                            dragNormalizedPosition = activeViewport.normalizedSongProgress(
-                                forX: value.location.x,
-                                width: width
-                            )
-                        }
-                        .onEnded { value in
-                            guard store.currentSong != nil,
-                                  draggingCueID == nil,
-                                  !isDraggingScrollbar else { return }
-                            let norm = activeViewport.normalizedSongProgress(
-                                forX: value.location.x,
-                                width: width
-                            )
-                            isDragging = false
-                            dragNormalizedPosition = nil
-                            Task {
-                                await store.seek(toNormalizedProgress: norm)
-                            }
-                        }
-                )
             }
             .frame(
-                minHeight: metrics.waveformHeight + LiveLayoutMetrics.waveformRulerHeight,
-                idealHeight: metrics.waveformHeight + LiveLayoutMetrics.waveformRulerHeight,
+                minHeight: metrics.waveformHeight + LiveLayoutMetrics.waveformRulerHeight + reservedCueHeight,
+                idealHeight: metrics.waveformHeight + LiveLayoutMetrics.waveformRulerHeight + reservedCueHeight,
                 maxHeight: .infinity
             )
 
-            Rectangle()
-                .fill(LiveTheme.borderSubtle)
-                .frame(height: 1)
+            // En Modo en vivo no se dibuja la barra de herramientas de edición (el zoom sigue accesible por rueda y gestos).
+            if !store.isLiveModeActive {
+                Rectangle()
+                    .fill(LiveTheme.borderSubtle)
+                    .frame(height: 1)
 
-            // Barra plana de acciones de indicaciones, pulso, voces, zoom y avisos
-            cueActionsToolbar
-                .frame(height: metrics.cueToolbarHeight)
+                cueActionsToolbar
+                    .frame(height: metrics.cueToolbarHeight)
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, metrics.waveformCardPadding)
         .overlay(alignment: .bottomTrailing) {
-            let warnings = store.activeCuePlan?.warnings ?? []
-            if showCueWarningsPopover && !warnings.isEmpty {
+            if !store.isLiveModeActive && showCueWarningsPopover && !warnings.isEmpty {
                 cueWarningsPanel(warnings)
                     .padding(.trailing, 12)
                     .padding(.bottom, metrics.cueToolbarHeight + metrics.waveformCardPadding + 6)
@@ -467,12 +515,68 @@ public struct WaveformTimelineView: View {
         }
         .onChange(of: store.isLiveModeActive) { _, isLive in
             if isLive {
-                resetViewportToFull()
+                showCueWarningsPopover = false
             }
         }
         .onChange(of: store.playbackNavigationRevision) { _, _ in
             isFollowPausedByManualScroll = false
         }
+    }
+
+    private func computedCueStripHeight(
+        cues: [CueEvent],
+        warnings: [CueScheduleWarning],
+        viewport: WaveformViewport,
+        width: CGFloat
+    ) -> CGFloat {
+        guard store.currentSong != nil, !cues.isEmpty, viewport.durationFrames > 0, viewport.visibleFrameCount > 0 else {
+            return 0
+        }
+        let warningIDs = Set(warnings.map(\.primaryCueID))
+        let visibleInputs = CueStripInputBuilder.buildInputs(
+            cues: cues,
+            viewport: viewport,
+            width: width,
+            warningCueIDs: warningIDs,
+            selectedCueID: store.selectedCueID,
+            draggingCueID: draggingCueID,
+            draggingCueFrame: draggingCueFrame,
+            highlight: .empty,
+            displayName: { store.cueDisplayName(for: $0) },
+            isMissingRecording: { store.isCueMissingRecording($0) }
+        )
+        if visibleInputs.isEmpty {
+            return CueMarkerLayout.singleRowStripHeight
+        }
+        return CueMarkerLayout.requiredStripHeight(inputs: visibleInputs, containerWidth: width)
+    }
+
+    private func seekDragGesture(viewport activeViewport: WaveformViewport, width: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 0)
+            .onChanged { value in
+                guard store.currentSong != nil,
+                      draggingCueID == nil,
+                      !isDraggingScrollbar else { return }
+                isDragging = true
+                dragNormalizedPosition = activeViewport.normalizedSongProgress(
+                    forX: value.location.x,
+                    width: width
+                )
+            }
+            .onEnded { value in
+                guard store.currentSong != nil,
+                      draggingCueID == nil,
+                      !isDraggingScrollbar else { return }
+                let norm = activeViewport.normalizedSongProgress(
+                    forX: value.location.x,
+                    width: width
+                )
+                isDragging = false
+                dragNormalizedPosition = nil
+                Task {
+                    await store.seek(toNormalizedProgress: norm)
+                }
+            }
     }
 
     private func resetViewportToFull() {
@@ -488,7 +592,7 @@ public struct WaveformTimelineView: View {
     }
 
     private func applyViewport(_ next: WaveformViewport, manualScroll: Bool) {
-        guard !store.isLiveModeActive, let song = store.currentSong else { return }
+        guard let song = store.currentSong else { return }
         viewportSongID = song.id
         viewport = next
         // Al desplazarse, o al acercar una zona sin el cabezal, no regresar de golpe a lo que suena.
@@ -496,7 +600,7 @@ public struct WaveformTimelineView: View {
            manualScroll || !next.contains(frame: store.playbackPosition.currentFrame) {
             isFollowPausedByManualScroll = true
         }
-        if next.isZoomed {
+        if next.isZoomed && !store.isLiveModeActive {
             store.requestDetailWaveformForCurrentSong()
         }
     }
@@ -511,7 +615,7 @@ public struct WaveformTimelineView: View {
     }
 
     private func zoomByButton(factor: Double) {
-        guard !store.isLiveModeActive, store.currentSong != nil else { return }
+        guard store.currentSong != nil else { return }
         let current = effectiveViewport
         let anchorNorm = buttonZoomAnchorNormalizedX(for: current)
         let next = current.zoomed(by: factor, anchorNormalizedX: anchorNorm)
@@ -523,176 +627,144 @@ public struct WaveformTimelineView: View {
     // MARK: - Barra de acciones de indicaciones (conserva el nombre `cueActionsToolbar`)
 
     private var cueActionsToolbar: some View {
-        let cuesCount = store.activeCueDocument?.cues.count ?? 0
         let warnings = store.activeCuePlan?.warnings ?? []
         let beatGrid = store.activeCueDocument?.beatGrid
         let needsDownbeat = (beatGrid?.source == .detectedFromClick && beatGrid?.isDownbeatConfirmed == false)
 
         return HStack(spacing: 8) {
-            if store.isLiveModeActive {
-                HStack(spacing: 5) {
-                    Image(systemName: "lock.fill")
-                        .font(.system(size: 11))
-                        .foregroundStyle(LiveTheme.textMuted)
-                    Text("Indicaciones (\(cuesCount)) bloqueadas en Modo en vivo")
-                        .font(LiveTypography.microMedium)
-                        .foregroundStyle(LiveTheme.textSecondary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 16)
-            } else {
-                Button {
-                    store.isAddingNewCuePresented = true
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "plus.circle.fill")
-                            .font(.system(size: 12, weight: .semibold))
-                        Text("Indicación")
-                            .font(LiveTypography.microBold)
-                    }
-                    .foregroundStyle(LiveTheme.accentPlay)
-                    .padding(.vertical, 2)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(store.currentSong == nil)
-                .opacity(store.currentSong == nil ? 0.4 : 1.0)
-                .help("Agregar indicación o conteo en la posición actual (detenida o sonando)")
-
-                if store.copiedCueEvent != nil {
-                    toolbarSeparator
-
-                    Button {
-                        Task { _ = await store.pasteCopiedCueAtCurrentPosition() }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "doc.on.clipboard")
-                                .font(.system(size: 11, weight: .semibold))
-                            Text("Pegar")
-                                .font(LiveTypography.microSemibold)
-                        }
-                        .foregroundStyle(LiveTheme.textSecondary)
-                        .padding(.vertical, 2)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(store.currentSong == nil)
-                    .opacity(store.currentSong == nil ? 0.4 : 1.0)
-                    .help("Pegar indicación copiada en la posición actual")
-                }
-
-                toolbarSeparator
-
-                Button {
-                    Task { await store.undoCues() }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.uturn.backward")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text("Deshacer")
-                            .font(LiveTypography.microSemibold)
-                    }
-                    .foregroundStyle(LiveTheme.textSecondary)
-                    .padding(.vertical, 2)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(!store.canUndoCues)
-                .opacity(store.canUndoCues ? 1.0 : 0.4)
-                .help("Deshacer cambio en indicaciones")
-
-                toolbarSeparator
-
-                Button {
-                    Task { await store.redoCues() }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.uturn.forward")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text("Rehacer")
-                            .font(LiveTypography.microSemibold)
-                    }
-                    .foregroundStyle(LiveTheme.textSecondary)
-                    .padding(.vertical, 2)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(!store.canRedoCues)
-                .opacity(store.canRedoCues ? 1.0 : 0.4)
-                .help("Rehacer cambio en indicaciones")
-
-                toolbarSeparator
-
-                Button {
-                    store.isPulseSetupSheetPresented = true
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "metronome")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text(needsDownbeat ? "Pulso (Confirmar «1»)" : "Pulso")
-                            .font(LiveTypography.microSemibold)
-                    }
-                    .foregroundStyle(needsDownbeat ? LiveTheme.accentWarning : LiveTheme.textSecondary)
-                    .padding(.vertical, 2)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(store.currentSong == nil)
-                .opacity(store.currentSong == nil ? 0.4 : 1.0)
-                .help("Detectar pulso del click, elegir subdivisiones y confirmar tiempo «1»")
-
-                toolbarSeparator
-
-                Button {
-                    store.isVoiceManagerSheetPresented = true
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "mic.fill")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text("Voces")
-                            .font(LiveTypography.microSemibold)
-                    }
-                    .foregroundStyle(LiveTheme.textSecondary)
-                    .padding(.vertical, 2)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("Grabar o importar indicaciones propias y reemplazar/restaurar voces universales")
-
-                Spacer(minLength: 8)
-
-                // Controles compactos de zoom (solo en modo edición, antes de avisos)
-                let currentViewport = effectiveViewport
+            Button {
+                store.isAddingNewCuePresented = true
+            } label: {
                 HStack(spacing: 4) {
-                    if currentViewport.isZoomed {
-                        Button {
-                            resetViewportToFull()
-                        } label: {
-                            Text("Ver todo")
-                                .font(LiveTypography.microSemibold)
-                                .foregroundStyle(LiveTheme.textSecondary)
-                                .lineLimit(1)
-                                .padding(.horizontal, 6)
-                                .frame(height: 18)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                        .strokeBorder(LiveTheme.borderSubtle, lineWidth: 1)
-                                )
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .fixedSize()
-                        .help("Ver la canción completa")
-                        .accessibilityLabel("Ver todo")
-                    }
+                    Image(systemName: "plus.circle.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                    Text("Indicación")
+                        .font(LiveTypography.microBold)
+                }
+                .foregroundStyle(LiveTheme.accentPlay)
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(store.currentSong == nil)
+            .opacity(store.currentSong == nil ? 0.4 : 1.0)
+            .help("Agregar indicación o conteo en la posición actual (detenida o sonando)")
 
-                    Button {
-                        zoomByButton(factor: 0.5)
-                    } label: {
-                        Image(systemName: "minus")
+            if store.copiedCueEvent != nil {
+                toolbarSeparator
+
+                Button {
+                    Task { _ = await store.pasteCopiedCueAtCurrentPosition() }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "doc.on.clipboard")
                             .font(.system(size: 11, weight: .semibold))
+                        Text("Pegar")
+                            .font(LiveTypography.microSemibold)
+                    }
+                    .foregroundStyle(LiveTheme.textSecondary)
+                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(store.currentSong == nil)
+                .opacity(store.currentSong == nil ? 0.4 : 1.0)
+                .help("Pegar indicación copiada en la posición actual")
+            }
+
+            toolbarSeparator
+
+            Button {
+                Task { await store.undoCues() }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text("Deshacer")
+                        .font(LiveTypography.microSemibold)
+                }
+                .foregroundStyle(LiveTheme.textSecondary)
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!store.canUndoCues)
+            .opacity(store.canUndoCues ? 1.0 : 0.4)
+            .help("Deshacer cambio en indicaciones")
+
+            toolbarSeparator
+
+            Button {
+                Task { await store.redoCues() }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.uturn.forward")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text("Rehacer")
+                        .font(LiveTypography.microSemibold)
+                }
+                .foregroundStyle(LiveTheme.textSecondary)
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!store.canRedoCues)
+            .opacity(store.canRedoCues ? 1.0 : 0.4)
+            .help("Rehacer cambio en indicaciones")
+
+            toolbarSeparator
+
+            Button {
+                store.isPulseSetupSheetPresented = true
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "metronome")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text(needsDownbeat ? "Pulso (Confirmar «1»)" : "Pulso")
+                        .font(LiveTypography.microSemibold)
+                }
+                .foregroundStyle(needsDownbeat ? LiveTheme.accentWarning : LiveTheme.textSecondary)
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(store.currentSong == nil)
+            .opacity(store.currentSong == nil ? 0.4 : 1.0)
+            .help("Detectar pulso del click, elegir subdivisiones y confirmar tiempo «1»")
+
+            toolbarSeparator
+
+            Button {
+                store.isVoiceManagerSheetPresented = true
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "mic.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text("Voces")
+                        .font(LiveTypography.microSemibold)
+                }
+                .foregroundStyle(LiveTheme.textSecondary)
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Grabar o importar indicaciones propias y reemplazar/restaurar voces universales")
+
+            Spacer(minLength: 8)
+
+            // Controles compactos de zoom (solo en modo edición, antes de avisos)
+            let currentViewport = effectiveViewport
+            HStack(spacing: 4) {
+                if currentViewport.isZoomed {
+                    Button {
+                        resetViewportToFull()
+                    } label: {
+                        Text("Ver todo")
+                            .font(LiveTypography.microSemibold)
                             .foregroundStyle(LiveTheme.textSecondary)
-                            .frame(width: 20, height: 18)
+                            .lineLimit(1)
+                            .padding(.horizontal, 6)
+                            .frame(height: 18)
                             .overlay(
                                 RoundedRectangle(cornerRadius: 3, style: .continuous)
                                     .strokeBorder(LiveTheme.borderSubtle, lineWidth: 1)
@@ -700,34 +772,52 @@ public struct WaveformTimelineView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .disabled(!currentViewport.isZoomed || store.currentSong == nil)
-                    .opacity((currentViewport.isZoomed && store.currentSong != nil) ? 1.0 : 0.35)
-                    .help("Alejar forma de onda")
-                    .accessibilityLabel("Alejar forma de onda")
-
-                    Button {
-                        zoomByButton(factor: 2.0)
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(LiveTheme.textSecondary)
-                            .frame(width: 20, height: 18)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                    .strokeBorder(LiveTheme.borderSubtle, lineWidth: 1)
-                            )
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!currentViewport.canZoomIn || store.currentSong == nil)
-                    .opacity((currentViewport.canZoomIn && store.currentSong != nil) ? 1.0 : 0.35)
-                    .help("Acercar forma de onda")
-                    .accessibilityLabel("Acercar forma de onda")
+                    .fixedSize()
+                    .help("Ver la canción completa")
+                    .accessibilityLabel("Ver todo")
                 }
 
-                if store.isRenderingCueTrack || store.hasPendingCueReloadOnStop || !warnings.isEmpty {
-                    toolbarSeparator
+                Button {
+                    zoomByButton(factor: 0.5)
+                } label: {
+                    Image(systemName: "minus")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(LiveTheme.textSecondary)
+                        .frame(width: 20, height: 18)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                .strokeBorder(LiveTheme.borderSubtle, lineWidth: 1)
+                        )
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .disabled(!currentViewport.isZoomed || store.currentSong == nil)
+                .opacity((currentViewport.isZoomed && store.currentSong != nil) ? 1.0 : 0.35)
+                .help("Alejar forma de onda")
+                .accessibilityLabel("Alejar forma de onda")
+
+                Button {
+                    zoomByButton(factor: 2.0)
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(LiveTheme.textSecondary)
+                        .frame(width: 20, height: 18)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                .strokeBorder(LiveTheme.borderSubtle, lineWidth: 1)
+                        )
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!currentViewport.canZoomIn || store.currentSong == nil)
+                .opacity((currentViewport.canZoomIn && store.currentSong != nil) ? 1.0 : 0.35)
+                .help("Acercar forma de onda")
+                .accessibilityLabel("Acercar forma de onda")
+            }
+
+            if store.isRenderingCueTrack || store.hasPendingCueReloadOnStop || !warnings.isEmpty {
+                toolbarSeparator
             }
 
             if store.isRenderingCueTrack {
@@ -867,7 +957,11 @@ private struct WaveformTimeRulerView: View {
                     path.addLine(to: CGPoint(x: tick.x, y: h))
                     context.stroke(
                         path,
-                        with: .color(tick.isMajor ? Color.white.opacity(0.32) : Color.white.opacity(0.16)),
+                        with: .color(
+                            tick.isMajor
+                                ? LiveTheme.textSecondary.opacity(0.45)
+                                : LiveTheme.textMuted.opacity(0.28)
+                        ),
                         lineWidth: 1
                     )
                 }
@@ -877,10 +971,10 @@ private struct WaveformTimeRulerView: View {
                 if let label = tick.label, let rect = tick.labelRect {
                     Text(label)
                         .font(LiveTypography.microNumeric)
-                        .foregroundStyle(LiveTheme.textMuted)
+                        .foregroundStyle(LiveTheme.textSecondary)
                         .lineLimit(1)
                         .fixedSize()
-                        .position(x: rect.minX + rect.width * 0.5, y: height * 0.42)
+                        .position(x: rect.minX + rect.width * 0.5, y: height * 0.40)
                 }
             }
         }
@@ -889,317 +983,676 @@ private struct WaveformTimeRulerView: View {
     }
 }
 
-// MARK: - Cálculo de posiciones sin solapamiento para marcadores sobre la forma de onda
+// MARK: - Constructor auxiliar de entradas de franja de indicaciones
 
-public struct CueMarkerLayoutInput: Equatable, Sendable {
-    public let id: UUID
-    public let x: CGFloat
-    public let label: String
-
-    public init(id: UUID, x: CGFloat, label: String) {
-        self.id = id
-        self.x = x
-        self.label = label
-    }
-}
-
-public struct CueMarkerLayoutItem: Equatable, Sendable, Identifiable {
-    public let id: UUID
-    public let anchorX: CGFloat
-    public let fullLabel: String
-    public let lane: Int
-    public let pillRect: CGRect
-
-    public var pillCenterX: CGFloat { pillRect.midX }
-    public var pillCenterY: CGFloat { pillRect.midY }
-    public var pillWidth: CGFloat { pillRect.width }
-    public var pillHeight: CGFloat { pillRect.height }
-}
-
-public enum CueMarkerLayout {
-    public static let maxPillWidth: CGFloat = 108
-    public static let minPillWidth: CGFloat = 32
-    public static let horizontalGap: CGFloat = 4
-    public static let edgePadding: CGFloat = 2
-
-    /// Calcula carriles y rectángulos acotados para los marcadores de indicaciones de modo que
-    /// los nombres largos se trunquen con puntos suspensivos y ninguna etiqueta tape a otra.
-    public static func compute(
-        inputs: [CueMarkerLayoutInput],
-        containerWidth: CGFloat,
-        containerHeight: CGFloat
-    ) -> [CueMarkerLayoutItem] {
-        guard !inputs.isEmpty, containerWidth > 10, containerHeight > 10 else { return [] }
-
-        let laneCount = containerHeight >= 60 ? 3 : 2
-        let pillHeight: CGFloat = containerHeight >= 60 ? 16 : 15
-        let laneStep: CGFloat = containerHeight >= 60 ? 18 : 16
-        let font = NSFont.systemFont(ofSize: LiveTypography.Sizes.caption, weight: .bold)
-        let textAttrs: [NSAttributedString.Key: Any] = [.font: font]
-
-        let sorted = inputs.sorted { lhs, rhs in
-            if lhs.x != rhs.x { return lhs.x < rhs.x }
-            return lhs.id.uuidString < rhs.id.uuidString
-        }
-
-        // Guardar índices en `result` por carril para poder ajustar el ancho si un carril se satura.
-        var laneIndices = Array(repeating: [Int](), count: laneCount)
-        var laneLastRightX = Array(repeating: CGFloat(-1000), count: laneCount)
-        var result: [CueMarkerLayoutItem] = []
-        result.reserveCapacity(sorted.count)
-
-        let maxRightBound = containerWidth - edgePadding
-
-        for input in sorted {
-            let measuredTextWidth = ceil((input.label as NSString).size(withAttributes: textAttrs).width)
-            let desiredWidth = max(minPillWidth, min(maxPillWidth, measuredTextWidth + 12))
-            let idealLeft = max(edgePadding, min(maxRightBound - desiredWidth, input.x - desiredWidth * 0.5))
-
-            // 1) Intentar el carril más alto donde quepa en su posición centrada ideal sin tocar el anterior.
-            var chosenLane: Int?
-            var chosenLeft = idealLeft
-            var chosenWidth = desiredWidth
-
-            for lane in 0..<laneCount {
-                if idealLeft >= laneLastRightX[lane] + horizontalGap {
-                    chosenLane = lane
-                    chosenLeft = idealLeft
-                    chosenWidth = desiredWidth
-                    break
-                }
-            }
-
-            // 2) Si en todos los carriles choca centrado, elegir el carril con más espacio libre a la derecha
-            //    y desplazar o acortar para que NUNCA se encimen dos etiquetas.
-            if chosenLane == nil {
-                let bestLane = laneLastRightX.enumerated().min(by: { $0.element < $1.element })?.offset ?? 0
-                chosenLane = bestLane
-
-                let minNonOverlappingLeft = max(edgePadding, laneLastRightX[bestLane] + horizontalGap)
-                if minNonOverlappingLeft + minPillWidth <= maxRightBound {
-                    chosenLeft = minNonOverlappingLeft
-                    chosenWidth = min(desiredWidth, maxRightBound - chosenLeft)
-                } else {
-                    // Incluso cerca del borde derecho: comprimir la etiqueta anterior de este carril lo necesario
-                    // para hacer lugar sin solapamiento.
-                    if let prevResultIdx = laneIndices[bestLane].last {
-                        let prev = result[prevResultIdx]
-                        let availablePairWidth = maxRightBound - prev.pillRect.minX - horizontalGap
-                        if availablePairWidth >= 16 {
-                            let prevNewWidth = max(8, floor(availablePairWidth * 0.5))
-                            let newPrevRect = CGRect(
-                                x: prev.pillRect.minX,
-                                y: prev.pillRect.minY,
-                                width: prevNewWidth,
-                                height: prev.pillRect.height
-                            )
-                            result[prevResultIdx] = CueMarkerLayoutItem(
-                                id: prev.id,
-                                anchorX: prev.anchorX,
-                                fullLabel: prev.fullLabel,
-                                lane: prev.lane,
-                                pillRect: newPrevRect
-                            )
-                            laneLastRightX[bestLane] = newPrevRect.maxX
-                            chosenLeft = newPrevRect.maxX + horizontalGap
-                            chosenWidth = max(8, min(desiredWidth, maxRightBound - chosenLeft))
-                        } else {
-                            chosenLeft = min(maxRightBound - 8, minNonOverlappingLeft)
-                            chosenWidth = max(8, maxRightBound - chosenLeft)
-                        }
-                    } else {
-                        chosenLeft = max(edgePadding, maxRightBound - desiredWidth)
-                        chosenWidth = min(desiredWidth, maxRightBound - chosenLeft)
-                    }
-                }
-            }
-
-            let lane = chosenLane ?? 0
-            let yOrigin = min(containerHeight - pillHeight - 1, CGFloat(lane) * laneStep + 2)
-            let rect = CGRect(x: chosenLeft, y: yOrigin, width: max(8, chosenWidth), height: pillHeight)
-            laneIndices[lane].append(result.count)
-            laneLastRightX[lane] = rect.maxX
-
-            result.append(
-                CueMarkerLayoutItem(
-                    id: input.id,
-                    anchorX: input.x,
-                    fullLabel: input.label,
-                    lane: lane,
-                    pillRect: rect
-                )
-            )
-        }
-
-        return result
-    }
-}
-
-// MARK: - Marcadores con nombre sobre la forma de onda, escalonados para legibilidad (E, A1)
-
-private struct CueMarkersOverlay: View {
-    private static let dragCoordinateSpace = "waveformCueMarkersCoordinateSpace"
-
-    @Bindable var store: AppSessionStore
-    let song: Song
-    let cues: [CueEvent]
-    let warnings: [CueScheduleWarning]
-    let viewport: WaveformViewport
-    let width: CGFloat
-    let height: CGFloat
-    @Binding var draggingCueID: UUID?
-    @Binding var draggingCueFrame: Int64?
-    @State private var draggingCueStartFrame: Int64?
-
-    private struct PlacedMarker: Identifiable {
-        let cue: CueEvent
-        let layout: CueMarkerLayoutItem
-        let hasWarning: Bool
-        let isMissingRecording: Bool
-        var id: UUID { cue.id }
-    }
-
-    private var placedMarkers: [PlacedMarker] {
-        guard viewport.durationFrames > 0, viewport.visibleFrameCount > 0 else { return [] }
-        let warningCueIDs = Set(warnings.map(\.primaryCueID))
-        let cuesByID = Dictionary(uniqueKeysWithValues: cues.map { ($0.id, $0) })
-
-        let inputs: [CueMarkerLayoutInput] = cues.compactMap { cue in
+private enum CueStripInputBuilder {
+    static func buildInputs(
+        cues: [CueEvent],
+        viewport: WaveformViewport,
+        width: CGFloat,
+        warningCueIDs: Set<UUID>,
+        selectedCueID: UUID?,
+        draggingCueID: UUID?,
+        draggingCueFrame: Int64?,
+        highlight: CuePlaybackHighlight,
+        displayName: (CueEvent) -> String,
+        isMissingRecording: (CueEvent) -> Bool
+    ) -> [CueStripLayoutInput] {
+        guard viewport.durationFrames > 0, viewport.visibleFrameCount > 0, width > 0 else { return [] }
+        return cues.compactMap { cue in
             let isBeingDragged = (draggingCueID == cue.id)
             let effectiveFrame = isBeingDragged ? (draggingCueFrame ?? cue.targetFrame) : cue.targetFrame
             if !isBeingDragged && !viewport.contains(frame: effectiveFrame) {
                 return nil
             }
-            let rawX = viewport.x(forFrame: effectiveFrame, width: width)
-            let x = max(0, min(width, rawX))
-            let rawName = store.cueDisplayName(for: cue)
-            let isMissing = store.isCueMissingRecording(cue)
-            let label = isMissing ? "\(rawName) (Falta)" : rawName
-            return CueMarkerLayoutInput(id: cue.id, x: x, label: label)
-        }
-
-        let layoutItems = CueMarkerLayout.compute(
-            inputs: inputs,
-            containerWidth: width,
-            containerHeight: height
-        )
-
-        return layoutItems.compactMap { item in
-            guard let cue = cuesByID[item.id] else { return nil }
-            return PlacedMarker(
-                cue: cue,
-                layout: item,
+            let x = max(0, min(width, viewport.x(forFrame: effectiveFrame, width: width)))
+            return CueStripLayoutInput(
+                id: cue.id,
+                anchorX: x,
+                fullLabel: displayName(cue),
+                role: CueVisualRole.classify(phrase: cue.phrase),
+                isCurrent: highlight.currentCueID == cue.id,
+                isNext: highlight.nextCueID == cue.id,
+                isPast: highlight.pastCueIDs.contains(cue.id),
+                isSelected: selectedCueID == cue.id,
                 hasWarning: warningCueIDs.contains(cue.id),
-                isMissingRecording: store.isCueMissingRecording(cue)
+                isMissingRecording: isMissingRecording(cue),
+                isPinned: isBeingDragged
             )
         }
     }
+}
+
+// MARK: - Franja aislada de indicaciones (caché por cruce de indicación)
+
+@MainActor
+private final class CueStripRenderCache {
+    struct CacheKey: Equatable {
+        let songID: UUID
+        let cues: [CueEvent]
+        let warningCueIDs: Set<UUID>
+        let viewport: WaveformViewport
+        let width: CGFloat
+        let selectedCueID: UUID?
+        let voiceLibrary: CueVoiceLibrary
+        let hasUniversalPack: Bool
+        let draggingCueID: UUID?
+        let draggingCueFrame: Int64?
+        let highlight: CuePlaybackHighlight
+    }
+
+    var lastKey: CacheKey?
+    var lastLayout: CueStripLayoutResult = .empty
+    var lastCueFramesByID: [UUID: Int64] = [:]
+}
+
+/// Subvista aislada que observa `positionStore.currentFrame` únicamente para detectar si cambió
+/// la indicación actual o la próxima. En los sondeos intermedios de 50 ms donde no se cruzó ninguna
+/// indicación, devuelve el acomodo en caché y omite por completo recomputar `CueMarkerLayout` y
+/// redibujar las etiquetas.
+private struct IsolatedCueStripView: View {
+    @Bindable var store: AppSessionStore
+    let positionStore: PlaybackPositionStore
+    let song: Song
+    let cues: [CueEvent]
+    let warnings: [CueScheduleWarning]
+    let viewport: WaveformViewport
+    let width: CGFloat
+    let stripHeight: CGFloat
+    @Binding var draggingCueID: UUID?
+    @Binding var draggingCueFrame: Int64?
+
+    @State private var cache = CueStripRenderCache()
+    @State private var draggingCueStartFrame: Int64?
+
+    /// Acomodo vigente: sale de la caché mientras no se cruce una indicación ni cambie nada visible.
+    private func resolvedStrip() -> (layout: CueStripLayoutResult, cueFramesByID: [UUID: Int64]) {
+        let currentFrame = positionStore.currentFrame
+        let highlight = CuePlaybackHighlight.compute(
+            cues: cues,
+            currentFrame: currentFrame,
+            sampleRate: song.sampleRate
+        )
+        let warningCueIDs = Set(warnings.map(\.primaryCueID))
+        let cacheKey = CueStripRenderCache.CacheKey(
+            songID: song.id,
+            cues: cues,
+            warningCueIDs: warningCueIDs,
+            viewport: viewport,
+            width: width,
+            selectedCueID: store.selectedCueID,
+            voiceLibrary: store.voiceLibrary,
+            hasUniversalPack: store.universalCuePack != nil,
+            draggingCueID: draggingCueID,
+            draggingCueFrame: draggingCueFrame,
+            highlight: highlight
+        )
+
+        if cache.lastKey == cacheKey {
+            return (cache.lastLayout, cache.lastCueFramesByID)
+        }
+        let inputs = CueStripInputBuilder.buildInputs(
+            cues: cues,
+            viewport: viewport,
+            width: width,
+            warningCueIDs: warningCueIDs,
+            selectedCueID: store.selectedCueID,
+            draggingCueID: draggingCueID,
+            draggingCueFrame: draggingCueFrame,
+            highlight: highlight,
+            displayName: { store.cueDisplayName(for: $0) },
+            isMissingRecording: { store.isCueMissingRecording($0) }
+        )
+        let computed = CueMarkerLayout.computeStrip(inputs: inputs, containerWidth: width)
+        let computedFramesByID = Dictionary(uniqueKeysWithValues: cues.map { cue in
+            let frame = (draggingCueID == cue.id) ? (draggingCueFrame ?? cue.targetFrame) : cue.targetFrame
+            return (cue.id, frame)
+        })
+        cache.lastKey = cacheKey
+        cache.lastLayout = computed
+        cache.lastCueFramesByID = computedFramesByID
+        return (computed, computedFramesByID)
+    }
+
+    /// Las acciones leen la indicación vigente del documento: `CueStripContentView` es `Equatable`, así que
+    /// sus cierres pueden ser de un redibujo anterior y nunca deben llevar una copia de la indicación.
+    private func liveCue(_ id: UUID) -> CueEvent? {
+        store.activeCueDocument?.cues.first { $0.id == id }
+    }
 
     var body: some View {
-        let markers = placedMarkers
+        let strip = resolvedStrip()
 
+        CueStripContentView(
+            layout: strip.layout,
+            viewport: viewport,
+            isLiveMode: store.isLiveModeActive,
+            width: width,
+            stripHeight: stripHeight,
+            sampleRate: song.sampleRate,
+            cueFramesByID: strip.cueFramesByID,
+            onSelectCue: { cueID in
+                store.selectedCueID = cueID
+            },
+            onEditCue: { cueID in
+                guard !store.isLiveModeActive, let cue = liveCue(cueID) else { return }
+                store.selectedCueID = cue.id
+                store.editingCueEvent = cue
+            },
+            onCopyCue: { cueID in
+                guard !store.isLiveModeActive else { return }
+                store.copyCue(id: cueID)
+            },
+            onDuplicateCue: { cueID in
+                guard !store.isLiveModeActive else { return }
+                Task { _ = await store.duplicateCue(id: cueID) }
+            },
+            onDeleteCue: { cueID in
+                guard !store.isLiveModeActive else { return }
+                Task { await store.deleteCue(id: cueID) }
+            },
+            onDragChanged: { cueID, translationWidth in
+                guard !store.isLiveModeActive, let cue = liveCue(cueID) else { return }
+                if draggingCueID != cue.id {
+                    draggingCueID = cue.id
+                    draggingCueStartFrame = cue.targetFrame
+                }
+                let baseFrame = draggingCueStartFrame ?? cue.targetFrame
+                let baseX = viewport.x(forFrame: baseFrame, width: width)
+                let newX = max(0, min(width, baseX + translationWidth))
+                draggingCueFrame = viewport.frame(forX: newX, width: width, clampedToSong: true)
+            },
+            onDragEnded: { cueID, translationWidth in
+                guard !store.isLiveModeActive, let cue = liveCue(cueID) else { return }
+                let baseFrame = draggingCueStartFrame ?? cue.targetFrame
+                let baseX = viewport.x(forFrame: baseFrame, width: width)
+                let newX = max(0, min(width, baseX + translationWidth))
+                let frame = viewport.frame(forX: newX, width: width, clampedToSong: true)
+                draggingCueID = nil
+                draggingCueFrame = nil
+                draggingCueStartFrame = nil
+                let snap = !NSEvent.modifierFlags.contains(.option)
+                Task {
+                    await store.moveCue(id: cue.id, toFrame: frame, snapToBeat: snap)
+                }
+            }
+        )
+        .equatable()
+    }
+}
+
+/// Contenido presentacional `Equatable` de la franja de indicaciones: solo se redibuja si cambia
+/// el acomodo, el modo o el estado visual de alguna indicación.
+private struct CueStripContentView: View, Equatable {
+    private static let dragCoordinateSpace = "waveformCueStripDragSpace"
+
+    let layout: CueStripLayoutResult
+    let viewport: WaveformViewport
+    let isLiveMode: Bool
+    let width: CGFloat
+    let stripHeight: CGFloat
+    let sampleRate: Double
+    let cueFramesByID: [UUID: Int64]
+    let onSelectCue: (UUID) -> Void
+    let onEditCue: (UUID) -> Void
+    let onCopyCue: (UUID) -> Void
+    let onDuplicateCue: (UUID) -> Void
+    let onDeleteCue: (UUID) -> Void
+    let onDragChanged: (UUID, CGFloat) -> Void
+    let onDragEnded: (UUID, CGFloat) -> Void
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.layout == rhs.layout
+            && lhs.viewport == rhs.viewport
+            && lhs.isLiveMode == rhs.isLiveMode
+            && lhs.width == rhs.width
+            && lhs.stripHeight == rhs.stripHeight
+            && lhs.sampleRate == rhs.sampleRate
+            && lhs.cueFramesByID == rhs.cueFramesByID
+    }
+
+    var body: some View {
         ZStack(alignment: .topLeading) {
-            ForEach(markers) { marker in
-                let isSelected = (store.selectedCueID == marker.cue.id)
-                let pillColor: Color = {
-                    if marker.hasWarning || marker.isMissingRecording {
-                        return LiveTheme.accentWarning
-                    }
-                    if isSelected {
-                        return LiveTheme.accentPlay
-                    }
-                    return Color(white: 0.84)
-                }()
+            // Líneas de ancla cortas dentro de la franja para enlazar visualmente cada etiqueta con su punto exacto en la onda.
+            Canvas { context, size in
+                for pill in layout.pills {
+                    let topY = pill.rect.maxY
+                    guard topY < size.height else { continue }
+                    var p = Path()
+                    p.move(to: CGPoint(x: pill.anchorX, y: topY))
+                    p.addLine(to: CGPoint(x: pill.anchorX, y: size.height))
+                    let color: Color = {
+                        if pill.isSelected { return LiveTheme.accentGreen.opacity(0.55) }
+                        if pill.isCurrent { return LiveTheme.accentGreen.opacity(0.42) }
+                        if pill.isNext { return LiveTheme.accentNext.opacity(0.42) }
+                        return LiveTheme.borderSubtle.opacity(pill.isPast ? 0.35 : 0.65)
+                    }()
+                    context.stroke(p, with: .color(color), lineWidth: 1)
+                }
+            }
+            .allowsHitTesting(false)
 
-                // Línea vertical exacta en el punto musical
-                Rectangle()
-                    .fill(pillColor.opacity(0.85))
-                    .frame(width: isSelected ? 2 : 1.2, height: height)
-                    .position(x: marker.layout.anchorX, y: height * 0.5)
-                    .allowsHitTesting(false)
+            ForEach(layout.pills) { pill in
+                let timeSeconds = Double(cueFramesByID[pill.id] ?? 0) / max(1, sampleRate)
+                CueStripPillView(
+                    pill: pill,
+                    formattedTime: TimeFormatting.mmss(timeSeconds),
+                    isLiveMode: isLiveMode,
+                    dragCoordinateSpace: Self.dragCoordinateSpace,
+                    onSelect: { onSelectCue(pill.id) },
+                    onEdit: { onEditCue(pill.id) },
+                    onCopy: { onCopyCue(pill.id) },
+                    onDuplicate: { onDuplicateCue(pill.id) },
+                    onDelete: { onDeleteCue(pill.id) },
+                    onDragChanged: { dx in onDragChanged(pill.id, dx) },
+                    onDragEnded: { dx in onDragEnded(pill.id, dx) }
+                )
+            }
 
-                // Etiqueta legible (>= 11 pt) acotada con puntos suspensivos y nombre completo en `help`
-                Text(marker.layout.fullLabel)
-                    .font(LiveTypography.microBold)
-                    .foregroundStyle(.black)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .padding(.horizontal, 4)
-                    .frame(width: marker.layout.pillWidth, height: marker.layout.pillHeight, alignment: .center)
-                    .background(
-                        RoundedRectangle(cornerRadius: 3, style: .continuous)
-                            .fill(pillColor)
-                    )
-                    .clipped()
-                    .position(x: marker.layout.pillCenterX, y: marker.layout.pillCenterY)
-                    .help(
-                        store.isLiveModeActive
-                            ? "\(marker.layout.fullLabel) — Bloqueado en Modo en vivo"
-                            : "\(marker.layout.fullLabel) — Arrastra para mover (con Opción, sin ajustar al pulso) • Doble clic o clic derecho para editar"
-                    )
-                    .onTapGesture(count: 2) {
-                        guard !store.isLiveModeActive else { return }
-                        store.selectedCueID = marker.cue.id
-                        store.editingCueEvent = marker.cue
-                    }
-                    .onTapGesture(count: 1) {
-                        store.selectedCueID = marker.cue.id
-                    }
-                    .gesture(
-                        DragGesture(minimumDistance: 3, coordinateSpace: .named(Self.dragCoordinateSpace))
-                            .onChanged { value in
-                                guard !store.isLiveModeActive else { return }
-                                if draggingCueID != marker.cue.id {
-                                    draggingCueID = marker.cue.id
-                                    draggingCueStartFrame = marker.cue.targetFrame
-                                }
-                                let baseFrame = draggingCueStartFrame ?? marker.cue.targetFrame
-                                let baseX = viewport.x(forFrame: baseFrame, width: width)
-                                let newX = max(0, min(width, baseX + value.translation.width))
-                                draggingCueFrame = viewport.frame(forX: newX, width: width, clampedToSong: true)
-                            }
-                            .onEnded { value in
-                                guard !store.isLiveModeActive else { return }
-                                let baseFrame = draggingCueStartFrame ?? marker.cue.targetFrame
-                                let baseX = viewport.x(forFrame: baseFrame, width: width)
-                                let newX = max(0, min(width, baseX + value.translation.width))
-                                let frame = viewport.frame(forX: newX, width: width, clampedToSong: true)
-                                draggingCueID = nil
-                                draggingCueFrame = nil
-                                draggingCueStartFrame = nil
-                                let snap = !NSEvent.modifierFlags.contains(.option)
-                                Task {
-                                    await store.moveCue(id: marker.cue.id, toFrame: frame, snapToBeat: snap)
-                                }
-                            }
-                    )
-                    .contextMenu {
-                        if !store.isLiveModeActive {
-                            Button("Editar indicación…") {
-                                store.editingCueEvent = marker.cue
-                            }
-                            Button("Copiar") {
-                                store.copyCue(id: marker.cue.id)
-                            }
-                            Button("Duplicar") {
-                                Task { _ = await store.duplicateCue(id: marker.cue.id) }
-                            }
-                            Divider()
-                            Button("Borrar", role: .destructive) {
-                                Task { await store.deleteCue(id: marker.cue.id) }
-                            }
-                        } else {
-                            Text("Edición bloqueada en Modo en vivo")
-                        }
-                    }
+            ForEach(layout.groups) { group in
+                CueStripGroupMenuView(
+                    group: group,
+                    isLiveMode: isLiveMode,
+                    sampleRate: sampleRate,
+                    cueFramesByID: cueFramesByID,
+                    onSelectCue: onSelectCue,
+                    onEditCue: onEditCue
+                )
             }
         }
-        .frame(width: width, height: height, alignment: .topLeading)
+        .frame(width: width, height: stripHeight, alignment: .topLeading)
         .coordinateSpace(name: Self.dragCoordinateSpace)
     }
 }
 
-// MARK: - Subvistas aisladas de tiempo, indicación en vivo y cabezal (E / Punto 6)
+/// Etiqueta individual de una indicación en la franja dedicada.
+private struct CueStripPillView: View {
+    let pill: CueStripPill
+    let formattedTime: String
+    let isLiveMode: Bool
+    let dragCoordinateSpace: String
+    let onSelect: () -> Void
+    let onEdit: () -> Void
+    let onCopy: () -> Void
+    let onDuplicate: () -> Void
+    let onDelete: () -> Void
+    let onDragChanged: (CGFloat) -> Void
+    let onDragEnded: (CGFloat) -> Void
+
+    @State private var isHovered = false
+
+    private var visualHeight: CGFloat {
+        pill.role == .structural
+            ? CueMarkerLayout.stripRowHeight
+            : CueMarkerLayout.stripAuxiliaryPillHeight
+    }
+
+    private var fillColor: Color {
+        if pill.isCurrent {
+            return LiveTheme.accentGreen
+        }
+        if pill.isNext {
+            return LiveTheme.accentNext
+        }
+        if pill.isPast {
+            return pill.role == .structural
+                ? LiveTheme.panelBackground
+                : LiveTheme.canvasBackground
+        }
+        return pill.role == .structural
+            ? LiveTheme.controlBackground
+            : LiveTheme.panelBackground
+    }
+
+    private var textColor: Color {
+        if pill.isCurrent || pill.isNext {
+            return LiveTheme.canvasBackground
+        }
+        if pill.isPast {
+            return pill.role == .structural
+                ? LiveTheme.textMuted
+                : LiveTheme.textMuted.opacity(0.84)
+        }
+        return pill.role == .structural
+            ? LiveTheme.textPrimary
+            : LiveTheme.textPrimary.opacity(0.88)
+    }
+
+    private var textFont: Font {
+        if pill.isCurrent || pill.isNext {
+            return LiveTypography.microSemibold
+        }
+        return pill.role == .structural
+            ? LiveTypography.microMedium
+            : LiveTypography.microRegular
+    }
+
+    private var borderColor: Color {
+        if pill.isSelected {
+            return (pill.isCurrent || pill.isNext) ? LiveTheme.textPrimary : LiveTheme.accentGreen
+        }
+        if pill.role == .auxiliary && !pill.isCurrent && !pill.isNext {
+            return LiveTheme.borderSubtle.opacity(pill.isPast ? 0.55 : 0.85)
+        }
+        return Color.clear
+    }
+
+    private var borderWidth: CGFloat {
+        if pill.isSelected { return 1.5 }
+        if pill.role == .auxiliary && !pill.isCurrent && !pill.isNext { return 1 }
+        return 0
+    }
+
+    private var helpText: String {
+        var statusParts: [String] = []
+        if pill.isCurrent { statusParts.append("Actual") }
+        if pill.isNext { statusParts.append("Próxima") }
+        if pill.isMissingRecording { statusParts.append("Falta grabar") }
+        if pill.hasWarning { statusParts.append("Con aviso") }
+        let statusSuffix = statusParts.isEmpty ? "" : " • \(statusParts.joined(separator: ", "))"
+        let actionHint = isLiveMode
+            ? "Bloqueado en Modo en vivo"
+            : "Arrastra para mover (con Opción, sin ajustar al pulso) • Doble clic o clic derecho para editar"
+        return "\(pill.fullLabel) (\(formattedTime))\(statusSuffix) — \(actionHint)"
+    }
+
+    var body: some View {
+        let isHighlighted = pill.isCurrent || pill.isNext
+        let shape = RoundedRectangle(cornerRadius: 4, style: .continuous)
+
+        HStack(spacing: 3) {
+            if pill.isMissingRecording {
+                Image(systemName: "mic.slash.fill")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(isHighlighted ? LiveTheme.canvasBackground : LiveTheme.accentDanger)
+            }
+            if pill.hasWarning {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(isHighlighted ? LiveTheme.canvasBackground : LiveTheme.accentWarning)
+            }
+            Text(pill.displayLabel)
+                .font(textFont)
+                .foregroundStyle(textColor)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        .padding(.horizontal, 5)
+        .frame(width: pill.rect.width, height: visualHeight, alignment: .center)
+        .background(
+            shape
+                .fill(fillColor)
+                .overlay(
+                    shape.fill(LiveTheme.textPrimary.opacity(isHovered && !isHighlighted ? 0.06 : 0))
+                )
+        )
+        .overlay(
+            shape.strokeBorder(borderColor, lineWidth: borderWidth)
+        )
+        .frame(width: pill.rect.width, height: pill.rect.height, alignment: .center)
+        .contentShape(Rectangle())
+        .position(x: pill.centerX, y: pill.centerY)
+        .animation(.easeInOut(duration: 0.15), value: pill.isCurrent)
+        .animation(.easeInOut(duration: 0.15), value: pill.isNext)
+        .onHover { isHovered = $0 }
+        .help(helpText)
+        .accessibilityLabel("\(pill.fullLabel), \(formattedTime)")
+        .onTapGesture(count: 2) {
+            guard !isLiveMode else { return }
+            onEdit()
+        }
+        .onTapGesture(count: 1) {
+            onSelect()
+        }
+        .gesture(
+            DragGesture(minimumDistance: 3, coordinateSpace: .named(dragCoordinateSpace))
+                .onChanged { value in
+                    guard !isLiveMode else { return }
+                    onDragChanged(value.translation.width)
+                }
+                .onEnded { value in
+                    guard !isLiveMode else { return }
+                    onDragEnded(value.translation.width)
+                }
+        )
+        .contextMenu {
+            if !isLiveMode {
+                Button("Editar indicación…") { onEdit() }
+                Button("Copiar") { onCopy() }
+                Button("Duplicar") { onDuplicate() }
+                Divider()
+                Button("Borrar", role: .destructive) { onDelete() }
+            } else {
+                Text("Edición bloqueada en Modo en vivo")
+            }
+        }
+    }
+}
+
+/// Menú «+N» para indicaciones agrupadas cuando no caben en las 2 filas: lista todas y permite seleccionarlas.
+private struct CueStripGroupMenuView: View {
+    let group: CueStripGroup
+    let isLiveMode: Bool
+    let sampleRate: Double
+    let cueFramesByID: [UUID: Int64]
+    let onSelectCue: (UUID) -> Void
+    let onEditCue: (UUID) -> Void
+
+    @State private var isHovered = false
+
+    private func memberTitle(_ member: CueStripLayoutInput) -> String {
+        let frame = cueFramesByID[member.id] ?? 0
+        let timeText = TimeFormatting.mmss(Double(frame) / max(1, sampleRate))
+        var tags: [String] = []
+        if member.isMissingRecording { tags.append("Falta grabar") }
+        if member.hasWarning { tags.append("Aviso") }
+        let suffix = tags.isEmpty ? "" : " · \(tags.joined(separator: ", "))"
+        let prefix = member.isSelected ? "✓ " : ""
+        return "\(prefix)\(member.fullLabel) · \(timeText)\(suffix)"
+    }
+
+    private var helpText: String {
+        let names = group.members.map(\.fullLabel).joined(separator: ", ")
+        return "\(group.count) indicaciones agrupadas: \(names) — Haz clic para ver y seleccionar"
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 4, style: .continuous)
+
+        Menu {
+            ForEach(group.members, id: \.id) { member in
+                Button {
+                    onSelectCue(member.id)
+                } label: {
+                    Text(memberTitle(member))
+                }
+            }
+
+            Divider()
+
+            if !isLiveMode {
+                Menu("Editar indicación…") {
+                    ForEach(group.members, id: \.id) { member in
+                        Button(memberTitle(member)) {
+                            onEditCue(member.id)
+                        }
+                    }
+                }
+            } else {
+                Text("Edición bloqueada en Modo en vivo")
+            }
+        } label: {
+            HStack(spacing: 3) {
+                if group.hasMissingRecording {
+                    Image(systemName: "mic.slash.fill")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(LiveTheme.accentDanger)
+                } else if group.hasWarning {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(LiveTheme.accentWarning)
+                }
+                Text(group.badgeLabel)
+                    .font(LiveTypography.microSemibold)
+                    .foregroundStyle(LiveTheme.textPrimary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 5)
+            .frame(width: group.rect.width, height: group.rect.height, alignment: .center)
+            .background(
+                shape
+                    .fill(LiveTheme.controlBackground)
+                    .overlay(shape.fill(LiveTheme.textPrimary.opacity(isHovered ? 0.08 : 0)))
+            )
+            .overlay(
+                shape.strokeBorder(
+                    group.hasSelectedMember ? LiveTheme.accentGreen : LiveTheme.borderSubtle,
+                    lineWidth: group.hasSelectedMember ? 1.5 : 1
+                )
+            )
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .frame(width: group.rect.width, height: group.rect.height)
+        .position(x: group.centerX, y: group.centerY)
+        .onHover { isHovered = $0 }
+        .help(helpText)
+        .accessibilityLabel("Grupo de \(group.count) indicaciones")
+    }
+}
+
+// MARK: - Líneas verticales finas y de bajo contraste sobre la onda (aisladas)
+
+private struct IsolatedCueGuideLinesOverlay: View {
+    let positionStore: PlaybackPositionStore
+    let song: Song
+    let cues: [CueEvent]
+    let viewport: WaveformViewport
+    let width: CGFloat
+    let height: CGFloat
+    let selectedCueID: UUID?
+    let draggingCueID: UUID?
+    let draggingCueFrame: Int64?
+
+    var body: some View {
+        let highlight = CuePlaybackHighlight.compute(
+            cues: cues,
+            currentFrame: positionStore.currentFrame,
+            sampleRate: song.sampleRate
+        )
+
+        CueGuideLinesCanvasView(
+            cues: cues,
+            viewport: viewport,
+            width: width,
+            height: height,
+            highlight: highlight,
+            selectedCueID: selectedCueID,
+            draggingCueID: draggingCueID,
+            draggingCueFrame: draggingCueFrame
+        )
+        .equatable()
+    }
+}
+
+private struct CueGuideLinesCanvasView: View, Equatable {
+    private enum LinePriority: Int {
+        case past = 0
+        case future = 1
+        case next = 2
+        case current = 3
+        case selected = 4
+        case dragging = 5
+    }
+
+    let cues: [CueEvent]
+    let viewport: WaveformViewport
+    let width: CGFloat
+    let height: CGFloat
+    let highlight: CuePlaybackHighlight
+    let selectedCueID: UUID?
+    let draggingCueID: UUID?
+    let draggingCueFrame: Int64?
+
+    var body: some View {
+        Canvas { context, size in
+            guard viewport.durationFrames > 0, viewport.visibleFrameCount > 0, size.width > 0 else { return }
+
+            // Deduplicar por columna de 1 pt para que múltiples indicaciones en el mismo instante
+            // no acumulen opacidad ni conviertan la línea guía en una barra brillante.
+            var byPixel: [Int: (x: CGFloat, priority: LinePriority)] = [:]
+            byPixel.reserveCapacity(cues.count)
+
+            for cue in cues {
+                let isDragging = (draggingCueID == cue.id)
+                let frame = isDragging ? (draggingCueFrame ?? cue.targetFrame) : cue.targetFrame
+                guard isDragging || viewport.contains(frame: frame) else { continue }
+                let x = max(0, min(size.width, viewport.x(forFrame: frame, width: size.width)))
+
+                let priority: LinePriority
+                if isDragging {
+                    priority = .dragging
+                } else if selectedCueID == cue.id {
+                    priority = .selected
+                } else if highlight.currentCueID == cue.id {
+                    priority = .current
+                } else if highlight.nextCueID == cue.id {
+                    priority = .next
+                } else if highlight.pastCueIDs.contains(cue.id) {
+                    priority = .past
+                } else {
+                    priority = .future
+                }
+
+                let bucket = Int(x.rounded())
+                if let existing = byPixel[bucket] {
+                    if priority.rawValue > existing.priority.rawValue {
+                        byPixel[bucket] = (x, priority)
+                    }
+                } else {
+                    byPixel[bucket] = (x, priority)
+                }
+            }
+
+            for entry in byPixel.values {
+                var path = Path()
+                path.move(to: CGPoint(x: entry.x, y: 0))
+                path.addLine(to: CGPoint(x: entry.x, y: size.height))
+
+                let color: Color
+                let lineWidth: CGFloat
+                switch entry.priority {
+                case .dragging:
+                    color = LiveTheme.accentGreen.opacity(0.65)
+                    lineWidth = 1.5
+                case .selected:
+                    color = LiveTheme.textPrimary.opacity(0.45)
+                    lineWidth = 1.5
+                case .current:
+                    color = LiveTheme.accentGreen.opacity(0.32)
+                    lineWidth = 1
+                case .next:
+                    color = LiveTheme.accentNext.opacity(0.32)
+                    lineWidth = 1
+                case .future:
+                    color = LiveTheme.borderSubtle.opacity(0.75)
+                    lineWidth = 1
+                case .past:
+                    color = LiveTheme.borderSubtle.opacity(0.42)
+                    lineWidth = 1
+                }
+
+                context.stroke(path, with: .color(color), lineWidth: lineWidth)
+            }
+        }
+        .frame(width: width, height: height)
+        .allowsHitTesting(false)
+    }
+}
+
+// MARK: - Subvistas aisladas de relojes, estado, forma de onda dual, máscara y cabezal
 
 /// Relojes de la franja de controles: transcurrido y restante. Ancho fijo para que los botones no se muevan.
 struct TransportClocksView: View {
@@ -1230,57 +1683,6 @@ struct TransportClocksView: View {
         }
         .lineLimit(1)
         .minimumScaleFactor(0.7)
-    }
-}
-
-/// Indicación actual y siguiente, en letra grande y con alto fijo.
-private struct IsolatedLiveCueRow: View {
-    let store: AppSessionStore
-    let positionStore: PlaybackPositionStore
-    let isLiveMode: Bool
-    let metrics: LiveLayoutMetrics
-
-    var body: some View {
-        let liveCues = store.liveCueDisplayState(at: positionStore.currentFrame)
-        let currentSize: CGFloat = isLiveMode
-            ? metrics.liveCueTitleFontSize
-            : max(18, metrics.liveCueTitleFontSize - 6)
-        let nextSize: CGFloat = isLiveMode
-            ? metrics.liveCueNextFontSize
-            : max(15, metrics.liveCueNextFontSize - 5)
-
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            if let current = liveCues.currentCueLabel {
-                Text(current.uppercased())
-                    .font(LiveTypography.dynamicTitle(size: currentSize, weight: .bold))
-                    .foregroundStyle(liveCues.currentCueIsMissingAudio ? LiveTheme.accentWarning : LiveTheme.accentPlay)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .minimumScaleFactor(0.75)
-            }
-            if let next = liveCues.nextCueLabel {
-                HStack(alignment: .firstTextBaseline, spacing: 5) {
-                    Text("→")
-                        .font(LiveTypography.dynamicTitle(size: nextSize, weight: .regular))
-                        .foregroundStyle(LiveTheme.textMuted)
-                    Text(next)
-                        .font(LiveTypography.dynamicTitle(size: nextSize, weight: .semibold))
-                        .foregroundStyle(liveCues.nextCueIsMissingAudio ? LiveTheme.accentWarning : LiveTheme.textPrimary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .minimumScaleFactor(0.75)
-                    if let countdown = liveCues.countdownText {
-                        Text(countdown)
-                            .font(LiveTypography.dynamicNumeric(size: nextSize, weight: .regular))
-                            .foregroundStyle(LiveTheme.textSecondary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.75)
-                    }
-                }
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .frame(height: (currentSize * 1.22).rounded())
     }
 }
 
@@ -1317,18 +1719,28 @@ private struct IsolatedWaveformStatus: View {
     }
 }
 
-/// Capa estática de picos de forma de onda en gris claro, marcas de compás «1» y recortes inicio/fin:
-/// NO depende de `currentFrame`. Dibuja únicamente las barras visibles en `viewport`.
-private struct StaticWaveformCanvas: View {
-    let song: Song
+private enum WaveformCanvasVariant: Equatable {
+    case pending
+    case played
+}
+
+/// Capa estática de picos de forma de onda (gris pendiente o verde menta reproducida), marcas de compás «1»
+/// y recortes inicio/fin: NO depende de `currentFrame` ni se redibuja en los sondeos de reproducción.
+/// Conserva exactamente los mismos picos y escala que la representación original.
+private struct StaticWaveformCanvas: View, Equatable {
+    let songID: UUID
+    let durationFrames: Int64
+    let trimStartFrame: Int64
+    let trimEndFrame: Int64
     let waveform: SongWaveformData?
     let beatGrid: SongBeatGrid?
     let viewport: WaveformViewport
+    let variant: WaveformCanvasVariant
 
     var body: some View {
-        let duration = max(Int64(1), song.durationFrames)
-        let trimStartNorm = Double(song.trimStartFrame) / Double(duration)
-        let trimEndNorm = Double(song.trimEndFrame) / Double(duration)
+        let duration = max(Int64(1), durationFrames)
+        let trimStartNorm = Double(trimStartFrame) / Double(duration)
+        let trimEndNorm = Double(trimEndFrame) / Double(duration)
         let musicalPeaks = waveform?.musicalPeaks ?? []
         let cuePeaks = waveform?.cuePeaks ?? []
         let downbeats = beatGrid?.downbeatMarkers ?? []
@@ -1338,19 +1750,26 @@ private struct StaticWaveformCanvas: View {
             let h = canvasSize.height
             let midY = h * 0.52
 
+            // Fondo negro grafito uniforme en ambas capas para que la onda verde recortada
+            // reemplace limpiamente a la gris sin halos de antialiasing.
+            context.fill(Path(CGRect(x: 0, y: 0, width: w, height: h)), with: .color(LiveTheme.canvasBackground))
+
             // Línea central sutil
             var centerLine = Path()
             centerLine.move(to: CGPoint(x: 0, y: midY))
             centerLine.addLine(to: CGPoint(x: w, y: midY))
-            context.stroke(centerLine, with: .color(.white.opacity(0.08)), lineWidth: 1)
+            context.stroke(centerLine, with: .color(LiveTheme.textPrimary.opacity(0.08)), lineWidth: 1)
 
             // Marcas de compás «1» confirmadas por el usuario (solo visibles en la ventana)
+            let downbeatColor = variant == .played
+                ? LiveTheme.accentGreen.opacity(0.24)
+                : LiveTheme.accentGreen.opacity(0.18)
             for marker in downbeats where viewport.contains(frame: marker.frame) {
                 let x = viewport.x(forFrame: marker.frame, width: w)
                 var p = Path()
                 p.move(to: CGPoint(x: x, y: 0))
                 p.addLine(to: CGPoint(x: x, y: h))
-                context.stroke(p, with: .color(LiveTheme.accentPlay.opacity(0.30)), lineWidth: 1)
+                context.stroke(p, with: .color(downbeatColor), lineWidth: 1)
             }
 
             // Picos de forma de onda (solo barras visibles, agrupadas por máximo si superan 1/pt)
@@ -1360,6 +1779,13 @@ private struct StaticWaveformCanvas: View {
                 viewport: viewport,
                 canvasWidth: w
             )
+            let activeMusicalColor = variant == .played ? LiveTheme.accentGreen : LiveTheme.waveformPending
+            let inactiveMusicalColor = LiveTheme.waveformPending.opacity(0.25)
+            let activeCueColor = variant == .played
+                ? LiveTheme.accentGreen.opacity(0.45)
+                : LiveTheme.waveformPending.opacity(0.32)
+            let inactiveCueColor = LiveTheme.waveformPending.opacity(0.10)
+
             for bar in visibleBars {
                 let inTrim = bar.songNormalizedCenter >= trimStartNorm && bar.songNormalizedCenter <= trimEndNorm
                 let x = bar.x
@@ -1369,7 +1795,7 @@ private struct StaticWaveformCanvas: View {
                 if mPeak > 0.005 {
                     let barH = max(2.0, mPeak * (h * 0.76))
                     let rect = CGRect(x: x - barWidth * 0.5, y: midY - barH * 0.5, width: barWidth, height: barH)
-                    let color = inTrim ? Color.white.opacity(0.52) : Color.white.opacity(0.15)
+                    let color = inTrim ? activeMusicalColor : inactiveMusicalColor
                     context.fill(Path(roundedRect: rect, cornerRadius: 1), with: .color(color))
                 }
 
@@ -1377,18 +1803,18 @@ private struct StaticWaveformCanvas: View {
                 if cPeak > 0.02 {
                     let cueH = max(1.5, cPeak * min(7.0, h * 0.14))
                     let cueRect = CGRect(x: x - barWidth * 0.4, y: 3, width: barWidth * 0.8, height: cueH)
-                    let cueColor = inTrim ? LiveTheme.accentPlay.opacity(0.38) : Color.white.opacity(0.08)
+                    let cueColor = inTrim ? activeCueColor : inactiveCueColor
                     context.fill(Path(cueRect), with: .color(cueColor))
                 }
             }
 
             // Sombreado de regiones recortadas fuera de [trimStart, trimEnd]
             if trimStartNorm > 0.001 {
-                let trimStartX = viewport.x(forFrame: song.trimStartFrame, width: w)
+                let trimStartX = viewport.x(forFrame: trimStartFrame, width: w)
                 if trimStartX > 0 {
                     let shadeWidth = min(w, trimStartX)
                     let leftRect = CGRect(x: 0, y: 0, width: shadeWidth, height: h)
-                    context.fill(Path(leftRect), with: .color(.black.opacity(0.50)))
+                    context.fill(Path(leftRect), with: .color(LiveTheme.canvasBackground.opacity(0.55)))
                     if trimStartX <= w {
                         var trimStartLine = Path()
                         trimStartLine.move(to: CGPoint(x: trimStartX, y: 0))
@@ -1398,11 +1824,11 @@ private struct StaticWaveformCanvas: View {
                 }
             }
             if trimEndNorm < 0.999 {
-                let trimEndX = viewport.x(forFrame: song.trimEndFrame, width: w)
+                let trimEndX = viewport.x(forFrame: trimEndFrame, width: w)
                 if trimEndX < w {
                     let shadeStart = max(0, trimEndX)
                     let rightRect = CGRect(x: shadeStart, y: 0, width: w - shadeStart, height: h)
-                    context.fill(Path(rightRect), with: .color(.black.opacity(0.50)))
+                    context.fill(Path(rightRect), with: .color(LiveTheme.canvasBackground.opacity(0.55)))
                     if trimEndX >= 0 {
                         var trimEndLine = Path()
                         trimEndLine.move(to: CGPoint(x: trimEndX, y: 0))
@@ -1416,7 +1842,42 @@ private struct StaticWaveformCanvas: View {
     }
 }
 
-/// Superposición ligera del cabezal verde con punto arriba y zona reproducida: solo observa `positionStore`.
+/// Máscara aislada que recorta la capa verde menta de la forma de onda exactamente hasta el cabezal.
+/// Solo observa `positionStore.currentFrame`, sin provocar redibujos en ningún `StaticWaveformCanvas`.
+private struct IsolatedPlayedWaveformClip: View {
+    let positionStore: PlaybackPositionStore
+    let song: Song
+    let viewport: WaveformViewport
+    let width: CGFloat
+    let height: CGFloat
+    let dragNormalizedPosition: Double?
+    let content: StaticWaveformCanvas
+
+    var body: some View {
+        let geo = WaveformPlayheadGeometry.compute(
+            durationFrames: song.durationFrames,
+            trimStartFrame: song.trimStartFrame,
+            trimEndFrame: song.trimEndFrame,
+            viewport: viewport,
+            width: width,
+            currentFrame: positionStore.currentFrame,
+            dragNormalizedPosition: dragNormalizedPosition
+        )
+
+        content
+            .equatable()
+            .frame(width: width, height: height)
+            .offset(x: -geo.playedLeft)
+            .frame(width: max(0, geo.playedWidth), height: height, alignment: .topLeading)
+            .clipped()
+            .offset(x: geo.playedLeft)
+            .frame(width: width, height: height, alignment: .topLeading)
+            .allowsHitTesting(false)
+    }
+}
+
+/// Cabezal blanco de 2 pt con triángulo invertido arriba, sin sombras ni relleno verde.
+/// Comparte exactamente `WaveformPlayheadGeometry` con `IsolatedPlayedWaveformClip` para coincidir al sub-pixel.
 private struct IsolatedPlayheadOverlay: View {
     let positionStore: PlaybackPositionStore
     let song: Song
@@ -1424,49 +1885,41 @@ private struct IsolatedPlayheadOverlay: View {
     let dragNormalizedPosition: Double?
 
     var body: some View {
-        let playheadFrame: Int64 = {
-            if let dragNorm = dragNormalizedPosition {
-                let raw = Int64((max(0.0, min(1.0, dragNorm)) * Double(song.durationFrames)).rounded())
-                return max(song.trimStartFrame, min(song.trimEndFrame, raw))
-            }
-            return max(0, min(song.durationFrames, positionStore.currentFrame))
-        }()
+        let currentFrame = positionStore.currentFrame
 
         Canvas { context, size in
             let w = size.width
             let h = size.height
-            guard viewport.durationFrames > 0, viewport.visibleFrameCount > 0, w > 0 else { return }
-
-            let rawStartX = viewport.x(forFrame: song.trimStartFrame, width: w)
-            let rawHeadX = viewport.x(forFrame: playheadFrame, width: w)
-            let playedLeft = max(0, min(w, rawStartX))
-            let playedRight = max(0, min(w, rawHeadX))
-
-            if playedRight > playedLeft {
-                let playedRect = CGRect(x: playedLeft, y: 0, width: playedRight - playedLeft, height: h)
-                context.fill(Path(playedRect), with: .color(LiveTheme.accentPlay.opacity(0.12)))
-            }
+            let geo = WaveformPlayheadGeometry.compute(
+                durationFrames: song.durationFrames,
+                trimStartFrame: song.trimStartFrame,
+                trimEndFrame: song.trimEndFrame,
+                viewport: viewport,
+                width: w,
+                currentFrame: currentFrame,
+                dragNormalizedPosition: dragNormalizedPosition
+            )
 
             // Si el cabezal está fuera de la ventana visible, no se dibuja.
-            guard viewport.contains(frame: playheadFrame) else { return }
+            guard geo.isPlayheadVisible else { return }
 
-            let headX = max(1, min(w - 1, rawHeadX))
+            let headX = geo.playheadX
+            let triHalfW: CGFloat = 5.0
+            let triHeight: CGFloat = 6.5
 
-            // Línea vertical verde del cabezal
+            // Línea vertical blanca de 2 pt de alto contraste (sin sombras)
             var headPath = Path()
-            headPath.move(to: CGPoint(x: headX, y: 4))
+            headPath.move(to: CGPoint(x: headX, y: triHeight - 1))
             headPath.addLine(to: CGPoint(x: headX, y: h))
-            context.stroke(headPath, with: .color(LiveTheme.accentPlay), lineWidth: 2)
+            context.stroke(headPath, with: .color(LiveTheme.textPrimary), lineWidth: 2)
 
-            // Punto verde en la parte superior del cabezal
-            let dotDiameter: CGFloat = 8
-            let dotRect = CGRect(
-                x: headX - dotDiameter * 0.5,
-                y: 0,
-                width: dotDiameter,
-                height: dotDiameter
-            )
-            context.fill(Path(ellipseIn: dotRect), with: .color(LiveTheme.accentPlay))
+            // Pequeño triángulo invertido blanco en la parte superior del cabezal
+            var triangle = Path()
+            triangle.move(to: CGPoint(x: headX - triHalfW, y: 0))
+            triangle.addLine(to: CGPoint(x: headX + triHalfW, y: 0))
+            triangle.addLine(to: CGPoint(x: headX, y: triHeight))
+            triangle.closeSubpath()
+            context.fill(triangle, with: .color(LiveTheme.textPrimary))
         }
         .allowsHitTesting(false)
     }
@@ -1500,7 +1953,7 @@ private struct IsolatedPlayheadFollowObserver: View {
     }
 }
 
-// MARK: - Barra delgada de posición visible (visible solo con zoom en modo edición)
+// MARK: - Barra delgada de posición visible (visible con zoom en Edición y En vivo)
 
 private struct WaveformViewportScrollbar: View {
     let viewport: WaveformViewport
@@ -1527,11 +1980,11 @@ private struct WaveformViewportScrollbar: View {
                 .frame(width: safeWidth, height: hitAreaHeight)
 
             Rectangle()
-                .fill(Color.white.opacity(0.08))
+                .fill(LiveTheme.textPrimary.opacity(0.08))
                 .frame(width: safeWidth, height: trackHeight)
 
             RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                .fill(Color.white.opacity(isDragging ? 0.56 : 0.34))
+                .fill(LiveTheme.textPrimary.opacity(isDragging ? 0.56 : 0.34))
                 .frame(width: thumbWidth, height: trackHeight)
                 .offset(x: thumbX)
         }

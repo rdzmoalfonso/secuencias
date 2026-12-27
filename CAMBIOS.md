@@ -12,6 +12,13 @@ Pedido por el usuario el 27 de diciembre. Especificación, imagen y encargos por
 - Setlist de 40 pt, contraíble y reordenable arrastrando solo en edición.
 - Claude corrigió después de Antigravity: el cálculo de `MusicalStatusView` salió de `body` a `currentSnapshot()` porque no compilaba.
 
+### Parte 2 · Onda e indicaciones (probada)
+
+- La onda se dibuja dos veces, gris y verde, y la verde se recorta con un contenedor aislado que sigue al cabezal. Cabezal blanco.
+- Franja propia de indicaciones (`CueMarkerLayout.computeStrip`): dos filas, abreviaturas y grupos «+N». `IsolatedLiveCueRow` ya no existe.
+- Claude corrigió después de Antigravity: errores de compilación, y acciones de las etiquetas que podían usar una copia vieja de la indicación.
+- No usar `ViewThatFits` ni calcular huellas SHA en vistas que siguen la posición: costaban unos 12 puntos de CPU al reproducir. Ver `MusicalStatusDensity`.
+
 ## 26 de diciembre de 2026 · hechos por Claude
 
 ### Indicaciones con ordinales

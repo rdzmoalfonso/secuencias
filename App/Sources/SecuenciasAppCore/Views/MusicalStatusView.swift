@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import SequenceCore
 import SwiftUI
@@ -273,6 +274,47 @@ public enum MusicalStatusCalculator {
     }
 }
 
+/// Cuánto cabe en la zona central. Se decide midiendo el texto solo cuando cambia el contenido o el ancho:
+/// `ViewThatFits` volvía a medir en cada sondeo y sumaba unos 12 puntos de CPU al reproducir.
+enum MusicalStatusDensity: Equatable, Sendable {
+    /// Canción, secciones y cuenta.
+    case full
+    /// Sin el nombre de la canción (sigue visible en el setlist).
+    case withoutTitle
+    /// Sin el nombre de la canción y con letra más pequeña.
+    case small
+
+    static let countdownWidth: CGFloat = 84
+
+    static func choose(for snapshot: MusicalStatusSnapshot, availableWidth: CGFloat) -> MusicalStatusDensity {
+        guard availableWidth > 0, snapshot.hasCues else { return .full }
+        let flow = flowWidth(snapshot, fontSize: 16)
+        let title = textWidth(snapshot.songTitle, size: 16, weight: .bold) + 21
+        if title + flow <= availableWidth { return .full }
+        return flow <= availableWidth ? .withoutTitle : .small
+    }
+
+    private static func flowWidth(_ snapshot: MusicalStatusSnapshot, fontSize: CGFloat) -> CGFloat {
+        var width: CGFloat = 8
+        if let current = snapshot.currentSection {
+            width += textWidth(current, size: fontSize, weight: .semibold) + 8
+            if snapshot.currentCueIsMissingAudio { width += 18 }
+        }
+        if let next = snapshot.nextSection {
+            width += 22 + textWidth(next, size: fontSize, weight: .semibold) + 8 + countdownWidth
+            if snapshot.nextCueIsMissingAudio { width += 18 }
+        } else if snapshot.isEndOfSong {
+            width += 22 + textWidth("Fin de canción", size: 14, weight: .semibold)
+        }
+        return width
+    }
+
+    private static func textWidth(_ text: String?, size: CGFloat, weight: NSFont.Weight) -> CGFloat {
+        guard let text else { return 0 }
+        return (text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: size, weight: weight)]).width.rounded(.up)
+    }
+}
+
 /// Caché de renderizado por instancia para evitar recalcular `liveCueDisplayState(at:)`
 /// en los sondeos de 50 ms donde ni el segundo ni la indicación cambiaron.
 @MainActor
@@ -284,10 +326,12 @@ private final class MusicalStatusRenderCache {
         let cueCount: Int
         let voiceLibrary: CueVoiceLibrary
         let tickKey: MusicalStatusTickKey
+        let availableWidth: CGFloat
     }
 
     var lastKey: CacheKey?
     var lastSnapshot: MusicalStatusSnapshot = .empty
+    var lastDensity: MusicalStatusDensity = .full
 }
 
 /// Zona central aislada de la barra superior: «Canción │ Actual → Próxima en 00:12».
@@ -296,14 +340,21 @@ public struct MusicalStatusView: View {
     let store: AppSessionStore
 
     @State private var cache = MusicalStatusRenderCache()
+    @State private var availableWidth: CGFloat = 0
 
     public init(store: AppSessionStore) {
         self.store = store
     }
 
     public var body: some View {
-        MusicalStatusContentView(snapshot: currentSnapshot())
+        let snapshot = currentSnapshot()
+        MusicalStatusContentView(snapshot: snapshot, density: cache.lastDensity)
             .equatable()
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.width.rounded()
+            } action: { width in
+                availableWidth = width
+            }
     }
 
     private func currentSnapshot() -> MusicalStatusSnapshot {
@@ -324,7 +375,8 @@ public struct MusicalStatusView: View {
             documentUpdatedAt: doc?.updatedAt,
             cueCount: cues.count,
             voiceLibrary: store.voiceLibrary,
-            tickKey: tickKey
+            tickKey: tickKey,
+            availableWidth: availableWidth
         )
 
         if cache.lastKey == cacheKey {
@@ -339,6 +391,7 @@ public struct MusicalStatusView: View {
         )
         cache.lastKey = cacheKey
         cache.lastSnapshot = computed
+        cache.lastDensity = MusicalStatusDensity.choose(for: computed, availableWidth: availableWidth)
         return computed
     }
 }
@@ -346,17 +399,17 @@ public struct MusicalStatusView: View {
 /// Vista puramente presentacional y `Equatable`: SwiftUI omite el redibujo cuando el texto visible no cambia.
 private struct MusicalStatusContentView: View, Equatable {
     let snapshot: MusicalStatusSnapshot
+    let density: MusicalStatusDensity
 
-    private static let countdownFixedWidth: CGFloat = 84
+    private static let countdownFixedWidth = MusicalStatusDensity.countdownWidth
 
     var body: some View {
-        // Si no cabe todo, se retira primero el nombre de la canción (sigue visible en el setlist)
+        // `MusicalStatusDensity` ya eligió qué cabe. Si no cabe todo, se retira primero el nombre de la canción (sigue visible en el setlist)
         // y después se reduce la letra: la sección actual, la próxima y la cuenta tienen prioridad.
-        ViewThatFits(in: .horizontal) {
-            statusRow(showsTitle: true, fontSize: 16)
-            statusRow(showsTitle: !snapshot.hasCues, fontSize: 16)
-            statusRow(showsTitle: !snapshot.hasCues, fontSize: 14)
-        }
+        statusRow(
+            showsTitle: density == .full || !snapshot.hasCues,
+            fontSize: density == .small ? 14 : 16
+        )
         .frame(maxWidth: .infinity, minHeight: 34, maxHeight: 34, alignment: .center)
         .help(snapshot.helpText)
         .accessibilityElement(children: .combine)
