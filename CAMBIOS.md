@@ -19,6 +19,6 @@ Leer antes de empezar un encargo. Lo más reciente va arriba. Partir siempre de 
 - Todo botón con `.buttonStyle(.plain)` necesita `.contentShape(Rectangle())` dentro de su etiqueta; en los menús, el recuadro completo va dentro de la etiqueta.
 
 ## Reglas del proyecto
-- Los audios de `App/Resources/Indicaciones` no están en git: no usar `git clean`.
+- Los audios universales de `App/Resources/Indicaciones` sí están en git (repositorio privado). Las grabaciones propias del usuario no: viven en su biblioteca.
 - No tocar la biblioteca real del usuario; probar con una copia mediante `--data-dir`.
 - `App/Packaging/build_release_app.sh` reemplaza `App/dist/Secuencias.app`; para entregar versiones de prueba, usar una carpeta nueva.
