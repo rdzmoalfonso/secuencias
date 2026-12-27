@@ -2,6 +2,10 @@
 
 Leer antes de empezar un encargo. Lo más reciente va arriba. Partir siempre de la rama `interfaz-consola`.
 
+## Rediseño en curso
+
+Pedido por el usuario el 27 de diciembre. Especificación, imagen y encargos por partes en `encargos/rediseno/`. Respaldo: `App/dist/Consola ajustes 7` (commit `f574a52`).
+
 ## 26 de diciembre de 2026 · hechos por Claude
 
 ### Indicaciones con ordinales
