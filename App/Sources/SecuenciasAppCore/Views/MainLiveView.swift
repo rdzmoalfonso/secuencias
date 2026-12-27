@@ -137,8 +137,10 @@ public struct MainLiveView: View {
     public init(
         store: AppSessionStore,
         layoutSizeOverride: CGSize? = nil,
-        enforceWindowMinimumFrame: Bool = true
+        enforceWindowMinimumFrame: Bool = true,
+        isLibraryInitiallyPresented: Bool = false
     ) {
+        _isLibraryPresented = State(initialValue: isLibraryInitiallyPresented)
         self.store = store
         self.layoutSizeOverride = layoutSizeOverride
         self.enforceWindowMinimumFrame = enforceWindowMinimumFrame
@@ -184,63 +186,70 @@ public struct MainLiveView: View {
                     .fill(store.isLiveModeActive ? LiveTheme.accentLive.opacity(0.75) : LiveTheme.borderSubtle)
                     .frame(height: 1)
 
-                // Franja 2: setlist horizontal compacto y contraíble
-                SetlistStripView(
-                    store: store,
-                    onOpenLibrary: {
-                        if !store.isLiveModeActive {
-                            isLibraryPresented = true
+                VStack(spacing: 0) {
+                    // Franja 2: setlist horizontal compacto y contraíble
+                    SetlistStripView(
+                        store: store,
+                        onOpenLibrary: {
+                            if !store.isLiveModeActive {
+                                isLibraryPresented = true
+                            }
                         }
+                    )
+
+                    Rectangle()
+                        .fill(LiveTheme.borderSubtle)
+                        .frame(height: 1)
+
+                    // Franja 3: onda en ejecución
+                    WaveformTimelineView(store: store, metrics: metrics, isGestureInputEnabled: !isLibraryPresented)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    // Separador arrastrable entre forma de onda y mezclador (doble clic restablece ~41 % / ~45 %)
+                    WaveformMixerSplitterView(
+                        metrics: metrics,
+                        coordinateSpaceName: MasterStripFramePreferenceKey.coordinateSpaceName,
+                        onDragChanged: { verticalDelta in
+                            let startRatio: Double
+                            if let existing = dragStartSplitRatio {
+                                startRatio = existing
+                            } else {
+                                startRatio = metrics.waveformSplitRatio
+                                dragStartSplitRatio = startRatio
+                            }
+                            draggingSplitRatio = metrics.adjustedSplitRatio(
+                                from: startRatio,
+                                verticalDelta: verticalDelta
+                            )
+                        },
+                        onDragEnded: {
+                            if let finalRatio = draggingSplitRatio {
+                                storedWaveformSplitRatio = finalRatio
+                            }
+                            dragStartSplitRatio = nil
+                            draggingSplitRatio = nil
+                        },
+                        onReset: {
+                            dragStartSplitRatio = nil
+                            draggingSplitRatio = nil
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                storedWaveformSplitRatio = LiveLayoutMetrics.defaultWaveformSplitRatio
+                            }
+                        }
+                    )
+
+                    // Franja 4: mezclador plano a todo el ancho de la ventana (con MAESTRO fijo a la derecha)
+                    LiveMixerView(store: store, metrics: metrics)
+                        .layoutPriority(1)
+
+                    // Avisos al pie, para que la reproducción y la onda no se muevan cuando aparece uno.
+                    noticesFooter(metrics: metrics)
+                }
+                .overlay(alignment: .topTrailing) {
+                    if isLibraryPresented && !store.isLiveModeActive {
+                        LibraryPanelOverlay(store: store) { isLibraryPresented = false }
                     }
-                )
-
-                Rectangle()
-                    .fill(LiveTheme.borderSubtle)
-                    .frame(height: 1)
-
-                // Franja 3: onda en ejecución
-                WaveformTimelineView(store: store, metrics: metrics)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                // Separador arrastrable entre forma de onda y mezclador (doble clic restablece ~41 % / ~45 %)
-                WaveformMixerSplitterView(
-                    metrics: metrics,
-                    coordinateSpaceName: MasterStripFramePreferenceKey.coordinateSpaceName,
-                    onDragChanged: { verticalDelta in
-                        let startRatio: Double
-                        if let existing = dragStartSplitRatio {
-                            startRatio = existing
-                        } else {
-                            startRatio = metrics.waveformSplitRatio
-                            dragStartSplitRatio = startRatio
-                        }
-                        draggingSplitRatio = metrics.adjustedSplitRatio(
-                            from: startRatio,
-                            verticalDelta: verticalDelta
-                        )
-                    },
-                    onDragEnded: {
-                        if let finalRatio = draggingSplitRatio {
-                            storedWaveformSplitRatio = finalRatio
-                        }
-                        dragStartSplitRatio = nil
-                        draggingSplitRatio = nil
-                    },
-                    onReset: {
-                        dragStartSplitRatio = nil
-                        draggingSplitRatio = nil
-                        withAnimation(.easeInOut(duration: 0.16)) {
-                            storedWaveformSplitRatio = LiveLayoutMetrics.defaultWaveformSplitRatio
-                        }
-                    }
-                )
-
-                // Franja 4: mezclador plano a todo el ancho de la ventana (con MAESTRO fijo a la derecha)
-                LiveMixerView(store: store, metrics: metrics)
-                    .layoutPriority(1)
-
-                // Avisos al pie, para que la reproducción y la onda no se muevan cuando aparece uno.
-                noticesFooter(metrics: metrics)
+                }
             }
 
             // Superposición de progreso de importación (fuera del hilo principal)
@@ -589,12 +598,6 @@ public struct MainLiveView: View {
                 : "Importar canciones y agregarlas al setlist")
             .accessibilityLabel(store.isLiveModeActive ? "Biblioteca (bloqueada en Modo en vivo)" : "Biblioteca")
             .accessibilityIdentifier("top-bar-library-button")
-            .popover(isPresented: $isLibraryPresented, arrowEdge: .bottom) {
-                LibrarySidebarView(store: store)
-                    .frame(width: 340, height: 420)
-                    .background(LiveTheme.canvasBackground)
-                    .preferredColorScheme(.dark)
-            }
 
             // Menú de engranaje: Salidas, tonalidad/canción, Control remoto y Diagnóstico
             settingsGearMenu

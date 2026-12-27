@@ -27,6 +27,11 @@ Pedido por el usuario el 27 de diciembre. Especificación, imagen y encargos por
 - Dos pruebas anteriores se actualizaron por el cambio pedido: tope de 96 pt por canal y recorrido del fader en Edición con 2 avisos (ahora mínimo 90 pt; en En vivo, 180 pt).
 - Sin comprobar: el arrastre del separador con ratón real y el audio en una interfaz física.
 
+### Biblioteca dentro de la ventana
+
+- `LibraryPanelOverlay` sustituye al `.popover`, que salía por el borde derecho cuando la ventana no estaba maximizada. No volver al popover.
+- Un clic fuera o Escape la cierra. Mientras está abierta, la rueda no hace zoom en la onda (`isGestureInputEnabled`).
+
 ### Ventana «Editar canción» (diseño del usuario)
 
 - `SongMetadataEditorSheet` se rehízo con filas planas y menús. `SongMetadataDraft` valida y solo envía lo modificado: un tiempo sin tocar conserva su muestra exacta, porque el texto está redondeado a centésimas.

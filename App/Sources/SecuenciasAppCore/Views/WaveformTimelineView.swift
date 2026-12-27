@@ -225,6 +225,8 @@ public enum WaveformTimeRuler {
 public struct WaveformTimelineView: View {
     @Bindable var store: AppSessionStore
     let metrics: LiveLayoutMetrics
+    /// Falso mientras un panel tapa la onda: la rueda debe mover el panel, no el zoom.
+    let isGestureInputEnabled: Bool
     @State private var isDragging = false
     @State private var dragNormalizedPosition: Double?
     @State private var draggingCueID: UUID?
@@ -235,9 +237,14 @@ public struct WaveformTimelineView: View {
     @State private var isFollowPausedByManualScroll = false
     @State private var isDraggingScrollbar = false
 
-    public init(store: AppSessionStore, metrics: LiveLayoutMetrics = .minimumCompact()) {
+    public init(
+        store: AppSessionStore,
+        metrics: LiveLayoutMetrics = .minimumCompact(),
+        isGestureInputEnabled: Bool = true
+    ) {
         self.store = store
         self.metrics = metrics
+        self.isGestureInputEnabled = isGestureInputEnabled
     }
 
     private var effectiveViewport: WaveformViewport {
@@ -462,7 +469,7 @@ public struct WaveformTimelineView: View {
                 }
                 .background(
                     WaveformEventMonitorOverlay(
-                        isEnabled: store.currentSong != nil,
+                        isEnabled: isGestureInputEnabled && store.currentSong != nil,
                         isZoomed: activeViewport.isZoomed,
                         onZoom: { factor, anchorX, viewWidth in
                             let current = effectiveViewport
