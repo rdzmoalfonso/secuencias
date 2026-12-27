@@ -233,9 +233,9 @@ final class CueAndPulseTests: XCTestCase {
             validation.isValid,
             "El paquete real de indicaciones presentó errores: \(validation.errorMessagesES.joined(separator: " | "))"
         )
-        XCTAssertEqual(validation.entryCount, 30, "Deben existir exactamente 30 entradas (22 indicaciones + 8 números)")
+        XCTAssertEqual(validation.entryCount, 40, "Deben existir exactamente 40 entradas (32 indicaciones + 8 números)")
         let pack = try UniversalCuePack.load(from: indicacionesDir)
-        XCTAssertEqual(pack.catalog.cueEntries.count, 22)
+        XCTAssertEqual(pack.catalog.cueEntries.count, 32)
         XCTAssertEqual(pack.catalog.numberEntries.count, 8)
     }
 

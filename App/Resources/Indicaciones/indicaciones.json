@@ -20,6 +20,38 @@
       "tipo": "indicacion"
     },
     {
+      "id": "verso-1",
+      "golpe_ms": 110,
+      "nombre": "Verso 1",
+      "texto": "Verso uno",
+      "archivo": "verso-1.wav",
+      "tipo": "indicacion"
+    },
+    {
+      "id": "verso-2",
+      "golpe_ms": 110,
+      "nombre": "Verso 2",
+      "texto": "Verso dos",
+      "archivo": "verso-2.wav",
+      "tipo": "indicacion"
+    },
+    {
+      "id": "verso-3",
+      "golpe_ms": 110,
+      "nombre": "Verso 3",
+      "texto": "Verso tres",
+      "archivo": "verso-3.wav",
+      "tipo": "indicacion"
+    },
+    {
+      "id": "verso-4",
+      "golpe_ms": 110,
+      "nombre": "Verso 4",
+      "texto": "Verso cuatro",
+      "archivo": "verso-4.wav",
+      "tipo": "indicacion"
+    },
+    {
       "id": "precoro",
       "golpe_ms": 15,
       "nombre": "Precoro",
@@ -36,11 +68,59 @@
       "tipo": "indicacion"
     },
     {
+      "id": "coro-1",
+      "golpe_ms": 20,
+      "nombre": "Coro 1",
+      "texto": "Coro uno",
+      "archivo": "coro-1.wav",
+      "tipo": "indicacion"
+    },
+    {
+      "id": "coro-2",
+      "golpe_ms": 20,
+      "nombre": "Coro 2",
+      "texto": "Coro dos",
+      "archivo": "coro-2.wav",
+      "tipo": "indicacion"
+    },
+    {
+      "id": "coro-3",
+      "golpe_ms": 20,
+      "nombre": "Coro 3",
+      "texto": "Coro tres",
+      "archivo": "coro-3.wav",
+      "tipo": "indicacion"
+    },
+    {
+      "id": "coro-4",
+      "golpe_ms": 20,
+      "nombre": "Coro 4",
+      "texto": "Coro cuatro",
+      "archivo": "coro-4.wav",
+      "tipo": "indicacion"
+    },
+    {
       "id": "puente",
       "golpe_ms": 35,
       "nombre": "Puente",
       "texto": "Puente",
       "archivo": "puente.wav",
+      "tipo": "indicacion"
+    },
+    {
+      "id": "puente-1",
+      "golpe_ms": 35,
+      "nombre": "Puente 1",
+      "texto": "Puente uno",
+      "archivo": "puente-1.wav",
+      "tipo": "indicacion"
+    },
+    {
+      "id": "puente-2",
+      "golpe_ms": 35,
+      "nombre": "Puente 2",
+      "texto": "Puente dos",
+      "archivo": "puente-2.wav",
       "tipo": "indicacion"
     },
     {

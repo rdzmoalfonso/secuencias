@@ -4,6 +4,10 @@ Leer antes de empezar un encargo. Lo más reciente va arriba. Partir siempre de 
 
 ## 26 de diciembre de 2026 · hechos por Claude
 
+### Hoja de indicación e indicaciones numeradas
+- `CueEditorSheet` ahora es una lista de filas con menús desplegables (diseño propuesto por el usuario). No volver a la cuadrícula de botones.
+- Nuevas universales: `verso-1` a `verso-4`, `coro-1` a `coro-4`, `puente-1` y `puente-2`. Sus audios se unieron a partir de las voces ya existentes. Al empaquetar hay que copiar también `App/Resources/Indicaciones`.
+
 ### Grabación de indicaciones y menú
 - `CueVoiceRecorder.swift`: se guarda cada entrada por separado y se elige una al detener. **No volver a pasar de varios canales a mono con `AVAudioConverter`**: con más de 2 canales entrega silencio (probado con 6, como la MiniFuse 4).
 - `makeCaptureTapBlock(storage:)` cambió de firma y `stopRecording()` devuelve `CueVoiceTake?`.

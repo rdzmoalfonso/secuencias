@@ -45,7 +45,10 @@ final class UserFeedbackRound2Tests: XCTestCase {
         XCTAssertFalse(ids.contains("vamp"))
         XCTAssertFalse(ids.contains("otra-vez"))
         XCTAssertTrue(ids.contains("repetir") && ids.contains("sube"))
-        XCTAssertEqual(ids.count, 20)
+        XCTAssertEqual(ids.count, 30)
+        XCTAssertTrue(ids.isSuperset(of: [
+            "verso-1", "verso-2", "verso-3", "verso-4", "coro-1", "coro-2", "coro-3", "coro-4", "puente-1", "puente-2"
+        ]))
         XCTAssertNotNil(UniversalCuePreset.definition(forID: "vamp"), "Las canciones que ya la usan deben seguir sonando")
         XCTAssertNotNil(UniversalCuePreset.definition(forID: "otra-vez"))
     }

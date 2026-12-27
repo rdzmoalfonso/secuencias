@@ -92,6 +92,63 @@ struct CueInputPicker: View {
     }
 }
 
+/// Las mismas opciones en un menú compacto junto al botón del micrófono.
+struct CueInputMenu: View {
+    private let selection = CueInputSelection()
+    @State private var devices: [AudioInputDeviceInfo] = []
+    @State private var defaultUID: String?
+
+    var body: some View {
+        let current = CueInputSelection.resolve(uid: selection.deviceUID, defaultUID: defaultUID, in: devices)
+        Menu {
+            if devices.isEmpty {
+                Text("No hay ningún micrófono conectado")
+            }
+            Section("Micrófono") {
+                ForEach(devices) { device in
+                    Toggle(device.name, isOn: Binding(
+                        get: { current?.uid == device.uid },
+                        set: { _ in
+                            selection.deviceUID = device.uid
+                            selection.inputNumber = 0
+                        }
+                    ))
+                }
+            }
+            if let current, current.channelCount > 1 {
+                Section("Entrada de «\(current.name)»") {
+                    ForEach(0...current.channelCount, id: \.self) { number in
+                        Toggle(number == 0 ? "Automática (la que tenga más señal)" : "Entrada \(number)", isOn: Binding(
+                            get: { (selection.inputNumber <= current.channelCount ? selection.inputNumber : 0) == number },
+                            set: { _ in selection.inputNumber = number }
+                        ))
+                    }
+                }
+            }
+            Divider()
+            Button("Volver a buscar micrófonos") { reload() }
+        } label: {
+            Image(systemName: "chevron.down")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(LiveTheme.textSecondary)
+                .frame(width: 24, height: 32)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("Elegir micrófono y entrada")
+        .accessibilityLabel("Elegir micrófono y entrada")
+        .onAppear { reload() }
+    }
+
+    private func reload() {
+        devices = CueVoiceRecorder.availableInputDevices()
+        defaultUID = CueVoiceRecorder.defaultInputDeviceUID()
+    }
+}
+
 /// Medidor de la voz mientras se graba.
 struct CueInputLevelMeter: View {
     let recorder: CueVoiceRecorder
@@ -138,80 +195,109 @@ enum CueAudioFilePicker {
     }
 }
 
+enum CustomPhraseDialog { case rename, delete }
+
 /// Escuchar, grabar, cambiar nombre, importar, ubicar y borrar una indicación propia.
-struct CustomPhraseMenu: ViewModifier {
+struct CustomPhraseMenuItems: View {
     let store: AppSessionStore
     let phrase: CustomCuePhrase
     let isBusy: Bool
+    @Binding var dialog: CustomPhraseDialog?
     let onRecord: () -> Void
     var onImported: () -> Void = {}
-
-    @State private var isRenaming = false
-    @State private var newName = ""
-    @State private var isConfirmingDelete = false
 
     private var audioURL: URL? {
         guard phrase.isRecorded, let path = phrase.relativeAudioPath else { return nil }
         return store.workspace.cues.resolveRelativeURL(path)
     }
 
+    var body: some View {
+        Button("Escuchar") {
+            if let audioURL, let samples = try? CueAudioIO.readMonoFloat48k(from: audioURL) {
+                store.previewCueAudio(samples48kMono: samples)
+            }
+        }
+        .disabled(audioURL == nil || isBusy || store.isPlaybackActiveOrStarting)
+
+        Button(phrase.isRecorded ? "Volver a grabar" : "Grabar", action: onRecord)
+            .disabled(isBusy || store.isPlaybackActiveOrStarting)
+
+        Button("Importar audio…") {
+            guard let url = CueAudioFilePicker.choose() else { return }
+            Task {
+                await store.importCustomPhraseAudio(phraseID: phrase.id, from: url)
+                onImported()
+            }
+        }
+        .disabled(isBusy)
+
+        Divider()
+
+        Button("Cambiar nombre…") { dialog = .rename }
+            .disabled(isBusy)
+
+        Button("Mostrar en Finder") {
+            if let audioURL { NSWorkspace.shared.activateFileViewerSelecting([audioURL]) }
+        }
+        .disabled(audioURL == nil)
+
+        Divider()
+
+        Button("Borrar grabación…", role: .destructive) { dialog = .delete }
+            .disabled(isBusy)
+    }
+}
+
+/// Ventanas de «Cambiar nombre» y «Borrar» de una indicación propia.
+struct CustomPhraseDialogs: ViewModifier {
+    let store: AppSessionStore
+    let phrase: CustomCuePhrase?
+    @Binding var dialog: CustomPhraseDialog?
+    @State private var newName = ""
+
+    private func isShowing(_ kind: CustomPhraseDialog) -> Binding<Bool> {
+        Binding(get: { dialog == kind && phrase != nil }, set: { if !$0, dialog == kind { dialog = nil } })
+    }
+
     func body(content: Content) -> some View {
         content
-            .contextMenu {
-                Button("Escuchar") {
-                    if let audioURL, let samples = try? CueAudioIO.readMonoFloat48k(from: audioURL) {
-                        store.previewCueAudio(samples48kMono: samples)
-                    }
-                }
-                .disabled(audioURL == nil || isBusy || store.isPlaybackActiveOrStarting)
-
-                Button(phrase.isRecorded ? "Volver a grabar" : "Grabar", action: onRecord)
-                    .disabled(isBusy || store.isPlaybackActiveOrStarting)
-
-                Button("Importar audio…") {
-                    guard let url = CueAudioFilePicker.choose() else { return }
-                    Task {
-                        await store.importCustomPhraseAudio(phraseID: phrase.id, from: url)
-                        onImported()
-                    }
-                }
-                .disabled(isBusy)
-
-                Divider()
-
-                Button("Cambiar nombre…") {
-                    newName = phrase.name
-                    isRenaming = true
-                }
-                .disabled(isBusy)
-
-                Button("Mostrar en Finder") {
-                    if let audioURL { NSWorkspace.shared.activateFileViewerSelecting([audioURL]) }
-                }
-                .disabled(audioURL == nil)
-
-                Divider()
-
-                Button("Borrar…", role: .destructive) { isConfirmingDelete = true }
-                    .disabled(isBusy)
+            .onChange(of: dialog) { _, new in
+                if new == .rename { newName = phrase?.name ?? "" }
             }
-            .alert("Cambiar nombre", isPresented: $isRenaming) {
+            .alert("Cambiar nombre", isPresented: isShowing(.rename), presenting: phrase) { phrase in
                 TextField("Nombre", text: $newName)
                 Button("Cancelar", role: .cancel) {}
                 Button("Guardar") {
                     Task { await store.renameCustomPhrase(id: phrase.id, to: newName) }
                 }
-            } message: {
+            } message: { _ in
                 Text("El nombre cambia en todas las canciones que usan esta indicación. La grabación se conserva.")
             }
-            .alert("¿Borrar «\(phrase.name)»?", isPresented: $isConfirmingDelete) {
+            .alert("¿Borrar «\(phrase?.name ?? "")»?", isPresented: isShowing(.delete), presenting: phrase) { phrase in
                 Button("Cancelar", role: .cancel) {}
                 Button("Borrar", role: .destructive) {
                     Task { await store.deleteCustomPhrase(id: phrase.id) }
                 }
-            } message: {
-                Text(Self.deleteMessage(songTitles: store.songTitlesUsingCustomPhrase(phrase.id)))
+            } message: { phrase in
+                Text(CustomPhraseMenu.deleteMessage(songTitles: store.songTitlesUsingCustomPhrase(phrase.id)))
             }
+    }
+}
+
+/// Menú de clic derecho completo para una fila de la lista «Voces».
+struct CustomPhraseMenu: ViewModifier {
+    let store: AppSessionStore
+    let phrase: CustomCuePhrase
+    let isBusy: Bool
+    let onRecord: () -> Void
+    @State private var dialog: CustomPhraseDialog?
+
+    func body(content: Content) -> some View {
+        content
+            .contextMenu {
+                CustomPhraseMenuItems(store: store, phrase: phrase, isBusy: isBusy, dialog: $dialog, onRecord: onRecord)
+            }
+            .modifier(CustomPhraseDialogs(store: store, phrase: phrase, dialog: $dialog))
     }
 
     static func deleteMessage(songTitles: [String]) -> String {
