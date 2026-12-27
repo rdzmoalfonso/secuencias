@@ -1,12 +1,12 @@
 # Pendientes
 
-Actualizado el 27 de diciembre de 2026. Versión más reciente: `App/dist/Consola ajustes 12`. Respaldo: `App/dist/Consola ajustes 7`.
+Actualizado el 27 de diciembre de 2026. Versión más reciente: `App/dist/Consola ajustes 13`. Respaldo: `App/dist/Consola ajustes 7`.
 
 Al terminar algo, márcalo con `[x]` y anota la fecha. Lo ya hecho se detalla en `CAMBIOS.md`.
 
 **Fechas:** 28, prueba con el equipo real (propuesta, sin confirmar) · 29, se congelan las funciones · 30, ensayo y decisión · 31, culto.
 
-## 1. Probar a mano en Consola ajustes 12
+## 1. Probar a mano en Consola ajustes 13
 
 Hasta ahora todo se probó con audio simulado.
 
@@ -43,7 +43,7 @@ MacBook Air M1, Behringer UMC1820 y Soundcraft Ui24R.
 
 ## 4. Antes del 31
 
-- [ ] Elegir la versión del culto: ajustes 12 si pasa las pruebas, o ajustes 7. Lo que no esté probado el 29 no entra.
+- [ ] Elegir la versión del culto: ajustes 13 si pasa las pruebas, o ajustes 7. Lo que no esté probado el 29 no entra.
 - [ ] Copiar `~/Library/Application Support/Secuencias` a otro disco. GitHub no respalda canciones, setlists ni grabaciones propias.
 - [ ] Usar canciones en WAV si es posible: algunos MP3 pueden entrar unos milisegundos tarde.
 - [ ] Tener listo Playback como respaldo.

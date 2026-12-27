@@ -469,7 +469,6 @@ struct TrackChannelStripView: View {
     let hasDiskError: Bool
     let stripWidth: CGFloat
 
-    @State private var isHovered = false
     @State private var isDraggingFader = false
     @State private var isDraggingGain = false
     @State private var showLiveModeCategoryPopover = false
@@ -490,10 +489,6 @@ struct TrackChannelStripView: View {
         anySolo && !track.isSolo
     }
 
-    private var showSelectionCheckbox: Bool {
-        !store.isLiveModeActive && (isHovered || isSelected || !store.selectedTrackIDs.isEmpty)
-    }
-
     private var volumeDBLabel: some View {
         Text(TimeFormatting.decibels(forLinearGain: track.volume))
             .font(isDraggingFader ? LiveTypography.channelDBActive : LiveTypography.channelDB)
@@ -511,29 +506,13 @@ struct TrackChannelStripView: View {
         // el bloque central (fader, escala y medidor), M/S y pie conservan siempre la misma posición
         // en el VStack para que SwiftUI nunca reinicie el medidor ni el estado del fader al cambiar de modo.
         VStack(spacing: metrics.stripSpacing) {
-            // Bloque 1: En vivo -> valor de volumen en dB; Edición -> perilla de ganancia + casilla de selección.
+            // Bloque 1: En vivo -> valor de volumen en dB; Edición -> perilla de ganancia.
             if store.isLiveModeActive {
                 volumeDBLabel
             } else {
                 gainKnobControl
                     .frame(maxWidth: .infinity)
                     .frame(height: metrics.stripHeaderHeight, alignment: .center)
-                    .overlay(alignment: .topLeading) {
-                        Button {
-                            store.toggleTrackSelection(track.id)
-                        } label: {
-                            Image(systemName: isSelected ? "checkmark.square.fill" : "square")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(isSelected ? LiveTheme.accentGreen : LiveTheme.textMuted)
-                                .frame(width: 16, height: 16)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .opacity(showSelectionCheckbox ? 1 : 0)
-                        .allowsHitTesting(showSelectionCheckbox)
-                        .help("Seleccionar pista para asignar salida a varias a la vez")
-                        .accessibilityLabel(isSelected ? "Quitar \(track.name) de la selección" : "Seleccionar \(track.name)")
-                    }
             }
 
             // Bloque 2 (identidad fija): Fader vertical (-∞ a +6 dB) + Escala + Medidor real centrado en el canal.
@@ -627,12 +606,9 @@ struct TrackChannelStripView: View {
                 ? LiveTheme.accentDanger.opacity(0.12)
                 : (isSelected ? LiveTheme.accentGreen.opacity(0.10) : Color.clear)
         )
-        .onHover { hovering in
-            isHovered = hovering
-        }
         .contextMenu {
             if !store.isLiveModeActive {
-                Button(isSelected ? "Quitar de la selección" : "Seleccionar pista") {
+                Button(isSelected ? "Quitar de la selección" : "Seleccionar para cambiar varias salidas") {
                     store.toggleTrackSelection(track.id)
                 }
 

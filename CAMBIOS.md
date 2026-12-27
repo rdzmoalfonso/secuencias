@@ -27,6 +27,10 @@ Pedido por el usuario el 27 de diciembre. Especificación, imagen y encargos por
 - Dos pruebas anteriores se actualizaron por el cambio pedido: tope de 96 pt por canal y recorrido del fader en Edición con 2 avisos (ahora mínimo 90 pt; en En vivo, 180 pt).
 - Sin comprobar: el arrastre del separador con ratón real y el audio en una interfaz física.
 
+### Canales sin casilla
+
+- Se quitó la casilla de la esquina de cada canal, a petición del usuario. Elegir varias pistas para darles la misma salida sigue en el clic derecho del canal.
+
 ### Biblioteca dentro de la ventana
 
 - `LibraryPanelOverlay` sustituye al `.popover`, que salía por el borde derecho cuando la ventana no estaba maximizada. No volver al popover.
