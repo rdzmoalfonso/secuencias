@@ -28,6 +28,11 @@ public struct SongWaveformData: Codable, Equatable, Sendable {
 
 /// Generador y caché en disco de formas de onda compuestas con lectura en streaming de bajo consumo de RAM.
 public final class WaveformGenerator: Sendable {
+    /// Resolución objetivo de la forma de onda de detalle (~20 ms por barra) al hacer zoom en modo edición.
+    public static let detailBinDurationSeconds: TimeInterval = 0.020
+    /// Tope superior de barras para la forma de onda de detalle.
+    public static let maxDetailBinCount: Int = 60_000
+
     private let cacheDirectoryURL: URL
     private let defaultBinCount: Int
     private let chunkFrameCapacity: Int
@@ -42,8 +47,38 @@ public final class WaveformGenerator: Sendable {
         self.chunkFrameCapacity = max(1_024, chunkFrameCapacity)
     }
 
+    /// Caché estándar de 420 barras (formato y nombre compatibles con versiones anteriores).
     public func cacheFileURL(for songID: UUID) -> URL {
         cacheDirectoryURL.appendingPathComponent("\(songID.uuidString).json")
+    }
+
+    /// Caché separada de picos de detalle (~20 ms por barra, usada solo con zoom).
+    public func detailCacheFileURL(for songID: UUID) -> URL {
+        cacheDirectoryURL.appendingPathComponent("\(songID.uuidString).detail.json")
+    }
+
+    /// Cantidad de barras de detalle (~20 ms por barra, acotada entre el resumen estándar y 60 000 barras).
+    public func detailBinCount(for song: Song) -> Int {
+        Self.detailBinCount(
+            durationFrames: song.durationFrames,
+            sampleRate: song.sampleRate,
+            minimumBins: defaultBinCount
+        )
+    }
+
+    /// Calcula la cantidad de barras de detalle (~20 ms por barra, máximo 60 000 barras).
+    public static func detailBinCount(
+        durationFrames: Int64,
+        sampleRate: Double,
+        minimumBins: Int = 420
+    ) -> Int {
+        let safeMin = max(1, min(maxDetailBinCount, minimumBins))
+        guard durationFrames > 0, sampleRate.isFinite, sampleRate > 0 else {
+            return safeMin
+        }
+        let durationSeconds = Double(durationFrames) / sampleRate
+        let target = Int((durationSeconds / detailBinDurationSeconds).rounded(.up))
+        return max(safeMin, min(maxDetailBinCount, target))
     }
 
     /// Carga la forma de onda desde caché si coincide con la canción, o la calcula en streaming fuera del hilo principal.
@@ -80,9 +115,76 @@ public final class WaveformGenerator: Sendable {
         }.value
     }
 
-    /// Elimina la caché de forma de onda de una canción borrada.
+    /// Carga o genera picos de detalle (~20 ms por barra, hasta 60 000 barras) en caché separada (`<id>.detail.json`).
+    /// Reutiliza `computeStreaming`, comprueba cancelación en cada bloque y nunca guarda resultados parciales.
+    public func loadOrGenerateDetail(
+        for song: Song,
+        library: LibraryStore,
+        shouldCancel: (@Sendable () -> Bool)? = nil
+    ) async -> SongWaveformData? {
+        let targetBins = detailBinCount(for: song)
+        let cacheURL = detailCacheFileURL(for: song.id)
+        let cacheDir = cacheDirectoryURL
+        let chunkCapacity = chunkFrameCapacity
+
+        let worker = Task.detached(priority: .utility) { () -> SongWaveformData? in
+            let isCancelled: () -> Bool = {
+                Task.isCancelled || (shouldCancel?() ?? false)
+            }
+            guard !isCancelled() else { return nil }
+
+            if let data = try? Data(contentsOf: cacheURL),
+               let cached = try? JSONDecoder().decode(SongWaveformData.self, from: data),
+               cached.songID == song.id,
+               cached.durationFrames == song.durationFrames,
+               cached.binCount == targetBins {
+                return isCancelled() ? nil : cached
+            }
+
+            guard !isCancelled() else { return nil }
+
+            guard let computed = Self.computeStreamingCancellable(
+                song: song,
+                audioURLResolver: { library.audioURL(for: $0) },
+                binCount: targetBins,
+                chunkFrameCapacity: chunkCapacity,
+                shouldCancel: isCancelled
+            ) else {
+                return nil
+            }
+
+            guard !isCancelled() else { return nil }
+
+            try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+            if let encoded = try? JSONEncoder().encode(computed) {
+                guard !isCancelled() else { return nil }
+                let tempURL = cacheDir.appendingPathComponent(".\(song.id.uuidString).detail.\(UUID().uuidString).tmp")
+                if (try? encoded.write(to: tempURL)) != nil {
+                    if isCancelled() {
+                        try? FileManager.default.removeItem(at: tempURL)
+                        return nil
+                    }
+                    _ = try? FileManager.default.replaceItemAt(cacheURL, withItemAt: tempURL)
+                    if FileManager.default.fileExists(atPath: tempURL.path) {
+                        try? FileManager.default.removeItem(at: tempURL)
+                    }
+                }
+            }
+
+            return isCancelled() ? nil : computed
+        }
+
+        return await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
+    }
+
+    /// Elimina la caché de forma de onda (resumen de 420 barras y caché separada de detalle) de una canción borrada.
     public func removeCache(for songID: UUID) {
         try? FileManager.default.removeItem(at: cacheFileURL(for: songID))
+        try? FileManager.default.removeItem(at: detailCacheFileURL(for: songID))
     }
 
     /// Calcula picos por bloques sin cargar ninguna pista completa en memoria.
@@ -92,6 +194,34 @@ public final class WaveformGenerator: Sendable {
         binCount: Int = 420,
         chunkFrameCapacity: Int = 16_384
     ) -> SongWaveformData {
+        let bins = max(1, binCount)
+        return computeStreamingCancellable(
+            song: song,
+            audioURLResolver: audioURLResolver,
+            binCount: bins,
+            chunkFrameCapacity: chunkFrameCapacity,
+            shouldCancel: { false }
+        ) ?? SongWaveformData(
+            songID: song.id,
+            durationFrames: song.durationFrames,
+            musicalPeaks: Array(repeating: 0, count: bins),
+            cuePeaks: Array(repeating: 0, count: bins)
+        )
+    }
+
+    /// Calcula picos por bloques comprobando `shouldCancel` (y `Task.isCancelled`) en cada pista y bloque.
+    /// Si se cancela, devuelve `nil` de inmediato sin devolver datos parciales.
+    public static func computeStreamingCancellable(
+        song: Song,
+        audioURLResolver: (Track) -> URL,
+        binCount: Int = 420,
+        chunkFrameCapacity: Int = 16_384,
+        shouldCancel: () -> Bool
+    ) -> SongWaveformData? {
+        if shouldCancel() || Task.isCancelled {
+            return nil
+        }
+
         let bins = max(1, binCount)
         guard song.durationFrames > 0, !song.tracks.isEmpty else {
             return SongWaveformData(
@@ -105,8 +235,14 @@ public final class WaveformGenerator: Sendable {
         var musicalBins = Array(repeating: Float(0), count: bins)
         var cueBins = Array(repeating: Float(0), count: bins)
         let totalFrames = Double(song.durationFrames)
+        let framesPerBin = totalFrames / Double(bins)
+        let sampleStride = framesPerBin >= 16.0 ? 4 : 1
 
         for track in song.tracks {
+            if shouldCancel() || Task.isCancelled {
+                return nil
+            }
+
             let isCue = track.category.isCueSignal || track.busID == .click || track.busID == .guide
             let fileURL = audioURLResolver(track)
             guard let wavInfo = Self.parseFloat32WAVHeader(at: fileURL) else {
@@ -130,12 +266,20 @@ public final class WaveformGenerator: Sendable {
             var frameCursor: Int64 = 0
 
             while frameCursor < trackTotalFrames {
+                if shouldCancel() || Task.isCancelled {
+                    return nil
+                }
+
                 let remaining = Int(trackTotalFrames - frameCursor)
                 let framesToRead = min(chunkFrameCapacity, remaining)
                 let byteCount = framesToRead * bytesPerFrame
 
                 guard let chunkData = try? handle.read(upToCount: byteCount), !chunkData.isEmpty else {
                     break
+                }
+
+                if shouldCancel() || Task.isCancelled {
+                    return nil
                 }
 
                 let actualFrames = chunkData.count / bytesPerFrame
@@ -172,12 +316,16 @@ public final class WaveformGenerator: Sendable {
                         }
 
                         // Avanzar de 4 en 4 muestras (~0.08 ms a 48 kHz): ultra rápido y visualmente idéntico.
-                        localFrame += 4
+                        localFrame += sampleStride
                     }
                 }
 
                 frameCursor += Int64(actualFrames)
             }
+        }
+
+        if shouldCancel() || Task.isCancelled {
+            return nil
         }
 
         // Normalización suave para que canciones más tranquilas sigan siendo legibles.

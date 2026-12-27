@@ -113,6 +113,14 @@ public enum UniversalCuePreset {
         Definition(id: "todos", displayName: "Todos", fileName: "todos.wav", kind: .indicacion)
     ]
 
+    /// Indicaciones retiradas de la lista por repetidas. Conservan su audio para las canciones que ya las usan.
+    public static let retiredCueIDs: Set<String> = ["vamp", "otra-vez"]
+
+    /// Indicaciones que se ofrecen al usuario.
+    public static var selectableCues: [Definition] {
+        baseCues.filter { !retiredCueIDs.contains($0.id) }
+    }
+
     public static let numbers: [Definition] = [
         Definition(id: "numero-1", displayName: "Uno", fileName: "numero-1.wav", kind: .numero),
         Definition(id: "numero-2", displayName: "Dos", fileName: "numero-2.wav", kind: .numero),
@@ -655,5 +663,45 @@ public enum CueTrackSupport {
         var copy = song
         copy.tracks.append(makeTrack(for: song, mixState: mixState, relativeAudioPath: relativeAudioPath))
         return copy
+    }
+
+    /// Orden de presentación unificado para la consola de la Mac y del control remoto:
+    /// (1) todas las pistas importadas de categoría `.guide`,
+    /// (2) el canal generado «Indicaciones» identificado por `isCueTrack(_:songID:)`,
+    /// (3) todas las pistas de categoría `.click`,
+    /// (4) todas las demás pistas en su orden original.
+    /// Dentro de cada grupo se conserva el orden original y si algún grupo está vacío se omite sin dejar huecos.
+    public static func orderedForConsolePresentation(
+        _ tracks: [Track],
+        songID: UUID
+    ) -> [Track] {
+        var importedGuides: [Track] = []
+        var cueTracks: [Track] = []
+        var clicks: [Track] = []
+        var others: [Track] = []
+
+        importedGuides.reserveCapacity(tracks.count)
+        clicks.reserveCapacity(tracks.count)
+        others.reserveCapacity(tracks.count)
+
+        for track in tracks {
+            if isCueTrack(track, songID: songID) {
+                cueTracks.append(track)
+            } else if track.category == .guide {
+                importedGuides.append(track)
+            } else if track.category == .click {
+                clicks.append(track)
+            } else {
+                others.append(track)
+            }
+        }
+
+        var result: [Track] = []
+        result.reserveCapacity(tracks.count)
+        result.append(contentsOf: importedGuides)
+        result.append(contentsOf: cueTracks)
+        result.append(contentsOf: clicks)
+        result.append(contentsOf: others)
+        return result
     }
 }

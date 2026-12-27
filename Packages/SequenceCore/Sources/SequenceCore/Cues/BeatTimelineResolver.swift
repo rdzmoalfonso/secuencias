@@ -71,6 +71,15 @@ public struct BeatTimelineResolver: Sendable {
     public func snapIfEnabled(_ frame: Int64) -> Int64 {
         let clamped = max(0, min(durationFrames, frame))
         guard beatGrid.snapToBeatEnabled else { return clamped }
+        let beats = effectiveBeatFrames
+        // Fuera del tramo con click no hay pulso real: respetar el punto elegido en vez de regresarlo al último golpe.
+        if beats.count >= 2 {
+            let firstHalf = (beats[1] - beats[0]) / 2
+            let lastHalf = (beats[beats.count - 1] - beats[beats.count - 2]) / 2
+            if clamped < beats[0] - firstHalf || clamped > beats[beats.count - 1] + lastHalf {
+                return clamped
+            }
+        }
         return nearestBeatFrame(to: clamped) ?? clamped
     }
 

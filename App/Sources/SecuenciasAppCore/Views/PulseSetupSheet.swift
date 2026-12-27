@@ -271,6 +271,7 @@ public struct PulseSetupSheet: View {
                         .fill(isSelected ? LiveTheme.accentCue : LiveTheme.elevatedSurface)
                 )
                 .foregroundStyle(isSelected ? .black : LiveTheme.textPrimary)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }

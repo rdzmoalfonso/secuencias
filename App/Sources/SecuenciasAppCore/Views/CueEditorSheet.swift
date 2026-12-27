@@ -17,6 +17,13 @@ public struct CueEditorSheet: View {
     @State private var customLeadInSeconds: Double = 1.0
     @State private var countIn: CueCountIn
 
+    // Grabación aquí mismo: queda en borrador y se guarda al agregar la indicación.
+    @State private var isRecording = false
+    @State private var isPlayingPreview = false
+    @State private var isSaving = false
+    @State private var draftSamples: [Float] = []
+    @State private var recordingMessage: String?
+
     private enum PhraseTab: String, CaseIterable {
         case universal = "Lista base"
         case custom = "Propias"
@@ -39,7 +46,8 @@ public struct CueEditorSheet: View {
         self.existingCue = existingCue
         self.initialFrame = initialFrame
 
-        let frame = existingCue?.targetFrame ?? initialFrame
+        // Se muestra desde el principio el punto real donde quedará; los ajustes finos ya no se vuelven a mover al guardar.
+        let frame = existingCue?.targetFrame ?? store.snappedCueFrame(initialFrame)
         _targetFrame = State(initialValue: frame)
 
         if let cue = existingCue {
@@ -85,6 +93,18 @@ public struct CueEditorSheet: View {
             _leadInMode = State(initialValue: .oneBar)
             _countIn = State(initialValue: .oneBar)
         }
+    }
+
+    /// Lista base sin las retiradas, salvo que la indicación que se edita ya use una de ellas.
+    private var visibleUniversalCues: [UniversalCuePreset.Definition] {
+        guard case .universal(let id)? = existingCue?.phrase, UniversalCuePreset.retiredCueIDs.contains(id) else {
+            return UniversalCuePreset.selectableCues
+        }
+        return UniversalCuePreset.baseCues.filter { !UniversalCuePreset.retiredCueIDs.contains($0.id) || $0.id == id }
+    }
+
+    private var pendingPhraseName: String {
+        newCustomPhraseName.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private var resolvedPhrase: CuePhraseSource {
@@ -146,6 +166,8 @@ public struct CueEditorSheet: View {
         )
         return plan.warnings.filter { warning in
             switch warning {
+            case .missingCustomRecording where !draftSamples.isEmpty:
+                return false
             case .overlapsWithNext(let a, _, let b, _, _, _):
                 return a == candidate.id || b == candidate.id
             default:
@@ -179,7 +201,7 @@ public struct CueEditorSheet: View {
 
             if phraseMode == .universal {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4), spacing: 6) {
-                    ForEach(UniversalCuePreset.baseCues) { preset in
+                    ForEach(visibleUniversalCues) { preset in
                         let isSelected = (selectedUniversalID == preset.id)
                         Button {
                             selectedUniversalID = preset.id
@@ -195,6 +217,7 @@ public struct CueEditorSheet: View {
                                         .fill(isSelected ? LiveTheme.accentCue : LiveTheme.elevatedSurface)
                                 )
                                 .foregroundStyle(isSelected ? .black : LiveTheme.textPrimary)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                     }
@@ -204,20 +227,14 @@ public struct CueEditorSheet: View {
                     HStack(spacing: 8) {
                         TextField("Nuevo texto propio (reutilizable en otras canciones)…", text: $newCustomPhraseName)
                             .textFieldStyle(.roundedBorder)
-                        Button("Crear") {
-                            let trimmed = newCustomPhraseName.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard !trimmed.isEmpty else { return }
-                            if let created = store.createCustomCuePhrase(name: trimmed) {
-                                selectedCustomID = created.id
-                                newCustomPhraseName = ""
-                            }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(newCustomPhraseName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .onSubmit { createPendingPhrase() }
+                        Button("Crear") { createPendingPhrase() }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(pendingPhraseName.isEmpty || isRecording)
                     }
 
                     if store.voiceLibrary.customPhrases.isEmpty {
-                        Text("Crea un texto propio arriba. Podrás grabarlo o importarlo en «Voces»; mientras tanto quedará como «Falta grabar».")
+                        Text("Escribe un texto arriba y pulsa «Grabar»: tu voz se guardará y sonará en este punto de la canción.")
                             .font(.system(size: 11.5))
                             .foregroundStyle(LiveTheme.textMuted)
                     } else {
@@ -226,7 +243,7 @@ public struct CueEditorSheet: View {
                                 ForEach(store.voiceLibrary.customPhrases) { phrase in
                                     let isSelected = (selectedCustomID == phrase.id)
                                     Button {
-                                        selectedCustomID = phrase.id
+                                        selectCustomPhrase(phrase.id)
                                     } label: {
                                         HStack {
                                             Text(phrase.name)
@@ -247,13 +264,17 @@ public struct CueEditorSheet: View {
                                             RoundedRectangle(cornerRadius: 6, style: .continuous)
                                                 .fill(isSelected ? LiveTheme.accentCue : LiveTheme.elevatedSurface)
                                         )
+                                        .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
+                                    .disabled(isRecording)
                                 }
                             }
                         }
                         .frame(maxHeight: 130)
                     }
+
+                    recordingRow
                 }
             } else {
                 Text("Se anunciará únicamente el conteo de tiempos antes del punto musical según el compás de la canción.")
@@ -392,35 +413,184 @@ public struct CueEditorSheet: View {
                 .keyboardShortcut(.cancelAction)
 
                 Button(existingCue == nil ? "Agregar indicación" : "Guardar cambios") {
-                    Task {
-                        if let existingCue {
-                            var updated = existingCue
-                            updated.targetFrame = targetFrame
-                            updated.phrase = resolvedPhrase
-                            updated.leadIn = resolvedLeadIn
-                            updated.countIn = effectiveCountIn
-                            await store.updateCue(updated)
-                        } else {
-                            _ = await store.addCue(
-                                atFrame: targetFrame,
-                                phrase: resolvedPhrase,
-                                leadIn: resolvedLeadIn,
-                                countIn: effectiveCountIn
-                            )
-                        }
-                        dismiss()
-                    }
+                    Task { await commit() }
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(LiveTheme.accentPlay)
                 .keyboardShortcut(.defaultAction)
-                .disabled(phraseMode == .custom && selectedCustomID == nil)
+                .disabled(isRecording || isSaving || (phraseMode == .custom && (selectedCustomID == nil || !pendingPhraseName.isEmpty)))
             }
         }
         .padding(20)
         .frame(width: 600)
         .background(LiveTheme.canvasBackground)
         .preferredColorScheme(.dark)
+        .onDisappear { stopRecorder() }
+        .onChange(of: phraseMode) { _, _ in discardDraft() }
+    }
+
+    // MARK: - Grabar la voz propia sin salir de esta hoja
+
+    private var recordingRow: some View {
+        let isBlocked = store.isPlaybackActiveOrStarting
+        let selectedIsRecorded = selectedCustomID.flatMap { store.voiceLibrary.customPhrase(id: $0) }?.isRecorded ?? false
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Button {
+                    if isRecording {
+                        finishRecording()
+                    } else {
+                        Task { await beginRecording() }
+                    }
+                } label: {
+                    Label(
+                        isRecording ? "Detener" : (draftSamples.isEmpty && !selectedIsRecorded ? "Grabar" : "Volver a grabar"),
+                        systemImage: isRecording ? "stop.circle.fill" : "mic.fill"
+                    )
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(isRecording ? LiveTheme.accentDanger : LiveTheme.accentWarning)
+                .disabled(isBlocked || isSaving || (selectedCustomID == nil && pendingPhraseName.isEmpty))
+
+                Button {
+                    togglePreview()
+                } label: {
+                    Label(isPlayingPreview ? "Detener" : "Escuchar", systemImage: isPlayingPreview ? "stop.fill" : "play.fill")
+                }
+                .buttonStyle(.bordered)
+                .disabled(isBlocked || isRecording || (draftSamples.isEmpty && !selectedIsRecorded))
+                Spacer()
+            }
+            if let message = isBlocked ? "Detén la canción para grabar o escuchar tu voz." : recordingMessage {
+                Text(message)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(isBlocked ? LiveTheme.accentWarning : LiveTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func createPendingPhrase() {
+        guard !pendingPhraseName.isEmpty, !isRecording,
+              let created = store.createCustomCuePhrase(name: pendingPhraseName) else { return }
+        newCustomPhraseName = ""
+        selectCustomPhrase(created.id)
+    }
+
+    private func selectCustomPhrase(_ id: UUID) {
+        guard id != selectedCustomID else { return }
+        discardDraft()
+        selectedCustomID = id
+    }
+
+    private func beginRecording() async {
+        createPendingPhrase()
+        guard selectedCustomID != nil, !store.isPlaybackActiveOrStarting else { return }
+        stopRecorder()
+        guard await CueVoiceRecorder.requestMicrophonePermissionIfNeeded() else {
+            recordingMessage = "La Mac no permite usar el micrófono. Actívalo para Secuencias en Ajustes del Sistema → Privacidad y seguridad → Micrófono."
+            return
+        }
+        do {
+            try store.cueVoiceRecorder.startRecording(inputDeviceUID: nil)
+            draftSamples = []
+            isRecording = true
+            recordingMessage = "Grabando… pulsa «Detener» al terminar."
+        } catch {
+            recordingMessage = "No se pudo grabar: \(error.localizedDescription)"
+        }
+    }
+
+    private func finishRecording() {
+        let recorded = store.cueVoiceRecorder.stopRecording()
+        isRecording = false
+        guard let usable = Self.usableRecording(from: recorded) else {
+            draftSamples = []
+            recordingMessage = "No se escuchó ninguna voz. Revisa el micrófono de la Mac y vuelve a grabar."
+            return
+        }
+        draftSamples = usable
+        recordingMessage = String(
+            format: "Voz lista (%.1f s). Se guardará al pulsar «%@».",
+            Double(usable.count) / LibraryAudioFormat.sampleRate,
+            existingCue == nil ? "Agregar indicación" : "Guardar cambios"
+        )
+    }
+
+    /// Recorta el silencio; `nil` si la toma está vacía o en silencio.
+    static func usableRecording(from samples: [Float]) -> [Float]? {
+        guard (samples.lazy.map { abs($0) }.max() ?? 0) > 0.003 else { return nil }
+        let trimmed = CueAudioIO.trimSilence(samples: samples).samples
+        return Double(trimmed.count) >= 0.05 * LibraryAudioFormat.sampleRate ? trimmed : nil
+    }
+
+    private func togglePreview() {
+        if isPlayingPreview {
+            store.cueVoiceRecorder.stopPreview()
+            isPlayingPreview = false
+            return
+        }
+        var samples = draftSamples
+        if samples.isEmpty,
+           let relative = selectedCustomID.flatMap({ store.voiceLibrary.customPhrase(id: $0) })?.relativeAudioPath {
+            samples = (try? CueAudioIO.readMonoFloat48k(from: store.workspace.cues.resolveRelativeURL(relative))) ?? []
+        }
+        guard !samples.isEmpty else { return }
+        isPlayingPreview = true
+        store.previewCueAudio(samples48kMono: samples) { isPlayingPreview = false }
+    }
+
+    private func stopRecorder() {
+        if isRecording {
+            _ = store.cueVoiceRecorder.stopRecording()
+            isRecording = false
+        }
+        store.cueVoiceRecorder.stopPreview()
+        isPlayingPreview = false
+    }
+
+    private func discardDraft() {
+        stopRecorder()
+        draftSamples = []
+        recordingMessage = nil
+    }
+
+    private func commit() async {
+        guard !isSaving else { return }
+        isSaving = true
+        defer { isSaving = false }
+        stopRecorder()
+
+        if phraseMode == .custom, let phraseID = selectedCustomID, !draftSamples.isEmpty {
+            let saved = await store.saveCustomPhraseRecording(
+                phraseID: phraseID,
+                samples48kMono: draftSamples,
+                golpeMs: CueAudioIO.detectGolpeMs(samples: draftSamples)
+            )
+            guard saved else {
+                recordingMessage = "No se pudo guardar tu voz. La grabación sigue aquí; vuelve a intentarlo."
+                return
+            }
+            draftSamples = []
+        }
+
+        if let existingCue {
+            var updated = existingCue
+            updated.targetFrame = targetFrame
+            updated.phrase = resolvedPhrase
+            updated.leadIn = resolvedLeadIn
+            updated.countIn = effectiveCountIn
+            await store.updateCue(updated)
+        } else {
+            _ = await store.addCue(
+                atFrame: targetFrame,
+                phrase: resolvedPhrase,
+                leadIn: resolvedLeadIn,
+                countIn: effectiveCountIn,
+                snapToBeat: false
+            )
+        }
+        dismiss()
     }
 
     private func nudgeTarget(beats: Double, song: Song) {

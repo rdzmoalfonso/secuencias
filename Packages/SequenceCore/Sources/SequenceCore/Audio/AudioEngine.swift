@@ -35,6 +35,9 @@ public final class AudioEngine: @unchecked Sendable {
     private var deviceConnectionState: DeviceConnectionState = .unselected
     private var lastAlertMessageES: String?
     private var liveModeActive = false
+    /// Mute del maestro: solo vive en esta sesión; el nivel del fader se conserva aparte.
+    private var masterMuted = false
+    private var requestedMasterGain: Float = MixerGainBounds.unity
 
     // Estado en memoria cuando AudioEngine se usa sin `routingStore` (p. ej. pruebas unitarias directas).
     private var inMemoryMasterVolumeByDeviceUID: [String: Float] = [:]
@@ -157,7 +160,8 @@ public final class AudioEngine: @unchecked Sendable {
 
             let masterVol = MixerGainBounds.clamp(baseReport.deviceConfiguration.masterVolume)
             inMemoryMasterVolumeByDeviceUID[selected.uid] = masterVol
-            seq_engine_set_master_gain(enginePtr, masterVol)
+            requestedMasterGain = masterVol
+            seq_engine_set_master_gain(enginePtr, masterMuted ? 0 : masterVol)
 
             // Si cambió de dispositivo, re-resolver rutas para la nueva interfaz.
             // Si es el mismo dispositivo (p. ej. reducción de canales), conservar rutas cargadas para no reenviar a otra salida (A8).
@@ -482,7 +486,19 @@ public final class AudioEngine: @unchecked Sendable {
             if let config = currentDeviceConfig {
                 return config.masterVolume
             }
-            return seq_engine_get_master_gain(enginePtr)
+            return requestedMasterGain
+        }
+    }
+
+    public func isMasterMuted() -> Bool {
+        lock.withLock { masterMuted }
+    }
+
+    /// Silencia o restaura todas las salidas con la rampa suave del maestro, sin cambiar ni guardar el nivel del fader.
+    public func setMasterMuted(_ muted: Bool) {
+        lock.withLock {
+            masterMuted = muted
+            seq_engine_set_master_gain(enginePtr, muted ? 0 : requestedMasterGain)
         }
     }
 
@@ -490,7 +506,8 @@ public final class AudioEngine: @unchecked Sendable {
     public func setMasterVolume(_ volume: Float, persist: Bool = true) throws {
         let clamped = MixerGainBounds.clamp(volume)
         let deviceSnapshot: AudioOutputDeviceInfo? = lock.withLock {
-            seq_engine_set_master_gain(enginePtr, clamped)
+            requestedMasterGain = clamped
+            seq_engine_set_master_gain(enginePtr, masterMuted ? 0 : clamped)
             if let device = activeDevice {
                 inMemoryMasterVolumeByDeviceUID[device.uid] = clamped
                 if var config = currentDeviceConfig {

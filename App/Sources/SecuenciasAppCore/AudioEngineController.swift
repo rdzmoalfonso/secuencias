@@ -112,6 +112,10 @@ public final class AudioEngineController: @unchecked Sendable {
         try await runThrowing { try $0.setMasterVolume(volume, persist: persist) }
     }
 
+    public func setMasterMuted(_ muted: Bool) async {
+        await run { $0.setMasterMuted(muted) }
+    }
+
     public func setMasterVolumeLive(_ volume: Float) async {
         await run { engine in
             try? engine.setMasterVolume(volume, persist: false)

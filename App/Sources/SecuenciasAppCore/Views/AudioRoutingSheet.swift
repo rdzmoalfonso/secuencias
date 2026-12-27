@@ -484,6 +484,7 @@ public struct AudioRoutingSheet: View {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .strokeBorder(isSelected ? LiveTheme.accentPlay : LiveTheme.borderSubtle, lineWidth: 1)
             )
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }

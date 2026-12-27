@@ -13,7 +13,7 @@ public struct VoiceManagerSheet: View {
 
     private enum Tab: String, CaseIterable {
         case custom = "Personalizadas"
-        case universals = "Universales y números (30)"
+        case universals = "Universales y números"
     }
 
     private enum RecordingTarget: Equatable {
@@ -50,7 +50,7 @@ public struct VoiceManagerSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Voces de indicaciones")
                         .font(.title3.bold())
-                    Text("Graba o importa voces propias y reemplaza o restaura cualquiera de las 30 universales (incluidos los números).")
+                    Text("Graba o importa voces propias y reemplaza o restaura cualquiera de las universales (incluidos los números).")
                         .font(.system(size: 11.5))
                         .foregroundStyle(LiveTheme.textSecondary)
                 }
@@ -297,7 +297,7 @@ public struct VoiceManagerSheet: View {
     private var universalVoicesList: some View {
         ScrollView {
             VStack(spacing: 5) {
-                ForEach(UniversalCuePreset.all) { preset in
+                ForEach(UniversalCuePreset.selectableCues + UniversalCuePreset.numbers) { preset in
                     let override = store.voiceLibrary.universalOverrides[preset.id]
                     let entry = store.universalCuePack?.catalog.entry(forID: preset.id)
                     let golpeMs = override?.golpeMs ?? entry?.golpeMs ?? 0

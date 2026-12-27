@@ -2,7 +2,7 @@ import AppKit
 import SequenceCore
 import SwiftUI
 
-/// Panel izquierdo de biblioteca local e importación de carpetas de canciones (R1 / A6).
+/// Panel izquierdo plano de biblioteca local e importación de carpetas de canciones (R1 / A6).
 public struct LibrarySidebarView: View {
     @Bindable var store: AppSessionStore
     @State private var searchText = ""
@@ -12,46 +12,68 @@ public struct LibrarySidebarView: View {
     }
 
     public var body: some View {
-        VStack(spacing: 10) {
-            // Botón principal de importación
-            Button {
-                presentFolderImportPanel()
-            } label: {
-                Label("Importar carpeta de canción…", systemImage: "folder.badge.plus")
-                    .font(.system(size: 13, weight: .semibold))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(LiveTheme.accentCue)
-            .disabled(store.isEditingLocked || store.isImporting)
+        VStack(spacing: 0) {
+            VStack(spacing: 6) {
+                // Botón principal de importación
+                Button {
+                    presentFolderImportPanel()
+                } label: {
+                    Label("Importar carpeta de canción…", systemImage: "folder.badge.plus")
+                        .font(LiveTypography.bodySmallSemibold)
+                        .foregroundStyle(store.isEditingLocked || store.isImporting ? LiveTheme.textMuted : LiveTheme.accentPlay)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(
+                                    store.isEditingLocked || store.isImporting
+                                        ? LiveTheme.borderSubtle
+                                        : LiveTheme.accentPlay.opacity(0.65),
+                                    lineWidth: 1
+                                )
+                        )
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(store.isEditingLocked || store.isImporting)
+                .help(store.isEditingLocked ? "Importación bloqueada en Modo en vivo" : "Importar una o más carpetas de pistas a 48 kHz")
 
-            // Filtro rápido
-            TextField("Buscar canción en biblioteca…", text: $searchText)
-                .textFieldStyle(.roundedBorder)
+                // Filtro rápido
+                TextField("Buscar canción en biblioteca…", text: $searchText)
+                    .textFieldStyle(.roundedBorder)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 7)
+
+            Rectangle()
+                .fill(LiveTheme.borderSubtle)
+                .frame(height: 1)
 
             if filteredSongs.isEmpty {
-                VStack(spacing: 8) {
+                VStack(spacing: 6) {
                     Image(systemName: "tray")
-                        .font(.system(size: 26))
+                        .font(.system(size: 22))
                         .foregroundStyle(LiveTheme.textMuted)
                     Text(store.songs.isEmpty ? "Tu biblioteca está vacía" : "Sin resultados")
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(LiveTypography.bodySemibold)
                         .foregroundStyle(LiveTheme.textSecondary)
                     if store.songs.isEmpty {
                         Text("Importa una carpeta donde cada archivo sea una pista (WAV, MP3, AIFF, M4A o FLAC). Nunca se modifican los originales.")
-                            .font(.system(size: 12))
+                            .font(LiveTypography.microRegular)
                             .foregroundStyle(LiveTheme.textMuted)
                             .multilineTextAlignment(.center)
                     }
                 }
-                .padding(18)
+                .padding(14)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 8) {
+                    LazyVStack(spacing: 0) {
                         ForEach(filteredSongs) { song in
                             songRow(song)
+                            Rectangle()
+                                .fill(LiveTheme.borderSubtle.opacity(0.45))
+                                .frame(height: 1)
                         }
                     }
                 }
@@ -88,84 +110,104 @@ public struct LibrarySidebarView: View {
     }
 
     private func songRow(_ song: Song) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
                 Text(song.title)
-                    .font(.system(size: 13, weight: .bold))
+                    .font(LiveTypography.bodySemibold)
                     .foregroundStyle(LiveTheme.textPrimary)
                     .lineLimit(1)
-                Spacer()
+                    .truncationMode(.tail)
+                Spacer(minLength: 4)
                 Text(TimeFormatting.mmss(song.effectiveDurationSeconds))
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .font(LiveTypography.microNumericMedium)
                     .foregroundStyle(LiveTheme.textSecondary)
             }
 
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Text("\(song.tracks.count) pistas")
-                    .font(.system(size: 11))
+                    .font(LiveTypography.microNumeric)
                     .foregroundStyle(LiveTheme.textMuted)
 
                 if let key = song.musicalKey {
-                    Text("Tono \(key.rawValue)")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(LiveTheme.accentCue)
-                }
-                if let bpm = song.tempoBPM {
-                    Text("\(Int(bpm.rounded())) BPM")
-                        .font(.system(size: 11, design: .monospaced))
+                    Text("· \(key.rawValue)")
+                        .font(LiveTypography.microSemibold)
                         .foregroundStyle(LiveTheme.textSecondary)
                 }
-                Text(song.timeSignature.description)
-                    .font(.system(size: 11, design: .monospaced))
+                if let bpm = song.tempoBPM {
+                    Text("· \(Int(bpm.rounded())) BPM")
+                        .font(LiveTypography.microNumericMedium)
+                        .foregroundStyle(LiveTheme.textSecondary)
+                }
+                Text("· \(song.timeSignature.description)")
+                    .font(LiveTypography.microNumeric)
                     .foregroundStyle(LiveTheme.textMuted)
-            }
 
-            if !store.isEditingLocked {
-                HStack(spacing: 6) {
+                Spacer(minLength: 4)
+
+                if !store.isEditingLocked {
                     Button {
                         Task {
                             await store.addSongToActiveSetlist(song.id)
                         }
                     } label: {
-                        Label("Agregar al setlist", systemImage: "plus.circle.fill")
-                            .font(.system(size: 11, weight: .semibold))
+                        Image(systemName: "plus.circle")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(LiveTheme.accentPlay)
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-
-                    Spacer()
+                    .buttonStyle(.plain)
+                    .help("Agregar al setlist")
+                    .accessibilityLabel("Agregar \(song.title) al setlist")
 
                     Button {
                         store.editingMetadataSong = song
                     } label: {
                         Image(systemName: "pencil")
                             .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(LiveTheme.textSecondary)
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .buttonStyle(.plain)
                     .help("Editar metadatos e inicio/final")
+                    .accessibilityLabel("Editar metadatos de \(song.title)")
 
                     Button(role: .destructive) {
                         store.requestDeleteSong(song)
                     } label: {
                         Image(systemName: "trash")
                             .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(LiveTheme.accentDanger)
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .buttonStyle(.plain)
                     .help("Borrar canción de la biblioteca")
+                    .accessibilityLabel("Borrar \(song.title) de la biblioteca")
                 }
             }
         }
-        .padding(10)
-        .background(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(LiveTheme.elevatedSurface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(LiveTheme.borderSubtle, lineWidth: 1)
-        )
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .contextMenu {
+            if !store.isEditingLocked {
+                Button("Agregar al setlist") {
+                    Task {
+                        await store.addSongToActiveSetlist(song.id)
+                    }
+                }
+                Button("Editar metadatos e inicio/final…") {
+                    store.editingMetadataSong = song
+                }
+                Divider()
+                Button("Borrar canción de la biblioteca…", role: .destructive) {
+                    store.requestDeleteSong(song)
+                }
+            } else {
+                Text("Edición bloqueada en Modo en vivo")
+            }
+        }
     }
 
     private func presentFolderImportPanel() {

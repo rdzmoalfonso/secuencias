@@ -117,6 +117,8 @@ public final class AppSessionStore {
     public private(set) var activeTracks: [Track] = []
     public private(set) var activeTrackRoutes: [UUID: OutputChannelAssignment] = [:]
     public private(set) var masterVolume: Float = MixerGainBounds.unity
+    /// Mute del maestro: silencia todas las salidas sin mover el fader. No se guarda: la app siempre abre con sonido.
+    public private(set) var isMasterMuted = false
     public private(set) var cueMusicOverlap: CueMusicOverlapReport?
     public private(set) var activeTestToneChannel: Int?
 
@@ -129,8 +131,12 @@ public final class AppSessionStore {
 
     // Forma de onda de la canción activa (R5)
     public private(set) var activeWaveform: SongWaveformData?
+    public private(set) var activeDetailWaveform: SongWaveformData?
     public private(set) var isLoadingWaveform = false
+    public private(set) var isLoadingDetailWaveform = false
     public private(set) var isBusyLoadingSong = false
+    /// Se incrementa al iniciar reproducción o saltar explícitamente (para reanudar el seguimiento con zoom).
+    public private(set) var playbackNavigationRevision: UInt64 = 0
 
     // Estado operativo en vivo (R5)
     public private(set) var isLiveModeActive = false
@@ -196,6 +202,9 @@ public final class AppSessionStore {
     private var pollingTask: Task<Void, Never>?
     private var pendingSwitchExpiryTask: Task<Void, Never>?
     private var waveformTask: Task<Void, Never>?
+    private var detailWaveformTask: Task<Void, Never>?
+    private var detailWaveformGenerationID: UInt64 = 0
+    private var pendingDetailWaveformSongID: UUID?
 
     // Sincronización continua y persistencia aparte para fader maestro, faders de pista y perillas GAIN (E7)
     private var masterVolumeEditRevision: UInt64 = 0
@@ -419,6 +428,9 @@ public final class AppSessionStore {
         pendingSwitchExpiryTask = nil
         waveformTask?.cancel()
         waveformTask = nil
+        detailWaveformTask?.cancel()
+        detailWaveformTask = nil
+        pendingDetailWaveformSongID = nil
         cueRenderTask?.cancel()
         cueRenderTask = nil
         cueVoiceRecorder.stopPreview()
@@ -735,6 +747,18 @@ public final class AppSessionStore {
            result.snapshot.transportState == .stopped {
             await applyPendingCueTrackReloadIfNeeded()
         }
+
+        // Forma de onda de detalle: cancelar si está sonando; lanzar pendiente al detener/pausar en modo edición.
+        if nextEngineState.transportState.isActivelyPlaying || pendingPlaybackStart {
+            if detailWaveformTask != nil {
+                cancelDetailWaveformGeneration(keepPendingRequest: true)
+            }
+        } else if pendingDetailWaveformSongID != nil,
+                  !isLoadingDetailWaveform,
+                  !isLiveModeActive,
+                  !isBusyLoadingSong {
+            startDetailWaveformLoadIfNeeded()
+        }
     }
 
     private static func hasOperationalDiagnosticsChange(
@@ -998,6 +1022,7 @@ public final class AppSessionStore {
             pendingLiveModeMissingRecordings = nil
             cueVoiceRecorder.stopPreview()
             _ = cueVoiceRecorder.stopRecording()
+            cancelDetailWaveformGeneration(keepPendingRequest: false)
         }
         await engineController.setLiveMode(enabled)
         await refreshEnginePoll()
@@ -1084,9 +1109,12 @@ public final class AppSessionStore {
             return .alreadyPlaying
         }
 
+        cancelDetailWaveformGeneration(keepPendingRequest: true)
+
         do {
             try await engineController.play()
             pendingPlaybackStart = true
+            playbackNavigationRevision &+= 1
             removeAlert(kind: .deviceReconnected)
             removeAlert(kind: .sampleRateError)
             removeAlert(kind: .loadSongError)
@@ -1143,6 +1171,7 @@ public final class AppSessionStore {
         pendingPlaybackStart = false
         clearPendingSongSwitch()
         await engineController.returnToStart(keepPlaying: false)
+        playbackNavigationRevision &+= 1
         await refreshEnginePoll()
         await applyPendingCueTrackReloadIfNeeded()
     }
@@ -1150,6 +1179,7 @@ public final class AppSessionStore {
     public func seek(toFrame frame: Int64) async {
         guard !isBusyLoadingSong, currentSong != nil else { return }
         _ = await engineController.seek(toFrame: frame, waitForPrefillTimeoutMs: 1_500)
+        playbackNavigationRevision &+= 1
         await refreshEnginePoll()
     }
 
@@ -1413,12 +1443,102 @@ public final class AppSessionStore {
         }
     }
 
+    /// Solicita picos de detalle (~20 ms) para la canción actual al acercar en modo edición.
+    /// Nunca lee disco mientras hay reproducción activa ni en Modo en vivo: si está sonando, espera a detenerse.
+    public func requestDetailWaveformForCurrentSong() {
+        guard !isLiveModeActive, let song = currentSong else { return }
+        if activeDetailWaveform?.songID == song.id
+            && activeDetailWaveform?.durationFrames == song.durationFrames {
+            pendingDetailWaveformSongID = nil
+            return
+        }
+
+        pendingDetailWaveformSongID = song.id
+
+        if isPlaybackActiveOrStarting || engineState.transportState.isActivelyPlaying {
+            cancelDetailWaveformGeneration(keepPendingRequest: true)
+            return
+        }
+
+        startDetailWaveformLoadIfNeeded()
+    }
+
+    private func cancelDetailWaveformGeneration(keepPendingRequest: Bool) {
+        detailWaveformGenerationID &+= 1
+        detailWaveformTask?.cancel()
+        detailWaveformTask = nil
+        isLoadingDetailWaveform = false
+        if !keepPendingRequest {
+            pendingDetailWaveformSongID = nil
+        }
+    }
+
+    private func startDetailWaveformLoadIfNeeded() {
+        guard !isLiveModeActive,
+              !isPlaybackActiveOrStarting,
+              !engineState.transportState.isActivelyPlaying,
+              !isBusyLoadingSong,
+              let song = currentSong,
+              pendingDetailWaveformSongID == song.id else {
+            return
+        }
+
+        if activeDetailWaveform?.songID == song.id
+            && activeDetailWaveform?.durationFrames == song.durationFrames {
+            pendingDetailWaveformSongID = nil
+            isLoadingDetailWaveform = false
+            return
+        }
+
+        if detailWaveformTask != nil && isLoadingDetailWaveform {
+            return
+        }
+
+        detailWaveformTask?.cancel()
+        detailWaveformGenerationID &+= 1
+        let generationID = detailWaveformGenerationID
+        isLoadingDetailWaveform = true
+        let targetSongID = song.id
+        let targetDuration = song.durationFrames
+        let library = workspace.library
+        let generator = waveformGenerator
+
+        detailWaveformTask = Task { @MainActor [weak self] in
+            let data = await generator.loadOrGenerateDetail(for: song, library: library)
+            guard let self, self.detailWaveformGenerationID == generationID else { return }
+            self.detailWaveformTask = nil
+            self.isLoadingDetailWaveform = false
+
+            guard !Task.isCancelled,
+                  let data,
+                  !self.isLiveModeActive,
+                  !self.isPlaybackActiveOrStarting,
+                  !self.engineState.transportState.isActivelyPlaying,
+                  let activeSong = self.currentSong,
+                  activeSong.id == targetSongID,
+                  activeSong.durationFrames == targetDuration else {
+                return
+            }
+
+            self.activeDetailWaveform = data
+            if self.pendingDetailWaveformSongID == targetSongID {
+                self.pendingDetailWaveformSongID = nil
+            }
+        }
+    }
+
     private func loadWaveformForCurrentSong() {
         waveformTask?.cancel()
+        cancelDetailWaveformGeneration(keepPendingRequest: false)
         guard let song = currentSong else {
             activeWaveform = nil
+            activeDetailWaveform = nil
             isLoadingWaveform = false
             return
+        }
+
+        if activeDetailWaveform?.songID != song.id || activeDetailWaveform?.durationFrames != song.durationFrames {
+            activeDetailWaveform = nil
         }
 
         if activeWaveform?.songID == song.id && activeWaveform?.durationFrames == song.durationFrames {
@@ -1546,6 +1666,11 @@ public final class AppSessionStore {
                 self.presentErrorAlert(kind: .generalError, title: "Error al guardar el fader maestro", error: error)
             }
         }
+    }
+
+    public func setMasterMuted(_ muted: Bool) async {
+        isMasterMuted = muted
+        await engineController.setMasterMuted(muted)
     }
 
     public func setMasterVolumeImmediately(_ volume: Float) async {
@@ -1689,6 +1814,40 @@ public final class AppSessionStore {
     public func selectAllTracks() {
         guard !isLiveModeActive else { return }
         selectedTrackIDs = Set(activeTracks.map(\.id))
+    }
+
+    /// Índice inválido para pistas que no están cargadas en el motor de audio (nivel 0 y sin limpiar saturación de otra).
+    public static let unloadedTrackMeterIndex: Int = -1
+
+    /// Mapa `track.id -> índice real en el orden del motor (activeTracks)` para medidores y saturación.
+    /// Cualquier pista que no esté cargada en el motor (por ejemplo «Indicaciones» aún sin generar)
+    /// queda fuera del mapa y debe usar `unloadedTrackMeterIndex`.
+    /// Lee `engineState` y no `snapshot`: este último cambia en cada sondeo y redibujaría toda la consola mientras suena.
+    public func engineTrackIndicesByID() -> [UUID: Int] {
+        guard !needsEngineReloadForSelection else { return [:] }
+        if let activeSongID = engineState.activeSongID,
+           let currentSongID = currentSong?.id,
+           activeSongID != currentSongID {
+            return [:]
+        }
+        var indices: [UUID: Int] = [:]
+        indices.reserveCapacity(activeTracks.count)
+        for (index, track) in activeTracks.enumerated() {
+            indices[track.id] = index
+        }
+        return indices
+    }
+
+    /// Índice real de `trackID` en el orden del motor (`activeTracks`),
+    /// o `unloadedTrackMeterIndex` (-1) si no está cargada en el motor.
+    public func engineTrackIndex(for trackID: UUID) -> Int {
+        guard !needsEngineReloadForSelection else { return Self.unloadedTrackMeterIndex }
+        if let activeSongID = engineState.activeSongID,
+           let currentSongID = currentSong?.id,
+           activeSongID != currentSongID {
+            return Self.unloadedTrackMeterIndex
+        }
+        return activeTracks.firstIndex(where: { $0.id == trackID }) ?? Self.unloadedTrackMeterIndex
     }
 
     /// Devuelve la salida resuelta actual de una pista en la canción activa.
@@ -2475,7 +2634,9 @@ public final class AppSessionStore {
         if !snapshot.transportState.isActivelyPlaying {
             await engineController.stop(immediate: true)
         }
+        cancelDetailWaveformGeneration(keepPendingRequest: false)
         activeWaveform = nil
+        activeDetailWaveform = nil
         activeTracks = []
         await preloadUpcomingSongForCurrentItem()
         await refreshEnginePoll()
@@ -2718,34 +2879,12 @@ public final class AppSessionStore {
     }
 
     /// Devuelve las pistas de la canción cargada en formato compacto para el remoto,
-    /// colocando el canal «Indicaciones» (si está presente en la canción cargada) junto a la guía.
+    /// en el mismo orden de presentación que la consola de la Mac:
+    /// Guías importadas -> «Indicaciones» (si está presente) -> Clicks -> resto en orden original.
     private func remoteOrderedTracks(for song: Song) -> [RemoteTrackState] {
         guard !needsEngineReloadForSelection else { return [] }
         let loadedTracks = remoteLoadedTracks(for: song)
-        let cueID = CueTrackSupport.trackID(forSongID: song.id)
-
-        var cueTrack: Track?
-        var ordered: [Track] = []
-        ordered.reserveCapacity(loadedTracks.count)
-        for track in loadedTracks {
-            if track.id == cueID {
-                cueTrack = track
-            } else {
-                ordered.append(track)
-            }
-        }
-
-        if let cueTrack {
-            let insertionIndex: Int
-            if let lastGuideIdx = ordered.lastIndex(where: { $0.category == .guide }) {
-                insertionIndex = lastGuideIdx + 1
-            } else if let lastClickIdx = ordered.lastIndex(where: { $0.category == .click }) {
-                insertionIndex = lastClickIdx + 1
-            } else {
-                insertionIndex = 0
-            }
-            ordered.insert(cueTrack, at: insertionIndex)
-        }
+        let ordered = CueTrackSupport.orderedForConsolePresentation(loadedTracks, songID: song.id)
 
         return ordered.map { track in
             RemoteTrackState(
@@ -2754,7 +2893,7 @@ public final class AppSessionStore {
                 category: track.category,
                 volume: track.volume,
                 isMuted: track.isMuted,
-                isCueTrack: track.id == cueID
+                isCueTrack: CueTrackSupport.isCueTrack(track, songID: song.id)
             )
         }
     }

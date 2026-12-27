@@ -28,16 +28,22 @@ public extension AppSessionStore {
     var canUndoCues: Bool { !cueUndoStack.isEmpty }
     var canRedoCues: Bool { !cueRedoStack.isEmpty }
 
-    /// Lista completa de pistas para la consola incluyendo siempre el canal «Indicaciones» (D4 / F).
+    /// Lista completa de pistas para la consola en orden de presentación unificado
+    /// (Guías importadas -> Indicaciones -> Clicks -> resto en orden original),
+    /// incluyendo siempre el canal «Indicaciones» (D4 / F).
+    /// No altera `Song.tracks`, `activeTracks` ni el orden del motor.
     var consoleTracksIncludingCues: [Track] {
         let base = !activeTracks.isEmpty ? activeTracks : (currentSong?.tracks ?? [])
         guard let song = currentSong else { return base }
         let cueID = CueTrackSupport.trackID(forSongID: song.id)
+        let tracksWithCue: [Track]
         if base.contains(where: { $0.id == cueID }) {
-            return base
+            tracksWithCue = base
+        } else {
+            let mixState = activeCueDocument?.mixState ?? workspace.cues.document(for: song.id).mixState
+            tracksWithCue = base + [CueTrackSupport.makeTrack(for: song, mixState: mixState)]
         }
-        let mixState = activeCueDocument?.mixState ?? workspace.cues.document(for: song.id).mixState
-        return base + [CueTrackSupport.makeTrack(for: song, mixState: mixState)]
+        return CueTrackSupport.orderedForConsolePresentation(tracksWithCue, songID: song.id)
     }
 
     /// Devuelve el nombre visible de una indicación.
@@ -204,6 +210,7 @@ public extension AppSessionStore {
         leadIn: CueLeadIn = .defaultOneBar,
         countIn: CueCountIn = .none,
         note: String? = nil,
+        snapToBeat: Bool = true,
         in targetSong: Song? = nil
     ) async -> CueEvent? {
         guard ensureEditingAllowed(action: "agregar indicaciones") else { return nil }
@@ -212,7 +219,7 @@ public extension AppSessionStore {
         var doc = (song.id == activeCueDocument?.songID ? activeCueDocument : nil)
             ?? workspace.cues.document(for: song.id)
         let resolver = BeatTimelineResolver(song: song, beatGrid: doc.beatGrid)
-        let snapped = resolver.snapIfEnabled(rawFrame)
+        let snapped = snapToBeat ? resolver.snapIfEnabled(rawFrame) : max(0, min(song.durationFrames, rawFrame))
 
         let newCue = CueEvent(
             targetFrame: snapped,
@@ -243,14 +250,21 @@ public extension AppSessionStore {
         await commitCueDocumentEdit(doc, for: song, selectCueID: normalized.id)
     }
 
-    func moveCue(id: UUID, toFrame rawFrame: Int64) async {
+    /// Punto donde quedaría una indicación nueva puesta en `rawFrame` (con el ajuste al pulso si aplica).
+    func snappedCueFrame(_ rawFrame: Int64) -> Int64 {
+        guard let song = currentSong else { return rawFrame }
+        let grid = activeCueDocument?.beatGrid ?? workspace.cues.document(for: song.id).beatGrid
+        return BeatTimelineResolver(song: song, beatGrid: grid).snapIfEnabled(rawFrame)
+    }
+
+    func moveCue(id: UUID, toFrame rawFrame: Int64, snapToBeat: Bool = true) async {
         guard ensureEditingAllowed(action: "mover indicaciones") else { return }
         guard let song = currentSong else { return }
         var doc = activeCueDocument ?? workspace.cues.document(for: song.id)
         guard let idx = doc.cues.firstIndex(where: { $0.id == id }) else { return }
 
         let resolver = BeatTimelineResolver(song: song, beatGrid: doc.beatGrid)
-        let snapped = resolver.snapIfEnabled(rawFrame)
+        let snapped = snapToBeat ? resolver.snapIfEnabled(rawFrame) : max(0, min(song.durationFrames, rawFrame))
         guard doc.cues[idx].targetFrame != snapped else { return }
 
         pushUndoSnapshot(doc.cues)
@@ -480,8 +494,9 @@ public extension AppSessionStore {
         }
     }
 
-    func saveCustomPhraseRecording(phraseID: UUID, samples48kMono: [Float], golpeMs: Double? = nil) async {
-        guard ensureEditingAllowed(action: "guardar grabaciones de indicaciones") else { return }
+    @discardableResult
+    func saveCustomPhraseRecording(phraseID: UUID, samples48kMono: [Float], golpeMs: Double? = nil) async -> Bool {
+        guard ensureEditingAllowed(action: "guardar grabaciones de indicaciones") else { return false }
         do {
             _ = try workspace.cues.saveCustomPhraseAudio(
                 phraseID: phraseID,
@@ -491,8 +506,10 @@ public extension AppSessionStore {
             voiceLibrary = workspace.cues.currentVoiceLibrary()
             syncCueStateForCurrentSong(resetUndo: false)
             await regenerateCurrentCueTrackIfStaleWhenStopped()
+            return true
         } catch {
             presentErrorAlert(kind: .cueRenderError, title: "No se pudo guardar la grabación", error: error)
+            return false
         }
     }
 

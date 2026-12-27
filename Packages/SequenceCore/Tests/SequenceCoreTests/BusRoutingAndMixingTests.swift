@@ -302,6 +302,17 @@ final class BusRoutingAndMixingTests: XCTestCase {
         XCTAssertEqual(out[6][400], 0.1, accuracy: 1e-4)
         XCTAssertEqual(out[4][400], 0.1, accuracy: 1e-4)
 
+        // Mute del maestro -> todas las salidas en silencio sin perder el nivel del fader, aunque se mueva entretanto
+        engine.setMasterMuted(true)
+        try engine.setMasterVolume(0.25)
+        try engine.setMasterVolume(0.5)
+        out = backend.renderTotalFrames(512, blockSize: 256)
+        for channel in out { XCTAssertEqual(channel[500], 0.0, accuracy: 1e-6) }
+        XCTAssertEqual(engine.currentMasterVolume(), 0.5, accuracy: 1e-6)
+        engine.setMasterMuted(false)
+        out = backend.renderTotalFrames(512, blockSize: 256)
+        XCTAssertEqual(out[6][500], 0.1, accuracy: 1e-4)
+
         // Mute de trackB -> salida 5 en 0.0 mientras trackA sigue en salida 7
         engine.setTrackMuted(true, trackID: trackB.id)
         out = backend.renderTotalFrames(512, blockSize: 256)

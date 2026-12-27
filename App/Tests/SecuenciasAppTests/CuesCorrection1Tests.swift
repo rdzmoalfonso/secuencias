@@ -450,14 +450,22 @@ final class CuesCorrection1Tests: XCTestCase {
                 let docW = sv.documentView?.frame.width ?? 0
                 return docW > sv.bounds.width + 1
             }
-            XCTAssertFalse(horizontalScrollViews.isEmpty, "[\(label)] Con 17 canales debe haber un ScrollView horizontal para las pistas")
-            for sv in horizontalScrollViews {
+            let consoleScrollViews = scrollers.filter { sv in
+                sv.hasHorizontalScroller && sv.bounds.width > width * 0.5
+            }
+            XCTAssertFalse(consoleScrollViews.isEmpty, "[\(label)] Debe existir el ScrollView horizontal de la consola")
+            for sv in consoleScrollViews {
                 let svFrameInWindow = sv.convert(sv.bounds, to: hosting)
                 XCTAssertLessThanOrEqual(
                     svFrameInWindow.maxX,
                     capturedMasterFrame.minX + 1.0,
                     "[\(label)] El ScrollView horizontal debe terminar ANTES de la tira MAESTRO fija"
                 )
+            }
+            if width <= LiveLayoutMetrics.minimumWindowWidth {
+                XCTAssertFalse(horizontalScrollViews.isEmpty, "[\(label)] En ventanas angostas (1120 pt) con 17 canales sigue el desplazamiento horizontal")
+            } else {
+                XCTAssertTrue(horizontalScrollViews.isEmpty, "[\(label)] A 1440 pt deben caber 17 canales y MAESTRO sin desplazamiento horizontal")
             }
 
             window.orderOut(nil)

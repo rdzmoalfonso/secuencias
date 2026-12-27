@@ -52,8 +52,9 @@ public final class ConsoleMeterStore {
     }
 
     public func clearTrackClip(index: Int) {
+        guard index >= 0 else { return }
         engineController?.clearTrackClip(trackIndex: index)
-        if index >= 0 && index < trackClipped.count {
+        if index < trackClipped.count {
             trackClipped[index] = false
         }
     }

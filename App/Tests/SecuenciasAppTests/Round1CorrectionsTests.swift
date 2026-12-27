@@ -215,7 +215,7 @@ final class Round1CorrectionsTests: XCTestCase {
         let metricsTight = LiveLayoutMetrics.compute(availableWidth: 1120, availableHeight: 620, noticeCount: 2)
 
         XCTAssertLessThan(metrics1120.waveformHeight, metricsSpacious.waveformHeight, "La forma de onda debe comprimirse primero")
-        XCTAssertLessThan(metrics1120.transportButtonHeight, metricsSpacious.transportButtonHeight, "El transporte debe comprimirse antes que el fader")
+        XCTAssertEqual(metrics1120.transportButtonHeight, metricsSpacious.transportButtonHeight, "El transporte compacto conserva su tamaño en cualquier ventana")
         XCTAssertGreaterThanOrEqual(metrics1440.faderUsableTravel, 90.0, "El fader en 1440x790 debe tener >= 90 pt de recorrido")
         XCTAssertGreaterThanOrEqual(metrics1120.faderUsableTravel, 90.0, "El fader en 1120x700 debe tener >= 90 pt de recorrido")
         XCTAssertGreaterThanOrEqual(metricsTight.faderUsableTravel, 90.0, "Incluso al límite, el fader conserva mínimo 90 pt de recorrido")
@@ -345,7 +345,8 @@ final class Round1CorrectionsTests: XCTestCase {
         let scale: CGFloat = 2.0
 
         func renderToBitmap<V: View>(_ view: V, width: CGFloat) throws -> (rep: NSBitmapImageRep, size: CGSize) {
-            let hosting = NSHostingView(rootView: view.preferredColorScheme(.dark))
+            // El canal plano no pinta fondo propio: se compone sobre el fondo real de la consola.
+            let hosting = NSHostingView(rootView: view.background(LiveTheme.canvasBackground).preferredColorScheme(.dark))
             hosting.appearance = NSAppearance(named: .darkAqua)
             hosting.translatesAutoresizingMaskIntoConstraints = false
             let widthConstraint = hosting.widthAnchor.constraint(equalToConstant: width)
