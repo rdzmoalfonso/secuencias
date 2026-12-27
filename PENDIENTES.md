@@ -34,6 +34,7 @@ MacBook Air M1, Behringer UMC1820 y Soundcraft Ui24R.
 
 - [ ] Confirmar si se pueden reunir los tres equipos el lunes 28.
 - [x] Copiar la app a la MacBook Air y confirmar que abre (27 de diciembre). Hay que moverla a Aplicaciones **antes** de abrirla: desde otra carpeta el ícono rebotaba y no abría.
+- [x] Reproducir una secuencia en la M1 con una interfaz conectada: la detectó y repartió bien los canales (27 de diciembre, prueba del usuario). Falta saber qué interfaz fue.
 - [ ] Pasar la biblioteca (canciones, setlists, indicaciones y grabaciones) a la MacBook Air.
 - [ ] Revisar la salida de cada pista en la UMC1820.
 - [ ] 60 minutos seguidos con 16 pistas y cero cortes.
