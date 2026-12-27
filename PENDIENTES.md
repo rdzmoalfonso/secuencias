@@ -1,17 +1,18 @@
 # Pendientes
 
-Actualizado el 27 de diciembre de 2026. Versión más reciente: `App/dist/Consola ajustes 10`. Respaldo: `App/dist/Consola ajustes 7`.
+Actualizado el 27 de diciembre de 2026. Versión más reciente: `App/dist/Consola ajustes 11`. Respaldo: `App/dist/Consola ajustes 7`.
 
 Al terminar algo, márcalo con `[x]` y anota la fecha. Lo ya hecho se detalla en `CAMBIOS.md`.
 
 **Fechas:** 28, prueba con el equipo real (propuesta, sin confirmar) · 29, se congelan las funciones · 30, ensayo y decisión · 31, culto.
 
-## 1. Probar a mano en Consola ajustes 10
+## 1. Probar a mano en Consola ajustes 11
 
 Hasta ahora todo se probó con audio simulado.
 
 - [ ] Arrastrar el separador entre la onda y el mezclador; doble clic lo regresa a su lugar. La prueba automática no logró simular el arrastre: empezar por aquí.
 - [ ] Cerrar y abrir la app: el separador debe quedar donde se dejó.
+- [ ] «Editar canción»: escribir el autor, elegir compás y tonalidad, cambiar inicio y final, guardar y volver a abrir.
 - [ ] Mover faders y ganancia con el ratón.
 - [ ] Reordenar canciones arrastrándolas en Edición.
 - [ ] Arrastrar indicaciones y abrir el grupo «+N», también con zoom.
@@ -41,7 +42,7 @@ MacBook Air M1, Behringer UMC1820 y Soundcraft Ui24R.
 
 ## 4. Antes del 31
 
-- [ ] Elegir la versión del culto: ajustes 10 si pasa las pruebas, o ajustes 7. Lo que no esté probado el 29 no entra.
+- [ ] Elegir la versión del culto: ajustes 11 si pasa las pruebas, o ajustes 7. Lo que no esté probado el 29 no entra.
 - [ ] Copiar `~/Library/Application Support/Secuencias` a otro disco. GitHub no respalda canciones, setlists ni grabaciones propias.
 - [ ] Usar canciones en WAV si es posible: algunos MP3 pueden entrar unos milisegundos tarde.
 - [ ] Tener listo Playback como respaldo.
@@ -54,7 +55,7 @@ MacBook Air M1, Behringer UMC1820 y Soundcraft Ui24R.
 ## 6. Después del 31
 
 Rediseño:
-- [ ] Parte 4, menús y ventanas secundarias. Encargo listo en `encargos/rediseno/4-menus.md`; falta confirmar el envío a Antigravity.
+- [ ] Parte 4, menús y ventanas secundarias («Editar canción» ya está hecha). Encargo listo en `encargos/rediseno/4-menus.md`; falta confirmar el envío a Antigravity.
 - [ ] Medidor estéreo del maestro. El motor solo entrega un nivel.
 - [ ] Botones de la ventana (rojo, amarillo y verde) integrados en la barra superior.
 

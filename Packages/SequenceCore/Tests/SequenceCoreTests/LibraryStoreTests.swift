@@ -94,4 +94,26 @@ final class LibraryStoreTests: XCTestCase {
         XCTAssertEqual(persisted.tracks.first?.category, .keys)
         XCTAssertEqual(persisted.tracks.first?.busID, .keysPadsAndGuitars)
     }
+
+    func testAuthorIsOptionalAndSurvivesReload() async throws {
+        let library = try LibraryStore(rootURL: libraryRoot)
+        let folder = tempRoot.appendingPathComponent("Autor", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try TestAudioFixtures.writeWAV(
+            to: folder.appendingPathComponent("01_Bajo.wav"), sampleRate: 48_000, channels: 2, frameCount: 48_000
+        )
+        let song = try await SongImporter(library: library).importSong(from: folder)
+        XCTAssertNil(song.author)
+
+        // Una canción guardada antes de existir el autor no trae la clave y debe abrir igual.
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(song)) as? [String: Any])
+        json.removeValue(forKey: "author")
+        let old = try JSONDecoder().decode(Song.self, from: JSONSerialization.data(withJSONObject: json))
+        XCTAssertEqual(old, song)
+
+        _ = try library.updateSongMetadata(songID: song.id, update: SongMetadataUpdate(author: .some("  Autor de prueba ")))
+        _ = try library.updateSongMetadata(songID: song.id, update: SongMetadataUpdate(title: "Otro título"))
+        XCTAssertEqual(try LibraryStore(rootURL: libraryRoot).song(id: song.id)?.author, "Autor de prueba")
+        XCTAssertNil(try library.updateSongMetadata(songID: song.id, update: SongMetadataUpdate(author: .some(nil))).author)
+    }
 }

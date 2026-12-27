@@ -127,6 +127,8 @@ public struct Song: Identifiable, Codable, Equatable, Hashable, Sendable {
     public let id: UUID
     /// Título editable de la canción.
     public var title: String
+    /// Autor o intérprete, opcional. Los archivos anteriores no lo traen y se leen igual.
+    public var author: String?
     /// Nombre de la carpeta de origen al importar.
     public let sourceFolderName: String
     /// Tempo en pulsaciones por minuto (BPM), opcional.
@@ -153,6 +155,7 @@ public struct Song: Identifiable, Codable, Equatable, Hashable, Sendable {
     public init(
         id: UUID = UUID(),
         title: String,
+        author: String? = nil,
         sourceFolderName: String,
         tempoBPM: Double? = nil,
         timeSignature: TimeSignature = .common,
@@ -167,6 +170,7 @@ public struct Song: Identifiable, Codable, Equatable, Hashable, Sendable {
     ) {
         self.id = id
         self.title = title
+        self.author = author
         self.sourceFolderName = sourceFolderName
         self.tempoBPM = tempoBPM
         self.timeSignature = timeSignature
@@ -213,6 +217,8 @@ public struct Song: Identifiable, Codable, Equatable, Hashable, Sendable {
 /// Cambios editables sobre los metadatos de una canción (R1).
 public struct SongMetadataUpdate: Equatable, Sendable {
     public var title: String?
+    /// `nil` no cambia el autor; `.some(nil)` lo borra.
+    public var author: String??
     public var tempoBPM: Double??
     public var timeSignature: TimeSignature?
     public var musicalKey: MusicalKey??
@@ -221,6 +227,7 @@ public struct SongMetadataUpdate: Equatable, Sendable {
 
     public init(
         title: String? = nil,
+        author: String?? = nil,
         tempoBPM: Double?? = nil,
         timeSignature: TimeSignature? = nil,
         musicalKey: MusicalKey?? = nil,
@@ -228,6 +235,7 @@ public struct SongMetadataUpdate: Equatable, Sendable {
         trimEndFrame: Int64? = nil
     ) {
         self.title = title
+        self.author = author
         self.tempoBPM = tempoBPM
         self.timeSignature = timeSignature
         self.musicalKey = musicalKey

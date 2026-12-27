@@ -126,6 +126,11 @@ public final class LibraryStore: @unchecked Sendable {
                 candidate.title = trimmed
             }
 
+            if let authorPatch = update.author {
+                let trimmed = authorPatch?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                candidate.author = trimmed.isEmpty ? nil : trimmed
+            }
+
             if let tempoPatch = update.tempoBPM {
                 if let bpm = tempoPatch {
                     guard bpm.isFinite && bpm > 0 && bpm <= 400 else {

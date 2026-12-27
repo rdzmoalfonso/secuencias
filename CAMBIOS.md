@@ -27,6 +27,13 @@ Pedido por el usuario el 27 de diciembre. Especificación, imagen y encargos por
 - Dos pruebas anteriores se actualizaron por el cambio pedido: tope de 96 pt por canal y recorrido del fader en Edición con 2 avisos (ahora mínimo 90 pt; en En vivo, 180 pt).
 - Sin comprobar: el arrastre del separador con ratón real y el audio en una interfaz física.
 
+### Ventana «Editar canción» (diseño del usuario)
+
+- `SongMetadataEditorSheet` se rehízo con filas planas y menús. `SongMetadataDraft` valida y solo envía lo modificado: un tiempo sin tocar conserva su muestra exacta, porque el texto está redondeado a centésimas.
+- `Song.author` es nuevo y opcional. Las canciones guardadas antes abren igual. Una versión anterior de la app también las abre, pero si guarda la biblioteca borra los autores.
+- Inicio y final se escriben como `MM:SS.cc`; también se aceptan segundos sueltos.
+- Para la parte 4 del rediseño: esta ventana ya está hecha, no volver a cambiarla.
+
 ## 26 de diciembre de 2026 · hechos por Claude
 
 ### Indicaciones con ordinales
