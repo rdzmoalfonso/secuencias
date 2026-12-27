@@ -61,10 +61,116 @@ public struct ConsoleDirectionGroupPartition: Equatable, Sendable {
     }
 }
 
+/// Separador horizontal arrastrable entre la forma de onda y el mezclador.
+/// Arrastrar arriba o abajo ajusta la proporción dentro de los límites seguros (onda y fader >= 90 pt);
+/// doble clic restablece la proporción inicial (~41 % onda / ~45 % mezclador).
+struct WaveformMixerSplitterView: View {
+    let metrics: LiveLayoutMetrics
+    let coordinateSpaceName: String
+    let onDragChanged: (CGFloat) -> Void
+    let onDragEnded: () -> Void
+    let onReset: () -> Void
+
+    @State private var isHovered = false
+    @State private var isDragging = false
+    @State private var hasPushedCursor = false
+
+    private var isActive: Bool {
+        isHovered || isDragging
+    }
+
+    var body: some View {
+        ZStack {
+            LiveTheme.canvasBackground
+
+            Rectangle()
+                .fill(isActive ? LiveTheme.accentGreen.opacity(0.85) : LiveTheme.borderSubtle)
+                .frame(height: 1)
+
+            Capsule()
+                .fill(isActive ? LiveTheme.accentGreen : LiveTheme.borderStrong.opacity(0.75))
+                .frame(width: isActive ? 36 : 26, height: 3)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: LiveLayoutMetrics.waveformMixerSplitterHeight)
+        .contentShape(Rectangle())
+        .animation(.easeInOut(duration: 0.14), value: isActive)
+        .onHover { hovering in
+            isHovered = hovering
+            if hovering {
+                if !hasPushedCursor {
+                    NSCursor.resizeUpDown.push()
+                    hasPushedCursor = true
+                }
+            } else if !isDragging {
+                popResizeCursorIfNeeded()
+            }
+        }
+        .onDisappear {
+            popResizeCursorIfNeeded()
+        }
+        .gesture(
+            DragGesture(minimumDistance: 2, coordinateSpace: .named(coordinateSpaceName))
+                .onChanged { value in
+                    if !isDragging {
+                        isDragging = true
+                        if !hasPushedCursor {
+                            NSCursor.resizeUpDown.push()
+                            hasPushedCursor = true
+                        }
+                    }
+                    onDragChanged(value.translation.height)
+                }
+                .onEnded { _ in
+                    isDragging = false
+                    onDragEnded()
+                    if !isHovered {
+                        popResizeCursorIfNeeded()
+                    }
+                }
+        )
+        .highPriorityGesture(
+            TapGesture(count: 2)
+                .onEnded {
+                    isDragging = false
+                    onReset()
+                }
+        )
+        .help("Arrastra arriba o abajo para ajustar la proporción entre la forma de onda y el mezclador. Doble clic restablece el valor inicial.")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Separador de altura entre forma de onda y mezclador")
+        .accessibilityValue("\(Int((metrics.waveformSplitRatio * 100).rounded())) % forma de onda")
+        .accessibilityIdentifier("waveform-mixer-splitter")
+        .accessibilityAdjustableAction { direction in
+            let step: CGFloat = 24
+            switch direction {
+            case .increment:
+                onDragChanged(step)
+                onDragEnded()
+            case .decrement:
+                onDragChanged(-step)
+                onDragEnded()
+            @unknown default:
+                break
+            }
+        }
+    }
+
+    private func popResizeCursorIfNeeded() {
+        if hasPushedCursor {
+            NSCursor.pop()
+            hasPushedCursor = false
+        }
+    }
+}
+
 /// Mezclador plano vertical por instrumento a todo el ancho de la ventana.
 /// - Canales sin caja ni fondo separados por una línea vertical de 1 pt; orden unificado (Guía, Indicaciones, Click, resto).
+/// - Distribución dinámica en todo el ancho disponible (mínimo 74 pt, sin tope máximo y sin hueco antes del MAESTRO);
+///   fader, medidor y botones centrados sin estirarse con pocas pistas.
 /// - Grupo de Dirección (Guía, Indicaciones y Click) con fondo continuo sutilmente distinto y 8 pt antes del primer canal musical.
 /// - En 1440 pt caben completos 17 canales (incluyendo la separación de 8 pt) + MAESTRO fijo sin desplazamiento horizontal.
+/// - En Modo en vivo se ocultan ganancia y selector de salida (todo ese alto pasa al fader) sin reiniciar medidores ni tocar el motor.
 /// - Medidores aislados en `ConsoleMeterStore` a <= 30 fps para no redibujar toda la ventana.
 /// - Fader vertical con arrastre relativo (mínimo 2 pt), Mayúsculas para ajuste fino y doble clic directo a 0 dB.
 public struct LiveMixerView: View {
@@ -87,6 +193,18 @@ public struct LiveMixerView: View {
         }
     }
 
+    /// Nivel de medidor efectivo mostrado en pantalla: una pista muda, silenciada por otro Solo o en silencio marca exactamente cero.
+    public static func effectiveMeterPeak(
+        rawPeak: Float,
+        isMuted: Bool,
+        isSilencedByOtherSolo: Bool = false
+    ) -> Float {
+        guard !isMuted, !isSilencedByOtherSolo, rawPeak.isFinite, rawPeak > 0.0005 else {
+            return 0.0
+        }
+        return rawPeak
+    }
+
     public init(store: AppSessionStore, metrics: LiveLayoutMetrics = .minimumCompact()) {
         self.store = store
         self.metrics = metrics
@@ -99,7 +217,7 @@ public struct LiveMixerView: View {
     public var body: some View {
         let tracks = displayedTracks
         let partition = ConsoleDirectionGroupPartition.partition(tracks, songID: store.currentSong?.id)
-        let trackStripWidth = metrics.trackStripWidth(
+        let stripWidths = metrics.trackStripWidths(
             forTrackCount: tracks.count,
             hasDirectionGroupSeparator: partition.hasSeparatorBetweenGroups
         )
@@ -109,7 +227,7 @@ public struct LiveMixerView: View {
         let invalidTrackIDs = Set(store.engineState.routingValidation?.invalidTracks.map(\.trackID) ?? [])
 
         VStack(spacing: 0) {
-            // Solo aparece al seleccionar varias pistas; el resto del tiempo el mezclador no lleva encabezado.
+            // Solo aparece al seleccionar varias pistas en Edición; el resto del tiempo el mezclador no lleva encabezado.
             if !store.isLiveModeActive && !store.selectedTrackIDs.isEmpty {
                 HStack(spacing: 8) {
                     batchSelectionBar(device: device)
@@ -118,11 +236,11 @@ public struct LiveMixerView: View {
                 .padding(.horizontal, metrics.outerHorizontalPadding)
                 .padding(.top, metrics.consoleCardPadding)
                 .padding(.bottom, metrics.consoleHeaderSpacing)
-            }
 
-            Rectangle()
-                .fill(LiveTheme.borderSubtle.opacity(0.6))
-                .frame(height: 1)
+                Rectangle()
+                    .fill(LiveTheme.borderSubtle.opacity(0.6))
+                    .frame(height: 1)
+            }
 
             if tracks.isEmpty {
                 HStack(spacing: 0) {
@@ -153,7 +271,7 @@ public struct LiveMixerView: View {
                                     anySolo: anySolo,
                                     device: device,
                                     invalidTrackIDs: invalidTrackIDs,
-                                    stripWidth: trackStripWidth
+                                    stripWidth: stripWidths[idx]
                                 )
                                 .padding(.leading, idx > 0 ? LiveLayoutMetrics.stripHorizontalSpacing : 0)
                                 .overlay(alignment: .leading) {
@@ -170,7 +288,7 @@ public struct LiveMixerView: View {
                                     anySolo: anySolo,
                                     device: device,
                                     invalidTrackIDs: invalidTrackIDs,
-                                    stripWidth: trackStripWidth
+                                    stripWidth: stripWidths[partition.directionTracks.count + idx]
                                 )
                                 .padding(.leading, idx > 0 ? LiveLayoutMetrics.stripHorizontalSpacing : 0)
                                 .overlay(alignment: .leading) {
@@ -267,7 +385,7 @@ public struct LiveMixerView: View {
         return HStack(spacing: 6) {
             Text("\(count) \(count == 1 ? "seleccionada" : "seleccionadas")")
                 .font(LiveTypography.microNumericBold)
-                .foregroundStyle(LiveTheme.accentPlay)
+                .foregroundStyle(LiveTheme.accentGreen)
 
             Menu {
                 if !options.stereoPairs.isEmpty {
@@ -315,10 +433,10 @@ public struct LiveMixerView: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 1)
-        .background(LiveTheme.accentPlay.opacity(0.12))
+        .background(LiveTheme.accentGreen.opacity(0.12))
         .overlay(
             Rectangle()
-                .strokeBorder(LiveTheme.accentPlay.opacity(0.45), lineWidth: 1)
+                .strokeBorder(LiveTheme.accentGreen.opacity(0.45), lineWidth: 1)
         )
     }
 
@@ -354,8 +472,6 @@ struct TrackChannelStripView: View {
     @State private var isHovered = false
     @State private var isDraggingFader = false
     @State private var isDraggingGain = false
-    @State private var showLiveModeOutputPopover = false
-    @State private var showLiveModeGainPopover = false
     @State private var showLiveModeCategoryPopover = false
 
     private var isCueChannel: Bool {
@@ -364,7 +480,10 @@ struct TrackChannelStripView: View {
     }
 
     private var categoryColor: Color {
-        LiveTheme.categoryColor(for: track.category)
+        if isCueChannel {
+            return LiveTheme.cueTrackColor
+        }
+        return LiveTheme.categoryColor(for: track.category)
     }
 
     private var isSilencedByOtherSolo: Bool {
@@ -375,20 +494,37 @@ struct TrackChannelStripView: View {
         !store.isLiveModeActive && (isHovered || isSelected || !store.selectedTrackIDs.isEmpty)
     }
 
+    private var volumeDBLabel: some View {
+        Text(TimeFormatting.decibels(forLinearGain: track.volume))
+            .font(isDraggingFader ? LiveTypography.channelDBActive : LiveTypography.channelDB)
+            .foregroundStyle(
+                isDraggingFader
+                    ? LiveTheme.accentGreen
+                    : (track.isMuted || isSilencedByOtherSolo ? LiveTheme.textMuted : LiveTheme.textPrimary)
+            )
+            .lineLimit(1)
+            .frame(height: metrics.dbLabelHeight)
+    }
+
     var body: some View {
+        // Identidad estructural estable al cambiar entre Edición y En vivo:
+        // el bloque central (fader, escala y medidor), M/S y pie conservan siempre la misma posición
+        // en el VStack para que SwiftUI nunca reinicie el medidor ni el estado del fader al cambiar de modo.
         VStack(spacing: metrics.stripSpacing) {
-            // 1) Perilla de ganancia y su valor en dB (sin texto GAIN; casilla de selección superpuesta sin mover nada)
-            gainKnobControl
-                .frame(maxWidth: .infinity)
-                .frame(height: metrics.stripHeaderHeight, alignment: .center)
-                .overlay(alignment: .topLeading) {
-                    if !store.isLiveModeActive {
+            // Bloque 1: En vivo -> valor de volumen en dB; Edición -> perilla de ganancia + casilla de selección.
+            if store.isLiveModeActive {
+                volumeDBLabel
+            } else {
+                gainKnobControl
+                    .frame(maxWidth: .infinity)
+                    .frame(height: metrics.stripHeaderHeight, alignment: .center)
+                    .overlay(alignment: .topLeading) {
                         Button {
                             store.toggleTrackSelection(track.id)
                         } label: {
                             Image(systemName: isSelected ? "checkmark.square.fill" : "square")
                                 .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(isSelected ? LiveTheme.accentPlay : LiveTheme.textMuted)
+                                .foregroundStyle(isSelected ? LiveTheme.accentGreen : LiveTheme.textMuted)
                                 .frame(width: 16, height: 16)
                                 .contentShape(Rectangle())
                         }
@@ -398,19 +534,10 @@ struct TrackChannelStripView: View {
                         .help("Seleccionar pista para asignar salida a varias a la vez")
                         .accessibilityLabel(isSelected ? "Quitar \(track.name) de la selección" : "Seleccionar \(track.name)")
                     }
-                }
-                .overlay(alignment: .topTrailing) {
-                    if store.isLiveModeActive {
-                        Image(systemName: "lock.fill")
-                            .font(.system(size: 9))
-                            .foregroundStyle(LiveTheme.textMuted.opacity(0.75))
-                            .padding(.top, 1)
-                            .allowsHitTesting(false)
-                    }
-                }
+            }
 
-            // 2) Fader vertical (-∞ a +6 dB) con capuchón blanco y color del instrumento debajo + Escala + Medidor
-            //    Ancho interno = 28 + 1 + 22 + 1 + 12 = 64 pt (centrado en stripWidth -> ejes exactos).
+            // Bloque 2 (identidad fija): Fader vertical (-∞ a +6 dB) + Escala + Medidor real centrado en el canal.
+            // Ancho interno fijo = 28 + 1 + 22 + 1 + 12 = 64 pt (centrado en stripWidth sin estirarse).
             HStack(alignment: .top, spacing: 1) {
                 VerticalConsoleFader(
                     linearValue: track.volume,
@@ -433,72 +560,62 @@ struct TrackChannelStripView: View {
                     meterStore: meterStore,
                     trackIndex: trackIndex,
                     trackName: track.name,
-                    height: metrics.faderHeight
+                    height: metrics.faderHeight,
+                    isMuted: track.isMuted,
+                    isSilencedByOtherSolo: isSilencedByOtherSolo
                 )
                 .frame(width: 12, height: metrics.faderHeight)
             }
             .frame(height: metrics.faderHeight)
 
-            // Valor en dB del fader (12 pt, SF Pro + monospacedDigit)
-            Text(TimeFormatting.decibels(forLinearGain: track.volume))
-                .font(isDraggingFader ? LiveTypography.channelDBActive : LiveTypography.channelDB)
-                .foregroundStyle(isDraggingFader ? LiveTheme.accentPlay : (track.isMuted ? LiveTheme.textMuted : LiveTheme.textSecondary))
-                .lineLimit(1)
-                .frame(height: metrics.dbLabelHeight)
+            // Bloque 3 (solo en Edición): valor en dB debajo del fader.
+            if !store.isLiveModeActive {
+                volumeDBLabel
+            }
 
-            // 3) Botones M y S (13 pt bold, activos en Modo en vivo)
+            // Bloque 4 (identidad fija): Botones M y S sin bordes, centrados con ancho acotado.
             HStack(spacing: 4) {
-                Button {
-                    Task { await store.setTrackMuted(!track.isMuted, trackID: track.id) }
-                } label: {
-                    Text("M")
-                        .font(LiveTypography.muteSolo)
-                        .frame(maxWidth: .infinity, minHeight: metrics.msButtonHeight, maxHeight: metrics.msButtonHeight)
-                        .background(
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(track.isMuted ? LiveTheme.accentDanger : Color.clear)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .strokeBorder(track.isMuted ? LiveTheme.accentDanger : LiveTheme.borderSubtle, lineWidth: 1)
-                        )
-                        .foregroundStyle(track.isMuted ? .white : LiveTheme.textSecondary)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+                ConsoleActionButton(
+                    title: "M",
+                    font: LiveTypography.muteSolo,
+                    height: metrics.msButtonHeight,
+                    isActive: track.isMuted,
+                    activeBackground: LiveTheme.accentDanger,
+                    activeForeground: LiveTheme.textPrimary,
+                    action: {
+                        Task { await store.setTrackMuted(!track.isMuted, trackID: track.id) }
+                    }
+                )
                 .help("Silenciar \(track.name) (Mute)")
                 .accessibilityLabel("Silenciar \(track.name)")
                 .accessibilityValue(track.isMuted ? "Activado" : "Desactivado")
 
-                Button {
-                    Task { await store.setTrackSolo(!track.isSolo, trackID: track.id) }
-                } label: {
-                    Text("S")
-                        .font(LiveTypography.muteSolo)
-                        .frame(maxWidth: .infinity, minHeight: metrics.msButtonHeight, maxHeight: metrics.msButtonHeight)
-                        .background(
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(track.isSolo ? LiveTheme.accentWarning : Color.clear)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .strokeBorder(track.isSolo ? LiveTheme.accentWarning : LiveTheme.borderSubtle, lineWidth: 1)
-                        )
-                        .foregroundStyle(track.isSolo ? .black : LiveTheme.textSecondary)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+                ConsoleActionButton(
+                    title: "S",
+                    font: LiveTypography.muteSolo,
+                    height: metrics.msButtonHeight,
+                    isActive: track.isSolo,
+                    activeBackground: LiveTheme.accentWarning,
+                    activeForeground: LiveTheme.canvasBackground,
+                    action: {
+                        Task { await store.setTrackSolo(!track.isSolo, trackID: track.id) }
+                    }
+                )
                 .help("Escuchar \(track.name) en Solo")
                 .accessibilityLabel("Solo de \(track.name)")
                 .accessibilityValue(track.isSolo ? "Activado" : "Desactivado")
             }
+            .frame(maxWidth: LiveLayoutMetrics.maxChannelControlsWidth)
             .frame(height: metrics.msButtonHeight)
 
-            // 4) Selector de salida con borde fino («1–2», «3», «Sin salida»; nombre completo en help)
-            outputSelectorControl
-                .frame(height: metrics.outputButtonHeight)
+            // Bloque 5 (solo en Edición): Selector de salida compacto centrado.
+            if !store.isLiveModeActive {
+                outputSelectorControl
+                    .frame(maxWidth: LiveLayoutMetrics.maxChannelOutputWidth)
+                    .frame(height: metrics.outputButtonHeight)
+            }
 
-            // 5) Nombre en blanco (13 pt, hasta 2 líneas; menú de tipo al clic) + línea de 4 pt con color del instrumento
+            // Bloque 6 (identidad fija): Nombre en blanco (13 pt, hasta 2 líneas) + línea inferior de 3 pt con color del instrumento.
             instrumentFooter
                 .frame(height: metrics.footerHeight)
         }
@@ -508,7 +625,7 @@ struct TrackChannelStripView: View {
         .background(
             hasDiskError
                 ? LiveTheme.accentDanger.opacity(0.12)
-                : (isSelected ? LiveTheme.accentPlay.opacity(0.10) : Color.clear)
+                : (isSelected ? LiveTheme.accentGreen.opacity(0.10) : Color.clear)
         )
         .onHover { hovering in
             isHovered = hovering
@@ -542,197 +659,137 @@ struct TrackChannelStripView: View {
                 }
             } else {
                 Text("Tipo: \(isCueChannel ? "Guía • Voz" : track.category.displayNameES)")
-                Text("Tipo de pista y selección bloqueados en Modo en vivo")
+                Text("Ganancia, salida, tipo y selección bloqueados en Modo en vivo")
             }
         }
     }
 
-    // MARK: - Perilla de ganancia (sin rótulo visible GAIN; conservado en ayuda y accesibilidad)
+    // MARK: - Perilla de ganancia (solo visible en Edición; sin rótulo GAIN, conservado en ayuda y accesibilidad)
 
     private var gainKnobControl: some View {
         VStack(spacing: 1) {
-            if store.isLiveModeActive {
-                Button {
-                    showLiveModeGainPopover = true
-                } label: {
-                    RotaryGainKnobVisual(gainDB: track.gainDB, isLocked: true, isDragging: false)
-                        .frame(width: metrics.gainKnobSize, height: metrics.gainKnobSize)
-                        .contentShape(Rectangle())
+            RotaryGainKnob(
+                gainDB: track.gainDB,
+                isDragging: $isDraggingGain,
+                accessibilityLabel: "Ganancia (GAIN) de \(track.name)",
+                onChange: { newDB in
+                    store.setTrackGainDB(newDB, trackID: track.id)
+                },
+                onResetToZero: {
+                    store.setTrackGainDB(MixerGainBounds.defaultGainDB, trackID: track.id)
                 }
-                .buttonStyle(.plain)
-                .popover(isPresented: $showLiveModeGainPopover) {
-                    Text("GAIN bloqueado en Modo en vivo.\nDesactiva «Modo en vivo» para ajustar la ganancia previa.")
-                        .font(LiveTypography.bodySmallRegular)
-                        .padding(10)
-                        .frame(width: 230)
-                }
-                .help("GAIN bloqueado en Modo en vivo")
-                .accessibilityLabel("Ganancia (GAIN) de \(track.name) bloqueada en Modo en vivo")
-                .accessibilityValue(TimeFormatting.decibels(fromDB: track.gainDB))
-            } else {
-                RotaryGainKnob(
-                    gainDB: track.gainDB,
-                    isDragging: $isDraggingGain,
-                    accessibilityLabel: "Ganancia (GAIN) de \(track.name)",
-                    onChange: { newDB in
-                        store.setTrackGainDB(newDB, trackID: track.id)
-                    },
-                    onResetToZero: {
-                        store.setTrackGainDB(MixerGainBounds.defaultGainDB, trackID: track.id)
-                    }
-                )
-                .frame(width: metrics.gainKnobSize, height: metrics.gainKnobSize)
-            }
+            )
+            .frame(width: metrics.gainKnobSize, height: metrics.gainKnobSize)
 
             Text(TimeFormatting.decibels(fromDB: track.gainDB))
                 .font(isDraggingGain ? LiveTypography.microNumericBold : LiveTypography.microNumeric)
-                .foregroundStyle(isDraggingGain ? LiveTheme.accentPlay : (abs(track.gainDB) > 0.05 ? LiveTheme.accentWarning : LiveTheme.textMuted))
+                .foregroundStyle(isDraggingGain ? LiveTheme.accentGreen : (abs(track.gainDB) > 0.05 ? LiveTheme.accentWarning : LiveTheme.textMuted))
                 .lineLimit(1)
                 .help("GAIN de \(track.name): \(TimeFormatting.decibels(fromDB: track.gainDB))")
         }
     }
 
-    // MARK: - Selector de salida con borde fino
+    // MARK: - Selector de salida (solo visible en Edición)
 
     private var outputSelectorControl: some View {
         let compactText = LiveMixerView.compactOutputLabel(for: assignment)
         let fullLabel = assignment.formattedLabel(for: device)
         let options = OutputChannelAssignment.availableOptions(for: device?.outputChannelCount ?? 0)
-        let fillColor = isInvalidRoute ? LiveTheme.accentDanger.opacity(0.20) : Color.clear
+        let fillColor = isInvalidRoute ? LiveTheme.accentDanger.opacity(0.20) : LiveTheme.controlBackground
         let borderColor = isInvalidRoute ? LiveTheme.accentDanger : LiveTheme.borderSubtle
-        let foregroundColor = isInvalidRoute
-            ? LiveTheme.accentDanger
-            : (store.isLiveModeActive ? LiveTheme.textSecondary : LiveTheme.textPrimary)
+        let foregroundColor = isInvalidRoute ? LiveTheme.accentDanger : LiveTheme.textPrimary
 
-        return Group {
-            if store.isLiveModeActive {
-                Button {
-                    showLiveModeOutputPopover = true
-                } label: {
-                    outputPillContent(text: compactText, isLocked: true)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .padding(.horizontal, 3)
-                    .background(
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .fill(fillColor)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .strokeBorder(borderColor, lineWidth: 1)
-                    )
-                    .foregroundStyle(foregroundColor)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .popover(isPresented: $showLiveModeOutputPopover) {
-                    Text("Salida bloqueada en Modo en vivo.\nDesactiva «Modo en vivo» para cambiar la ruta de «\(track.name)».")
-                        .font(LiveTypography.bodySmallRegular)
-                        .padding(10)
-                        .frame(width: 240)
-                }
-                .help("Salida bloqueada en Modo en vivo: \(fullLabel)")
-                .accessibilityLabel("Salida de \(track.name) bloqueada en Modo en vivo")
-                .accessibilityValue(fullLabel)
-            } else {
-                Menu {
-                    if !options.stereoPairs.isEmpty {
-                        Section("Pares estéreo") {
-                            ForEach(options.stereoPairs, id: \.self) { opt in
-                                Button {
-                                    Task { await store.setTrackOutput(opt, for: track.id) }
-                                } label: {
-                                    if opt == assignment {
-                                        Label(opt.formattedLabel(for: device), systemImage: "checkmark")
-                                    } else {
-                                        Text(opt.formattedLabel(for: device))
-                                    }
-                                }
+        return Menu {
+            if !options.stereoPairs.isEmpty {
+                Section("Pares estéreo") {
+                    ForEach(options.stereoPairs, id: \.self) { opt in
+                        Button {
+                            Task { await store.setTrackOutput(opt, for: track.id) }
+                        } label: {
+                            if opt == assignment {
+                                Label(opt.formattedLabel(for: device), systemImage: "checkmark")
+                            } else {
+                                Text(opt.formattedLabel(for: device))
                             }
                         }
                     }
-
-                    if !options.monoChannels.isEmpty {
-                        Section("Salidas mono") {
-                            ForEach(options.monoChannels, id: \.self) { opt in
-                                Button {
-                                    Task { await store.setTrackOutput(opt, for: track.id) }
-                                } label: {
-                                    if opt == assignment {
-                                        Label(opt.formattedLabel(for: device), systemImage: "checkmark")
-                                    } else {
-                                        Text(opt.formattedLabel(for: device))
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    Divider()
-
-                    Button {
-                        Task { await store.setTrackOutput(.unassigned, for: track.id) }
-                    } label: {
-                        if assignment == .unassigned {
-                            Label("Sin salida", systemImage: "checkmark")
-                        } else {
-                            Text("Sin salida")
-                        }
-                    }
-                } label: {
-                    outputPillContent(text: compactText, isLocked: false)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .padding(.horizontal, 3)
-                    .background(
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .fill(fillColor)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .strokeBorder(borderColor, lineWidth: 1)
-                    )
-                    .foregroundStyle(foregroundColor)
-                    .contentShape(Rectangle())
                 }
-                .menuStyle(.button)
-                .buttonStyle(.plain)
-                .menuIndicator(.hidden)
-                .help(
-                    isInvalidRoute
-                        ? "La salida «\(fullLabel)» no existe en esta interfaz; la pista queda en silencio. Pulsa para elegir otra salida."
-                        : "Salida de \(track.name): \(fullLabel). Pulsa para cambiar."
-                )
-                .accessibilityLabel("Salida de \(track.name)")
-                .accessibilityValue(fullLabel)
             }
+
+            if !options.monoChannels.isEmpty {
+                Section("Salidas mono") {
+                    ForEach(options.monoChannels, id: \.self) { opt in
+                        Button {
+                            Task { await store.setTrackOutput(opt, for: track.id) }
+                        } label: {
+                            if opt == assignment {
+                                Label(opt.formattedLabel(for: device), systemImage: "checkmark")
+                            } else {
+                                Text(opt.formattedLabel(for: device))
+                            }
+                        }
+                    }
+                }
+            }
+
+            Divider()
+
+            Button {
+                Task { await store.setTrackOutput(.unassigned, for: track.id) }
+            } label: {
+                if assignment == .unassigned {
+                    Label("Sin salida", systemImage: "checkmark")
+                } else {
+                    Text("Sin salida")
+                }
+            }
+        } label: {
+            outputPillContent(text: compactText)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(.horizontal, 4)
+                .background(
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(fillColor)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .strokeBorder(borderColor, lineWidth: isInvalidRoute ? 1 : 0.5)
+                )
+                .foregroundStyle(foregroundColor)
+                .contentShape(Rectangle())
         }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .help(
+            isInvalidRoute
+                ? "La salida «\(fullLabel)» no existe en esta interfaz; la pista queda en silencio. Pulsa para elegir otra salida."
+                : "Salida de \(track.name): \(fullLabel). Pulsa para cambiar."
+        )
+        .accessibilityLabel("Salida de \(track.name)")
+        .accessibilityValue(fullLabel)
     }
 
-    private func outputPillContent(text: String, isLocked: Bool) -> some View {
-        HStack(spacing: 1.5) {
+    private func outputPillContent(text: String) -> some View {
+        HStack(spacing: 2) {
             if isInvalidRoute {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.system(size: 9))
                     .foregroundStyle(LiveTheme.accentDanger)
-            } else if isLocked {
-                Image(systemName: "lock.fill")
-                    .font(.system(size: 8.5))
-                    .foregroundStyle(LiveTheme.textMuted)
             }
             Text(text)
                 .font(LiveTypography.microNumericBold)
                 .lineLimit(1)
                 .truncationMode(.tail)
             Spacer(minLength: 0)
-            if !isLocked {
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 7.5, weight: .bold))
-                    .foregroundStyle(isInvalidRoute ? LiveTheme.accentDanger : LiveTheme.textMuted)
-            }
+            Image(systemName: "chevron.down")
+                .font(.system(size: 7.5, weight: .bold))
+                .foregroundStyle(isInvalidRoute ? LiveTheme.accentDanger : LiveTheme.textMuted)
         }
         .frame(maxWidth: .infinity)
     }
 
-    // MARK: - Pie con nombre en blanco (13 pt, hasta 2 líneas; menú de tipo al clic) + barra de 4 pt
+    // MARK: - Pie con nombre en blanco (13 pt, hasta 2 líneas; menú de tipo al clic) + línea de 3 pt
 
     /// Una palabra larga («Indicaciones») no cabe en un canal angosto y se partiría en dos líneas: conserva la letra condensada.
     private var nameNeedsCondensedFont: Bool {
@@ -751,7 +808,7 @@ struct TrackChannelStripView: View {
     }
 
     private var instrumentFooter: some View {
-        VStack(spacing: 2) {
+        VStack(spacing: 3) {
             if isCueChannel {
                 trackNameText
                     .help("\(track.name) — Tipo: Guía • Voz. Canal de Indicaciones: cuenta como Guía y sigue sonando durante el fade musical.")
@@ -801,20 +858,20 @@ struct TrackChannelStripView: View {
                 trackNameText
             }
 
-            // Línea de 4 pt con el color del instrumento
-            Rectangle()
+            // Línea de 3 pt con el color del instrumento
+            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
                 .fill(
                     hasDiskError
                         ? LiveTheme.accentDanger
                         : categoryColor.opacity(isSilencedByOtherSolo || track.isMuted ? 0.35 : 1.0)
                 )
-                .frame(height: 4)
+                .frame(height: 3)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
-// MARK: - Canal vertical del MAESTRO fijo a la derecha (en verde, alineado píxel a píxel con los canales)
+// MARK: - Canal vertical del MAESTRO fijo a la derecha (en verde menta, alineado píxel a píxel con los canales)
 
 struct MasterChannelStripView: View {
     @Bindable var store: AppSessionStore
@@ -825,26 +882,41 @@ struct MasterChannelStripView: View {
 
     @State private var isDraggingMaster = false
 
-    var body: some View {
-        VStack(spacing: metrics.stripSpacing) {
-            // 1) Encabezado de altura exactamente igual al bloque de ganancia de las pistas
-            VStack(spacing: 1) {
-                Text(store.isMasterMuted ? "SILENCIO" : "MAESTRO")
-                    .font(LiveTypography.microHeavy)
-                    .foregroundStyle(store.isMasterMuted ? LiveTheme.accentDanger : LiveTheme.accentPlay)
-                    .lineLimit(1)
-                Image(systemName: store.isMasterMuted ? "speaker.slash.fill" : "speaker.wave.3.fill")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(store.isMasterMuted ? LiveTheme.accentDanger : LiveTheme.accentPlay)
-            }
-            .frame(height: metrics.stripHeaderHeight, alignment: .center)
+    private var masterVolumeDBLabel: some View {
+        Text(TimeFormatting.decibels(forLinearGain: store.masterVolume))
+            .font(isDraggingMaster ? LiveTypography.channelDBActive : LiveTypography.channelDBSemibold)
+            .foregroundStyle(store.isMasterMuted ? LiveTheme.accentDanger : LiveTheme.accentGreen)
+            .lineLimit(1)
+            .frame(height: metrics.dbLabelHeight)
+    }
 
-            // 2) Fader maestro + Escala + Medidor (exactamente alineados con los faders de pista)
-            //    Ancho interno = 30 + 2 + 22 + 2 + 14 = 70 pt (centrado en stripWidth = 86).
+    var body: some View {
+        // Identidad estructural estable al cambiar de modo (el fader y medidor maestro jamás se reinician).
+        VStack(spacing: metrics.stripSpacing) {
+            // Bloque 1: En vivo -> valor dB en verde menta; Edición -> icono de estado (sin repetir «MAESTRO»).
+            if store.isLiveModeActive {
+                masterVolumeDBLabel
+            } else {
+                VStack(spacing: 2) {
+                    Image(systemName: store.isMasterMuted ? "speaker.slash.fill" : "speaker.wave.3.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(store.isMasterMuted ? LiveTheme.accentDanger : LiveTheme.accentGreen)
+                    if store.isMasterMuted {
+                        Text("SILENCIO")
+                            .font(LiveTypography.microHeavy)
+                            .foregroundStyle(LiveTheme.accentDanger)
+                            .lineLimit(1)
+                    }
+                }
+                .frame(height: metrics.stripHeaderHeight, alignment: .center)
+            }
+
+            // Bloque 2 (identidad fija): Fader maestro + Escala + Medidor real único (sin medidor estéreo falso).
+            // Ancho interno = 30 + 2 + 22 + 2 + 14 = 70 pt (centrado en stripWidth = 86).
             HStack(alignment: .top, spacing: 2) {
                 VerticalConsoleFader(
                     linearValue: store.masterVolume,
-                    accentColor: store.isMasterMuted ? LiveTheme.textMuted : LiveTheme.accentPlay,
+                    accentColor: store.isMasterMuted ? LiveTheme.textMuted : LiveTheme.accentGreen,
                     isDragging: $isDraggingMaster,
                     accessibilityLabel: "Fader maestro",
                     onChange: { newLinear in
@@ -861,93 +933,73 @@ struct MasterChannelStripView: View {
 
                 IsolatedMasterMeterBar(
                     meterStore: meterStore,
-                    height: metrics.faderHeight
+                    height: metrics.faderHeight,
+                    isMuted: store.isMasterMuted
                 )
                 .frame(width: 14, height: metrics.faderHeight)
             }
             .frame(height: metrics.faderHeight)
 
-            // 3) Lectura dB (12 pt, misma altura que pistas)
-            Text(TimeFormatting.decibels(forLinearGain: store.masterVolume))
-                .font(isDraggingMaster ? LiveTypography.channelDBActive : LiveTypography.channelDBSemibold)
-                .foregroundStyle(isDraggingMaster ? LiveTheme.accentPlay : LiveTheme.textPrimary)
-                .lineLimit(1)
-                .frame(height: metrics.dbLabelHeight)
+            // Bloque 3 (solo en Edición): lectura dB en verde menta debajo del fader.
+            if !store.isLiveModeActive {
+                masterVolumeDBLabel
+            }
 
-            // 4) Mute de todo + botón rápido 0 dB (misma altura que M/S; ambos activos en Modo en vivo)
+            // Bloque 4 (identidad fija): Mute de todo y botón rápido «0 dB» (sin botón Solo inútil).
             HStack(spacing: 4) {
-                Button {
-                    Task { await store.setMasterMuted(!store.isMasterMuted) }
-                } label: {
-                    Text("M")
-                        .font(LiveTypography.muteSolo)
-                        .frame(maxWidth: .infinity, minHeight: metrics.msButtonHeight, maxHeight: metrics.msButtonHeight)
-                        .background(
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(store.isMasterMuted ? LiveTheme.accentDanger : Color.clear)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .strokeBorder(store.isMasterMuted ? LiveTheme.accentDanger : LiveTheme.borderSubtle, lineWidth: 1)
-                        )
-                        .foregroundStyle(store.isMasterMuted ? .white : LiveTheme.textSecondary)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+                ConsoleActionButton(
+                    title: "M",
+                    font: LiveTypography.muteSolo,
+                    height: metrics.msButtonHeight,
+                    isActive: store.isMasterMuted,
+                    activeBackground: LiveTheme.accentDanger,
+                    activeForeground: LiveTheme.textPrimary,
+                    action: {
+                        Task { await store.setMasterMuted(!store.isMasterMuted) }
+                    }
+                )
                 .help(store.isMasterMuted ? "Todo está en silencio. Clic para volver a oír" : "Silenciar todas las salidas (Mute del maestro)")
                 .accessibilityLabel("Silenciar todo")
                 .accessibilityValue(store.isMasterMuted ? "Activado" : "Desactivado")
 
-                Button {
-                    Task { await store.setMasterVolumeImmediately(MixerGainBounds.unity) }
-                } label: {
-                    Text("0 dB")
-                        .font(LiveTypography.channelDBActive)
-                        .frame(maxWidth: .infinity, minHeight: metrics.msButtonHeight, maxHeight: metrics.msButtonHeight)
-                        .background(
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(Color.clear)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .strokeBorder(LiveTheme.borderSubtle, lineWidth: 1)
-                        )
-                        .foregroundStyle(LiveTheme.textSecondary)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .frame(height: metrics.msButtonHeight)
+                ConsoleActionButton(
+                    title: "0 dB",
+                    font: LiveTypography.microNumericBold,
+                    height: metrics.msButtonHeight,
+                    isActive: false,
+                    activeBackground: LiveTheme.controlBackground,
+                    activeForeground: LiveTheme.textPrimary,
+                    action: {
+                        Task { await store.setMasterVolumeImmediately(MixerGainBounds.unity) }
+                    }
+                )
                 .help("Restablecer el fader maestro a 0.0 dB (también con doble clic en el fader)")
                 .accessibilityLabel("Restablecer fader maestro a 0 decibelios")
             }
             .frame(height: metrics.msButtonHeight)
 
-            // 5) Etiqueta de dispositivo (misma altura que selector de salida)
-            Text(device?.name ?? "Sin interfaz")
-                .font(LiveTypography.microMedium)
-                .foregroundStyle(LiveTheme.textMuted)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(maxWidth: .infinity, minHeight: metrics.outputButtonHeight, maxHeight: metrics.outputButtonHeight)
-                .help(device?.name ?? "Sin interfaz seleccionada")
+            // Bloque 5 (solo en Edición): etiqueta de dispositivo (misma altura que selector de salida de pistas).
+            if !store.isLiveModeActive {
+                Text(device?.name ?? "Sin interfaz")
+                    .font(LiveTypography.microMedium)
+                    .foregroundStyle(LiveTheme.textMuted)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, minHeight: metrics.outputButtonHeight, maxHeight: metrics.outputButtonHeight)
+                    .help(device?.name ?? "Sin interfaz seleccionada")
+            }
 
-            // 6) Pie del maestro en verde con línea inferior de 4 pt (misma altura que pie de pista)
-            VStack(spacing: 2) {
-                VStack(spacing: 0) {
-                    Text("MAESTRO")
-                        .font(LiveTypography.channelNameBold)
-                        .foregroundStyle(LiveTheme.accentPlay)
-                        .lineLimit(1)
-                    Text("Todas")
-                        .font(LiveTypography.microMedium)
-                        .foregroundStyle(LiveTheme.textMuted)
-                        .lineLimit(1)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+            // Bloque 6 (identidad fija): «MAESTRO» una sola vez en verde menta + línea inferior de 3 pt.
+            VStack(spacing: 3) {
+                Text("MAESTRO")
+                    .font(LiveTypography.channelNameBold)
+                    .foregroundStyle(LiveTheme.accentGreen)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
 
-                Rectangle()
-                    .fill(LiveTheme.accentPlay)
-                    .frame(height: 4)
+                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                    .fill(LiveTheme.accentGreen.opacity(store.isMasterMuted ? 0.35 : 1.0))
+                    .frame(height: 3)
             }
             .frame(maxWidth: .infinity, minHeight: metrics.footerHeight, maxHeight: metrics.footerHeight)
             .help("Fader maestro: controla el nivel de todas las salidas")
@@ -969,6 +1021,53 @@ struct MasterChannelStripView: View {
     }
 }
 
+// MARK: - Botón plano sin bordes para M, S y 0 dB con realce al pasar el cursor
+
+private struct ConsoleActionButton: View {
+    let title: String
+    let font: Font
+    let height: CGFloat
+    let isActive: Bool
+    let activeBackground: Color
+    let activeForeground: Color
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    private var fillColor: Color {
+        if isActive {
+            return activeBackground
+        }
+        return isHovered ? LiveTheme.borderSubtle : LiveTheme.controlBackground
+    }
+
+    private var foregroundColor: Color {
+        isActive ? activeForeground : LiveTheme.textPrimary
+    }
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(font)
+                .lineLimit(1)
+                .minimumScaleFactor(0.9)
+                .frame(maxWidth: .infinity, minHeight: height, maxHeight: height)
+                .background(
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(fillColor)
+                )
+                .foregroundStyle(foregroundColor)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .animation(.easeInOut(duration: 0.14), value: isActive)
+        .animation(.easeInOut(duration: 0.14), value: isHovered)
+        .onHover { hovering in
+            isHovered = hovering
+        }
+    }
+}
+
 // MARK: - Controles propios de consola (perilla de ganancia, fader plano con capuchón blanco, escala y medidores)
 
 private struct RotaryGainKnobVisual: View {
@@ -986,7 +1085,7 @@ private struct RotaryGainKnobVisual: View {
                 .overlay(
                     Circle()
                         .strokeBorder(
-                            isDragging ? LiveTheme.accentPlay : (isLocked ? LiveTheme.borderSubtle : LiveTheme.borderStrong),
+                            isDragging ? LiveTheme.accentGreen : (isLocked ? LiveTheme.borderSubtle : LiveTheme.borderStrong),
                             lineWidth: isDragging ? 1.5 : 1
                         )
                 )
@@ -997,7 +1096,7 @@ private struct RotaryGainKnobVisual: View {
                 Circle()
                     .trim(from: CGFloat(startFrac * 0.75), to: CGFloat(endFrac * 0.75))
                     .stroke(
-                        isLocked ? LiveTheme.textMuted : (gainDB > 0 ? LiveTheme.accentWarning : LiveTheme.accentPlay),
+                        isLocked ? LiveTheme.textMuted : (gainDB > 0 ? LiveTheme.accentWarning : LiveTheme.accentGreen),
                         style: StrokeStyle(lineWidth: 2.2, lineCap: .round)
                     )
                     .rotationEffect(.degrees(135))
@@ -1005,7 +1104,7 @@ private struct RotaryGainKnobVisual: View {
             }
 
             Capsule()
-                .fill(isLocked ? LiveTheme.textMuted : Color.white)
+                .fill(isLocked ? LiveTheme.textMuted : LiveTheme.textPrimary)
                 .frame(width: 2, height: 8)
                 .offset(y: -5)
                 .rotationEffect(.degrees(angleDeg))
@@ -1089,6 +1188,7 @@ private struct VerticalConsoleFader: View {
 
     @State private var dragPosition: Double?
     @State private var lastTranslationY: CGFloat = 0
+    @State private var isHovered = false
 
     private var capHeight: CGFloat { ConsoleFaderMath.faderCapHeight }
 
@@ -1101,19 +1201,19 @@ private struct VerticalConsoleFader: View {
             let trackBottomY = totalHeight - capHeight * 0.5
 
             ZStack {
-                // Carril plano alineado con el recorrido exacto
+                // Carril superior gris oscuro alineado con el recorrido exacto
                 Capsule()
-                    .fill(Color.white.opacity(0.11))
+                    .fill(LiveTheme.borderSubtle)
                     .frame(width: 5, height: max(4, usableHeight + 4))
                     .position(x: geo.size.width * 0.5, y: totalHeight * 0.5)
 
-                // Marca sutil en 0 dB
+                // Marca discreta en 0 dB
                 Rectangle()
-                    .fill(LiveTheme.textSecondary.opacity(0.55))
+                    .fill(LiveTheme.textSecondary.opacity(0.45))
                     .frame(width: 18, height: 1)
                     .position(x: geo.size.width * 0.5, y: unityY)
 
-                // Color del instrumento debajo del capuchón
+                // Carril inferior con el color del instrumento debajo del capuchón
                 let fillHeight = max(0, trackBottomY - capCenterY)
                 if fillHeight > 1 {
                     Capsule()
@@ -1122,22 +1222,29 @@ private struct VerticalConsoleFader: View {
                         .position(x: geo.size.width * 0.5, y: trackBottomY - fillHeight * 0.5)
                 }
 
-                // Capuchón blanco plano con línea central blanca pura para referencia exacta de posición
+                // Control deslizante blanco minimalista con línea central nítida de referencia exacta
                 RoundedRectangle(cornerRadius: 3, style: .continuous)
-                    .fill(Color(white: 0.84))
+                    .fill(LiveTheme.textPrimary.opacity(isHovered || isDragging ? 0.90 : 0.84))
                     .frame(width: 22, height: capHeight)
                     .overlay(
                         RoundedRectangle(cornerRadius: 3, style: .continuous)
-                            .strokeBorder(isDragging ? LiveTheme.accentPlay : Color.black.opacity(0.35), lineWidth: isDragging ? 1.5 : 1)
+                            .strokeBorder(
+                                isDragging ? LiveTheme.accentGreen : LiveTheme.canvasBackground.opacity(0.45),
+                                lineWidth: isDragging ? 1.5 : 1
+                            )
                     )
                     .overlay(
                         Rectangle()
-                            .fill(Color.white)
+                            .fill(LiveTheme.textPrimary)
                             .frame(width: 18, height: 2)
                     )
                     .position(x: geo.size.width * 0.5, y: capCenterY)
             }
             .contentShape(Rectangle())
+            .onHover { hovering in
+                isHovered = hovering
+            }
+            .animation(.easeInOut(duration: 0.14), value: isHovered)
             .gesture(
                 DragGesture(minimumDistance: ConsoleFaderMath.minimumDragDistance)
                     .onChanged { value in
@@ -1227,9 +1334,16 @@ private struct IsolatedTrackMeterBar: View {
     let trackIndex: Int
     let trackName: String
     let height: CGFloat
+    let isMuted: Bool
+    let isSilencedByOtherSolo: Bool
 
     var body: some View {
-        let level = meterStore.level(forTrackIndex: trackIndex)
+        let rawLevel = meterStore.level(forTrackIndex: trackIndex)
+        let level = LiveMixerView.effectiveMeterPeak(
+            rawPeak: rawLevel,
+            isMuted: isMuted,
+            isSilencedByOtherSolo: isSilencedByOtherSolo
+        )
         let clipped = meterStore.isClipped(trackIndex: trackIndex)
         MeterBarVisual(
             linearPeak: level,
@@ -1243,14 +1357,19 @@ private struct IsolatedTrackMeterBar: View {
     }
 }
 
-/// Medidor post-fader aislado del maestro: solo observa `meterStore` (E4).
+/// Medidor post-fader aislado del maestro (único medidor real del motor): solo observa `meterStore` (E4).
 private struct IsolatedMasterMeterBar: View {
     let meterStore: ConsoleMeterStore
     let height: CGFloat
+    let isMuted: Bool
 
     var body: some View {
+        let level = LiveMixerView.effectiveMeterPeak(
+            rawPeak: meterStore.masterLevel,
+            isMuted: isMuted
+        )
         MeterBarVisual(
-            linearPeak: meterStore.masterLevel,
+            linearPeak: level,
             isClipped: meterStore.masterClipped,
             height: height,
             clipAccessibilityLabel: "Indicador de saturación del maestro",
@@ -1273,24 +1392,27 @@ struct MeterBarVisual: View {
     var body: some View {
         let capHalf = ConsoleFaderMath.faderCapHeight * 0.5
         let usable = ConsoleFaderMath.usableTravel(forHeight: height)
-        let fillHeight = ConsoleFaderMath.meterFillHeight(forLinearPeak: linearPeak, totalHeight: height)
+        let safePeak = (linearPeak.isFinite && linearPeak > 0.0005) ? linearPeak : 0.0
+        let fillHeight = safePeak > 0.0
+            ? ConsoleFaderMath.meterFillHeight(forLinearPeak: safePeak, totalHeight: height)
+            : 0.0
         let zeroMarkYInBar = ConsoleFaderMath.yCoordinate(forDecibels: 0.0, totalHeight: height) - capHalf
-        let clipLit = isClipped || MixerGainBounds.isOverZeroDB(linearPeak)
+        let clipLit = isClipped || MixerGainBounds.isOverZeroDB(safePeak)
         let clipHeight = max(5, capHalf - 1.5)
 
         ZStack(alignment: .top) {
             // Barra de medidor alineada exactamente de `y = capHalf` (+6 dB) a `y = height - capHalf` (-∞)
             ZStack(alignment: .bottom) {
                 RoundedRectangle(cornerRadius: 2, style: .continuous)
-                    .fill(Color.white.opacity(0.06))
+                    .fill(LiveTheme.controlBackground.opacity(0.65))
                     .frame(height: usable)
 
                 if fillHeight > 0.5 {
-                    // Bandas planas de nivel: verde hasta -3 dB, naranja de -3 a 0 dB, rojo >= 0 dB
+                    // Bandas planas de nivel: verde hasta -3 dB, ámbar de -3 a 0 dB, rojo >= 0 dB
                     let minus3YInBar = ConsoleFaderMath.yCoordinate(forDecibels: -3.0, totalHeight: height) - capHalf
                     let redH = max(0, min(usable, zeroMarkYInBar))
-                    let orangeH = max(0, min(usable - redH, minus3YInBar - redH))
-                    let greenH = max(0, usable - redH - orangeH)
+                    let amberH = max(0, min(usable - redH, minus3YInBar - redH))
+                    let greenH = max(0, usable - redH - amberH)
 
                     VStack(spacing: 0) {
                         Rectangle()
@@ -1298,9 +1420,9 @@ struct MeterBarVisual: View {
                             .frame(height: redH)
                         Rectangle()
                             .fill(LiveTheme.accentWarning)
-                            .frame(height: orangeH)
+                            .frame(height: amberH)
                         Rectangle()
-                            .fill(LiveTheme.accentPlay)
+                            .fill(LiveTheme.accentGreen)
                             .frame(height: greenH)
                     }
                     .frame(height: usable)
@@ -1314,7 +1436,7 @@ struct MeterBarVisual: View {
                 VStack(spacing: 0) {
                     Color.clear.frame(height: max(0, zeroMarkYInBar - 0.5))
                     Rectangle()
-                        .fill(Color.white.opacity(0.40))
+                        .fill(LiveTheme.textPrimary.opacity(0.40))
                         .frame(height: 1)
                     Spacer(minLength: 0)
                 }
@@ -1333,12 +1455,12 @@ struct MeterBarVisual: View {
                 onClearClip()
             } label: {
                 RoundedRectangle(cornerRadius: 2, style: .continuous)
-                    .fill(clipLit ? LiveTheme.accentDanger : Color.white.opacity(0.06))
+                    .fill(clipLit ? LiveTheme.accentDanger : LiveTheme.controlBackground.opacity(0.65))
                     .frame(maxWidth: .infinity)
                     .frame(height: clipHeight)
                     .overlay(
                         RoundedRectangle(cornerRadius: 2, style: .continuous)
-                            .strokeBorder(clipLit ? Color.white.opacity(0.75) : LiveTheme.borderSubtle, lineWidth: 0.75)
+                            .strokeBorder(clipLit ? LiveTheme.textPrimary.opacity(0.75) : LiveTheme.borderSubtle, lineWidth: 0.75)
                     )
                     .contentShape(Rectangle())
             }
@@ -1385,7 +1507,7 @@ private struct TemplateConflictResolutionSheet: View {
                                 } label: {
                                     HStack(spacing: 8) {
                                         Image(systemName: selected == option.assignment ? "largecircle.fill.circle" : "circle")
-                                            .foregroundStyle(selected == option.assignment ? LiveTheme.accentPlay : LiveTheme.textMuted)
+                                            .foregroundStyle(selected == option.assignment ? LiveTheme.accentGreen : LiveTheme.textMuted)
                                         Text(option.assignment.formattedLabel(for: device))
                                             .font(LiveTypography.bodySmallNumeric)
                                         Text("(\(option.trackNames.joined(separator: ", ")))")
@@ -1397,7 +1519,7 @@ private struct TemplateConflictResolutionSheet: View {
                                     .padding(8)
                                     .background(
                                         RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                            .fill(selected == option.assignment ? LiveTheme.accentPlay.opacity(0.14) : LiveTheme.elevatedSurface)
+                                            .fill(selected == option.assignment ? LiveTheme.accentGreen.opacity(0.14) : LiveTheme.elevatedSurface)
                                     )
                                     .contentShape(Rectangle())
                                 }
@@ -1429,7 +1551,7 @@ private struct TemplateConflictResolutionSheet: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(LiveTheme.accentPlay)
+                .tint(LiveTheme.accentGreen)
             }
         }
         .padding(20)

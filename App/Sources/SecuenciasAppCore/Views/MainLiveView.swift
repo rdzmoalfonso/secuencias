@@ -129,6 +129,10 @@ public struct MainLiveView: View {
 
     @State private var isLibraryPresented = false
     @State private var measuredContainerSize: CGSize?
+    @AppStorage(LiveLayoutMetrics.waveformSplitRatioStorageKey)
+    private var storedWaveformSplitRatio: Double = LiveLayoutMetrics.defaultWaveformSplitRatio
+    @State private var dragStartSplitRatio: Double?
+    @State private var draggingSplitRatio: Double?
 
     public init(
         store: AppSessionStore,
@@ -156,7 +160,9 @@ public struct MainLiveView: View {
         return LiveLayoutMetrics.compute(
             availableWidth: referenceSize.width,
             availableHeight: referenceSize.height,
-            noticeCount: visibleNoticeCount
+            noticeCount: visibleNoticeCount,
+            waveformSplitRatio: draggingSplitRatio ?? storedWaveformSplitRatio,
+            isLiveMode: store.isLiveModeActive
         )
     }
 
@@ -196,9 +202,38 @@ public struct MainLiveView: View {
                 WaveformTimelineView(store: store, metrics: metrics)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                Rectangle()
-                    .fill(LiveTheme.borderSubtle)
-                    .frame(height: 1)
+                // Separador arrastrable entre forma de onda y mezclador (doble clic restablece ~41 % / ~45 %)
+                WaveformMixerSplitterView(
+                    metrics: metrics,
+                    coordinateSpaceName: MasterStripFramePreferenceKey.coordinateSpaceName,
+                    onDragChanged: { verticalDelta in
+                        let startRatio: Double
+                        if let existing = dragStartSplitRatio {
+                            startRatio = existing
+                        } else {
+                            startRatio = metrics.waveformSplitRatio
+                            dragStartSplitRatio = startRatio
+                        }
+                        draggingSplitRatio = metrics.adjustedSplitRatio(
+                            from: startRatio,
+                            verticalDelta: verticalDelta
+                        )
+                    },
+                    onDragEnded: {
+                        if let finalRatio = draggingSplitRatio {
+                            storedWaveformSplitRatio = finalRatio
+                        }
+                        dragStartSplitRatio = nil
+                        draggingSplitRatio = nil
+                    },
+                    onReset: {
+                        dragStartSplitRatio = nil
+                        draggingSplitRatio = nil
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            storedWaveformSplitRatio = LiveLayoutMetrics.defaultWaveformSplitRatio
+                        }
+                    }
+                )
 
                 // Franja 4: mezclador plano a todo el ancho de la ventana (con MAESTRO fijo a la derecha)
                 LiveMixerView(store: store, metrics: metrics)

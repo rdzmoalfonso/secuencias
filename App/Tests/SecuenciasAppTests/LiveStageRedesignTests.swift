@@ -403,8 +403,9 @@ final class LiveStageRedesignTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(w17, LiveLayoutMetrics.minTrackStripWidth)
             XCTAssertLessThanOrEqual(w17, LiveLayoutMetrics.maxTrackStripWidth)
 
-            // Con menos pistas el canal crece hasta 96 pt.
-            XCTAssertEqual(metrics.trackStripWidth(forTrackCount: 8), LiveLayoutMetrics.maxTrackStripWidth)
+            // Con menos pistas los canales se reparten todo el ancho, sin hueco antes del maestro.
+            XCTAssertGreaterThan(metrics.trackStripWidth(forTrackCount: 8), LiveLayoutMetrics.maxTrackStripWidth)
+            XCTAssertLessThan(metrics.remainingGapBeforeMaster(forTrackCount: 8), 1)
             // Con 18+ pistas nunca baja del mínimo y requiere desplazamiento horizontal.
             XCTAssertEqual(metrics.trackStripWidth(forTrackCount: 18, hasDirectionGroupSeparator: true), LiveLayoutMetrics.minTrackStripWidth)
             XCTAssertFalse(metrics.fitsAllTracksWithoutHorizontalScroll(trackCount: 18, hasDirectionGroupSeparator: true))

@@ -19,6 +19,14 @@ Pedido por el usuario el 27 de diciembre. Especificación, imagen y encargos por
 - Claude corrigió después de Antigravity: errores de compilación, y acciones de las etiquetas que podían usar una copia vieja de la indicación.
 - No usar `ViewThatFits` ni calcular huellas SHA en vistas que siguen la posición: costaban unos 12 puntos de CPU al reproducir. Ver `MusicalStatusDensity`.
 
+### Parte 3 · Mezclador, En vivo y separador (probada con audio simulado)
+
+- Los canales ocupan todo el ancho hasta el maestro. En vivo oculta ganancia, salida y selección; reaparecen en Edición.
+- Separador arrastrable entre onda y mezclador (`WaveformMixerSplitterView`), guardado en `secuencias.layout.waveformSplitRatio`; doble clic lo restablece.
+- Claude corrigió después de Antigravity: canales en puntos enteros (`trackStripWidths`), pie más alto para nombres de dos renglones y la ventana de prueba a 2560, que se recortaba al tamaño de la pantalla.
+- Dos pruebas anteriores se actualizaron por el cambio pedido: tope de 96 pt por canal y recorrido del fader en Edición con 2 avisos (ahora mínimo 90 pt; en En vivo, 180 pt).
+- Sin comprobar: el arrastre del separador con ratón real y el audio en una interfaz física.
+
 ## 26 de diciembre de 2026 · hechos por Claude
 
 ### Indicaciones con ordinales

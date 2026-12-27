@@ -189,10 +189,16 @@ final class Round1CorrectionsTests: XCTestCase {
             700.0,
             "La vista a 1120 de ancho con 16 pistas y 2 avisos requiere \(requiredAt1120) pt y NO cabe en 700 pt"
         )
+        // Proporción inicial pedida (41 % onda, 45 % mezclador): en Edición el fader conserva 90 pt útiles y
+        // en En vivo recibe el alto de la ganancia y el selector de salida.
+        XCTAssertGreaterThanOrEqual(metrics1440Actual.faderUsableTravel, 90.0)
+        let metrics1440Live = LiveLayoutMetrics.compute(
+            availableWidth: 1440, availableHeight: 790, noticeCount: noticeCount, isLiveMode: true
+        )
         XCTAssertGreaterThanOrEqual(
-            metrics1440Actual.faderUsableTravel,
+            metrics1440Live.faderUsableTravel,
             180.0,
-            "A 1440x790 con 2 avisos el espacio recuperado debe ampliar el recorrido útil del fader"
+            "A 1440x790 con 2 avisos el espacio recuperado en En vivo debe ampliar el recorrido útil del fader"
         )
 
         // También verificar que sin avisos (0 avisos) sigue cabiendo sin recortes en ambos tamaños
