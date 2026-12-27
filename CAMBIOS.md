@@ -4,6 +4,9 @@ Leer antes de empezar un encargo. Lo más reciente va arriba. Partir siempre de 
 
 ## 26 de diciembre de 2026 · hechos por Claude
 
+### Avisos al pie
+- `MainLiveView.noticesFooter`: todos los avisos (alertas, cruce de salidas y confirmar cambio de canción) van debajo del mezclador, no arriba. Petición del usuario.
+
 ### Lo borrado dejaba sonando su conteo
 - La pista nueva de indicaciones se aplica al **pausar o detener** (antes solo al detener) y `startPlayback()` espera la que esté en proceso. No quitar esa espera: sin ella se reproduce la pista vieja. En Modo en vivo no se espera nada.
 - Hoja: una indicación nueva cerca del inicio empieza con opciones que caben, y los avisos de «no cabe» son uno solo con «Ajustar para que quepa».

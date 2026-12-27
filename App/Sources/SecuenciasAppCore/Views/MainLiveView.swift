@@ -162,27 +162,6 @@ public struct MainLiveView: View {
                     .fill(store.isLiveModeActive ? LiveTheme.accentLive.opacity(0.75) : LiveTheme.borderSubtle)
                     .frame(height: 1)
 
-                // Banda de alertas operativas compactas en una línea (R3 / R4 / Punto 2)
-                if !store.alerts.isEmpty {
-                    alertsStrip(metrics: metrics)
-                        .padding(.horizontal, metrics.outerHorizontalPadding)
-                        .padding(.top, metrics.noticeTopPadding)
-                }
-
-                // Aviso C3 compacto de una línea cuando Click o Guía comparten salida con música
-                if let overlap = store.cueMusicOverlap {
-                    cueMusicOverlapBanner(overlap, metrics: metrics)
-                        .padding(.horizontal, metrics.outerHorizontalPadding)
-                        .padding(.top, metrics.noticeTopPadding)
-                }
-
-                // Aviso compacto de una línea de segunda pulsación al cambiar de canción en reproducción (R5)
-                if let pending = store.pendingSongSwitch {
-                    pendingSongSwitchBanner(pending, metrics: metrics)
-                        .padding(.horizontal, metrics.outerHorizontalPadding)
-                        .padding(.top, metrics.noticeTopPadding)
-                }
-
                 // Sección intermedia plana: Setlist/Biblioteca | línea 1 pt | Forma de onda + regla
                 HStack(alignment: .top, spacing: 0) {
                     leftSidebar(metrics: metrics)
@@ -196,7 +175,6 @@ public struct MainLiveView: View {
                     WaveformTimelineView(store: store, metrics: metrics)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .padding(.top, visibleNoticeCount > 0 ? metrics.noticeTopPadding : 0)
                 .frame(maxHeight: .infinity)
 
                 Rectangle()
@@ -206,6 +184,9 @@ public struct MainLiveView: View {
                 // Mezclador plano a todo el ancho de la ventana (con MAESTRO fijo a la derecha)
                 LiveMixerView(store: store, metrics: metrics)
                     .layoutPriority(1)
+
+                // Avisos al pie, para que la reproducción y la onda no se muevan cuando aparece uno.
+                noticesFooter(metrics: metrics)
             }
 
             // Superposición de progreso de importación (fuera del hilo principal)
@@ -315,6 +296,36 @@ public struct MainLiveView: View {
         }
         .onDisappear {
             removeKeyboardShortcutsMonitor()
+        }
+    }
+
+    @ViewBuilder
+    private func noticesFooter(metrics: LiveLayoutMetrics) -> some View {
+        if visibleNoticeCount > 0 {
+            VStack(spacing: 0) {
+                // Banda de alertas operativas compactas en una línea (R3 / R4 / Punto 2)
+                if !store.alerts.isEmpty {
+                    alertsStrip(metrics: metrics)
+                        .padding(.horizontal, metrics.outerHorizontalPadding)
+                        .padding(.top, metrics.noticeTopPadding)
+                }
+
+                // Aviso C3 compacto de una línea cuando Click o Guía comparten salida con música
+                if let overlap = store.cueMusicOverlap {
+                    cueMusicOverlapBanner(overlap, metrics: metrics)
+                        .padding(.horizontal, metrics.outerHorizontalPadding)
+                        .padding(.top, metrics.noticeTopPadding)
+                }
+
+                // Aviso compacto de una línea de segunda pulsación al cambiar de canción en reproducción (R5)
+                if let pending = store.pendingSongSwitch {
+                    pendingSongSwitchBanner(pending, metrics: metrics)
+                        .padding(.horizontal, metrics.outerHorizontalPadding)
+                        .padding(.top, metrics.noticeTopPadding)
+                }
+            }
+            .padding(.bottom, metrics.noticeTopPadding)
+            .background(LiveTheme.canvasBackground)
         }
     }
 
