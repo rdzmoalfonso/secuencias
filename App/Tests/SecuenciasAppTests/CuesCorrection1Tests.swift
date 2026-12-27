@@ -43,37 +43,18 @@ final class CuesCorrection1Tests: XCTestCase {
             (44_100, 1),
             (44_100, 2),
             (48_000, 1),
-            (48_000, 2)
+            (48_000, 2),
+            (48_000, 6),
+            (96_000, 18)
         ]
 
-        let targetFormat = try XCTUnwrap(
-            AVAudioFormat(
-                commonFormat: .pcmFormatFloat32,
-                sampleRate: LibraryAudioFormat.sampleRate,
-                channels: 1,
-                interleaved: false
-            )
-        )
-
         for cfg in configs {
-            let hwFormat = try XCTUnwrap(
-                AVAudioFormat(
-                    commonFormat: .pcmFormatFloat32,
-                    sampleRate: cfg.sampleRate,
-                    channels: cfg.channels,
-                    interleaved: false
-                )
-            )
-            let converter = try XCTUnwrap(AVAudioConverter(from: hwFormat, to: targetFormat))
+            let layout = try XCTUnwrap(AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | UInt32(cfg.channels)))
+            let hwFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: cfg.sampleRate, interleaved: false, channelLayout: layout)
             let storage = CueVoiceCaptureStorage()
 
             // Usar el MISMO callback que instala `CueVoiceRecorder.startRecording`.
-            let tapBlock = CueVoiceAudioCallbacks.makeCaptureTapBlock(
-                hardwareFormat: hwFormat,
-                targetFormat: targetFormat,
-                converter: converter,
-                storage: storage
-            )
+            let tapBlock = CueVoiceAudioCallbacks.makeCaptureTapBlock(storage: storage)
 
             // Generar 2 bloques de señal sinusoidal de 440 Hz.
             let framesPerBlock: AVAudioFrameCount = 2_048
@@ -122,7 +103,8 @@ final class CuesCorrection1Tests: XCTestCase {
             wait(for: [done], timeout: 5.0)
             XCTAssertTrue(box.ranOffMainThread, "El tap debe ejecutarse en un hilo de fondo, no en el hilo principal")
 
-            let captured = storage.drainSamples()
+            let raw = try XCTUnwrap(storage.drain(channel: nil))
+            let captured = CueVoiceAudioCallbacks.convertToLibraryRate(raw.samples, from: cfg.sampleRate)
             let expectedApprox = Int((Double(Int(framesPerBlock) * buffers.count) * (48_000.0 / cfg.sampleRate)).rounded())
             XCTAssertGreaterThan(captured.count, expectedApprox - 512, "Debe convertir las muestras a 48 kHz mono (\(cfg))")
             XCTAssertLessThan(captured.count, expectedApprox + 512)

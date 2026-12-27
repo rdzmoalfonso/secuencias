@@ -513,6 +513,59 @@ public extension AppSessionStore {
         }
     }
 
+    @discardableResult
+    func renameCustomPhrase(id: UUID, to newName: String) async -> Bool {
+        guard ensureEditingAllowed(action: "cambiar el nombre de una indicación") else { return false }
+        do {
+            _ = try workspace.cues.renameCustomPhrase(id: id, newName: newName)
+            syncCueStateForCurrentSong(resetUndo: false)
+            return true
+        } catch {
+            presentErrorAlert(kind: .cueRenderError, title: "No se pudo cambiar el nombre", error: error)
+            return false
+        }
+    }
+
+    private func songsUsingCustomPhrase(_ id: UUID) -> [Song] {
+        songs.filter { song in
+            workspace.cues.document(for: song.id).cues.contains { $0.phrase == .custom(phraseID: id) }
+        }
+    }
+
+    func songTitlesUsingCustomPhrase(_ id: UUID) -> [String] {
+        songsUsingCustomPhrase(id).map(\.title)
+    }
+
+    /// Borra una indicación propia, su audio y sus apariciones en todas las canciones.
+    @discardableResult
+    func deleteCustomPhrase(id: UUID) async -> Bool {
+        guard ensureEditingAllowed(action: "borrar indicaciones personalizadas") else { return false }
+        let affected = songsUsingCustomPhrase(id)
+        do {
+            // Comprobar todo antes de tocar nada: así no queda borrada a medias.
+            if let locked = affected.first(where: { workspace.cues.isSongCueReadOnly(for: $0.id) }) {
+                throw SequenceCoreError.invalidMetadata("Las indicaciones de «\(locked.title)» son de solo lectura; no se borró nada.")
+            }
+            for song in affected {
+                var doc = workspace.cues.document(for: song.id)
+                doc.cues.removeAll { $0.phrase == .custom(phraseID: id) }
+                _ = try workspace.cues.saveDocument(doc)
+            }
+            try workspace.cues.deleteCustomPhrase(id: id)
+        } catch {
+            syncCueStateForCurrentSong(resetUndo: false)
+            presentErrorAlert(kind: .cueRenderError, title: "No se pudo borrar la indicación", error: error)
+            return false
+        }
+        // Deshacer podría traer de vuelta una indicación cuya voz ya no existe.
+        syncCueStateForCurrentSong(resetUndo: true)
+        for song in affected where song.id == currentSong?.id || song.id == nextSong?.id {
+            scheduleCueTrackRender(for: song)
+            await waitForPendingCueRender()
+        }
+        return true
+    }
+
     func importCustomPhraseAudio(phraseID: UUID, from url: URL, trimSilence: Bool = true) async {
         guard ensureEditingAllowed(action: "importar audio de indicación") else { return }
         do {

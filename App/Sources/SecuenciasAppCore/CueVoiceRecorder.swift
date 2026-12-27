@@ -22,41 +22,102 @@ public struct AudioInputDeviceInfo: Identifiable, Equatable, Hashable, Sendable 
 
 // MARK: - Almacenamiento y callbacks no aislados al hilo principal (Swift 6 real-time safe)
 
-/// Almacén seguro entre hilos para las muestras capturadas desde el tap de `AVAudioEngine`.
+/// Almacén seguro entre hilos: guarda cada entrada de la interfaz por separado, a la frecuencia del dispositivo.
 /// Vive fuera de `@MainActor` para que el bloque de `installTap` jamás herede aislamiento al hilo principal.
 public final class CueVoiceCaptureStorage: @unchecked Sendable {
+    /// Una indicación dura segundos; el tope evita llenar la memoria si se olvida detener la grabación.
+    public static let maxSeconds: Double = 120
+
     private let lock = NSLock()
-    private var samples: [Float] = []
+    private var channels: [[Float]] = []
+    /// Mayor energía media en un bloque, por entrada: distingue una voz de un ruido constante o un golpe aislado.
+    private var loudestBlockEnergy: [Float] = []
+    private var peakSinceLastRead: [Float] = []
 
     public init() {}
 
     public func reset() {
         lock.withLock {
-            samples.removeAll(keepingCapacity: true)
+            channels = []
+            loudestBlockEnergy = []
+            peakSinceLastRead = []
         }
     }
 
-    public func append(from pointer: UnsafePointer<Float>, count: Int) {
-        guard count > 0 else { return }
+    public func append(_ buffer: AVAudioPCMBuffer) {
+        guard let data = buffer.floatChannelData else { return }
+        let count = Int(buffer.frameLength)
+        let channelCount = Int(buffer.format.channelCount)
+        let stride = buffer.stride
+        guard count > 0, channelCount > 0 else { return }
+        let maxFrames = Int(Self.maxSeconds * buffer.format.sampleRate)
+
         lock.withLock {
-            samples.reserveCapacity(samples.count + count)
-            for i in 0..<count {
-                let s = pointer[i]
-                samples.append(s.isFinite ? s : 0)
+            if channels.count != channelCount {
+                channels = Array(repeating: [], count: channelCount)
+                loudestBlockEnergy = Array(repeating: 0, count: channelCount)
+                peakSinceLastRead = Array(repeating: 0, count: channelCount)
+            }
+            guard channels[0].count < maxFrames else { return }
+            for ch in 0..<channelCount {
+                let source = data[ch]
+                var energy: Float = 0
+                var peak: Float = 0
+                channels[ch].reserveCapacity(channels[ch].count + count)
+                for i in 0..<count {
+                    let raw = source[i * stride]
+                    let value = raw.isFinite ? raw : 0
+                    channels[ch].append(value)
+                    energy += value * value
+                    peak = max(peak, abs(value))
+                }
+                loudestBlockEnergy[ch] = max(loudestBlockEnergy[ch], energy / Float(count))
+                peakSinceLastRead[ch] = max(peakSinceLastRead[ch], peak)
             }
         }
     }
 
-    public func drainSamples() -> [Float] {
+    /// Pico desde la última lectura (para el medidor). Sin entrada fija, el de la entrada con más señal.
+    public func consumeLevel(channel: Int?) -> Float {
         lock.withLock {
-            let copy = samples
-            samples.removeAll(keepingCapacity: false)
-            return copy
+            let level: Float
+            if let channel {
+                level = peakSinceLastRead.indices.contains(channel) ? peakSinceLastRead[channel] : 0
+            } else {
+                level = peakSinceLastRead.max() ?? 0
+            }
+            for i in peakSinceLastRead.indices { peakSinceLastRead[i] = 0 }
+            return level
         }
     }
 
-    public func currentSamples() -> [Float] {
-        lock.withLock { samples }
+    /// Entrega la entrada pedida o, si es `nil`, la que tuvo más señal, y vacía el almacén.
+    public func drain(channel: Int?) -> (samples: [Float], channel: Int)? {
+        lock.withLock {
+            defer {
+                channels = []
+                loudestBlockEnergy = []
+                peakSinceLastRead = []
+            }
+            guard !channels.isEmpty else { return nil }
+            let loudest = loudestBlockEnergy.indices.max { loudestBlockEnergy[$0] < loudestBlockEnergy[$1] } ?? 0
+            let chosen = channel ?? loudest
+            guard channels.indices.contains(chosen) else { return nil }
+            return (channels[chosen], chosen)
+        }
+    }
+}
+
+/// Toma terminada: voz en mono 48 kHz y de dónde salió, para poder explicarlo en pantalla.
+public struct CueVoiceTake: Sendable {
+    public let samples: [Float]
+    public let deviceName: String
+    /// Entrada de la interfaz contando desde 1.
+    public let inputNumber: Int
+    public let inputCount: Int
+
+    public var sourceLabelES: String {
+        inputCount > 1 ? "«\(deviceName)», entrada \(inputNumber)" : "«\(deviceName)»"
     }
 }
 
@@ -165,42 +226,42 @@ public final class CueVoicePreviewRenderState: @unchecked Sendable {
 /// `swift_task_isCurrentExecutor` en el hilo de audio.
 public enum CueVoiceAudioCallbacks {
     /// Crea el bloque que se entrega directamente a `AVAudioInputNode.installTap`.
-    /// No captura `self` ni ningún valor aislado al actor principal.
-    public static func makeCaptureTapBlock(
-        hardwareFormat: AVAudioFormat,
-        targetFormat: AVAudioFormat,
-        converter: AVAudioConverter,
-        storage: CueVoiceCaptureStorage
-    ) -> AVAudioNodeTapBlock {
-        let ratio = targetFormat.sampleRate / max(1.0, hardwareFormat.sampleRate)
-        return { inputBuffer, _ in
-            guard inputBuffer.frameLength > 0 else { return }
-            let outCapacity = AVAudioFrameCount(
-                max(64, Int((Double(inputBuffer.frameLength) * ratio).rounded(.up)) + 64)
-            )
-            guard let outBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCapacity) else {
-                return
-            }
+    /// No captura `self` ni ningún valor aislado al actor principal. Guarda todas las entradas sin mezclarlas:
+    /// `AVAudioConverter` descarta el sonido al pasar de más de 2 canales a mono.
+    public static func makeCaptureTapBlock(storage: CueVoiceCaptureStorage) -> AVAudioNodeTapBlock {
+        { inputBuffer, _ in storage.append(inputBuffer) }
+    }
 
-            nonisolated(unsafe) var consumed = false
-            var convError: NSError?
-            let status = converter.convert(to: outBuffer, error: &convError) { _, outStatus in
-                if consumed {
-                    outStatus.pointee = .noDataNow
-                    return nil
-                }
-                consumed = true
-                outStatus.pointee = .haveData
-                return inputBuffer
-            }
-
-            guard status != .error,
-                  outBuffer.frameLength > 0,
-                  let channelData = outBuffer.floatChannelData?[0] else {
-                return
-            }
-            storage.append(from: channelData, count: Int(outBuffer.frameLength))
+    /// Convierte una toma mono completa a 48 kHz.
+    public static func convertToLibraryRate(_ samples: [Float], from sampleRate: Double) -> [Float] {
+        guard !samples.isEmpty, sampleRate > 0, sampleRate != LibraryAudioFormat.sampleRate else { return samples }
+        guard let source = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1),
+              let target = AVAudioFormat(standardFormatWithSampleRate: LibraryAudioFormat.sampleRate, channels: 1),
+              let converter = AVAudioConverter(from: source, to: target),
+              let input = AVAudioPCMBuffer(pcmFormat: source, frameCapacity: AVAudioFrameCount(samples.count)),
+              let output = AVAudioPCMBuffer(
+                  pcmFormat: target,
+                  frameCapacity: AVAudioFrameCount(Double(samples.count) * LibraryAudioFormat.sampleRate / sampleRate) + 4_096
+              ) else {
+            return []
         }
+        input.frameLength = AVAudioFrameCount(samples.count)
+        samples.withUnsafeBufferPointer { input.floatChannelData![0].update(from: $0.baseAddress!, count: samples.count) }
+
+        nonisolated(unsafe) var consumed = false
+        nonisolated(unsafe) let feed = input
+        var error: NSError?
+        let status = converter.convert(to: output, error: &error) { _, outStatus in
+            if consumed {
+                outStatus.pointee = .endOfStream
+                return nil
+            }
+            consumed = true
+            outStatus.pointee = .haveData
+            return feed
+        }
+        guard status != .error, let data = output.floatChannelData else { return [] }
+        return Array(UnsafeBufferPointer(start: data[0], count: Int(output.frameLength)))
     }
 
     /// Callback de Core Audio (`@convention(c)`) para la escucha previa, completamente libre de aislamiento `@MainActor`.
@@ -222,6 +283,10 @@ public final class CueVoiceRecorder {
     private var captureEngine: AVAudioEngine?
     private let captureStorage = CueVoiceCaptureStorage()
     private var isRecordingActive = false
+    private var captureSampleRate: Double = LibraryAudioFormat.sampleRate
+    private var captureDeviceName = ""
+    private var captureInputCount = 0
+    private var captureChannel: Int?
 
     private var previewAudioUnit: AudioUnit?
     private var previewState: CueVoicePreviewRenderState?
@@ -275,6 +340,23 @@ public final class CueVoiceRecorder {
         return result.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 
+    /// Entrada predeterminada de macOS, o `nil` si no hay ninguna conectada.
+    public static func defaultInputDeviceUID() -> String? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var deviceID = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &deviceID
+        ) == noErr, deviceID != kAudioObjectUnknown else {
+            return nil
+        }
+        return stringProperty(kAudioDevicePropertyDeviceUID, for: deviceID)
+    }
+
     // MARK: - Permiso de micrófono (solo al pulsar Grabar, C6)
 
     public static func requestMicrophonePermissionIfNeeded() async -> Bool {
@@ -292,9 +374,17 @@ public final class CueVoiceRecorder {
 
     // MARK: - Grabación sin cambiar frecuencia del dispositivo (C6)
 
-    public func startRecording(inputDeviceUID: String?) throws {
+    /// - Parameters:
+    ///   - inputDeviceUID: interfaz elegida; `nil` usa la predeterminada de la Mac.
+    ///   - inputChannel: entrada de la interfaz contando desde 0; `nil` elige la que tenga más señal.
+    public func startRecording(inputDeviceUID: String?, inputChannel: Int? = nil) throws {
         stopPreview()
         guard !isRecordingActive else { return }
+
+        guard let effectiveUID = inputDeviceUID ?? Self.defaultInputDeviceUID(),
+              let deviceInfo = Self.availableInputDevices().first(where: { $0.uid == effectiveUID }) else {
+            throw SequenceCoreError.audioBackendFailed("No hay ningún micrófono o interfaz con entradas conectado a la Mac.")
+        }
 
         let engine = AVAudioEngine()
         let inputNode = engine.inputNode
@@ -322,43 +412,46 @@ public final class CueVoiceRecorder {
             throw SequenceCoreError.audioBackendFailed("La entrada de audio seleccionada no tiene formato válido.")
         }
 
-        guard let targetFormat = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: LibraryAudioFormat.sampleRate,
-            channels: 1,
-            interleaved: false
-        ) else {
-            throw SequenceCoreError.audioBackendFailed("No se pudo preparar el formato interno mono de 48 kHz.")
-        }
-
-        guard let converter = AVAudioConverter(from: hardwareFormat, to: targetFormat) else {
-            throw SequenceCoreError.audioBackendFailed("No se pudo convertir el audio de la entrada a mono 48 kHz.")
-        }
-
         captureStorage.reset()
+        captureSampleRate = hardwareFormat.sampleRate
+        captureDeviceName = deviceInfo.name
+        captureInputCount = Int(hardwareFormat.channelCount)
+        captureChannel = inputChannel.flatMap { $0 >= 0 && $0 < Int(hardwareFormat.channelCount) ? $0 : nil }
 
-        let tapBlock = CueVoiceAudioCallbacks.makeCaptureTapBlock(
-            hardwareFormat: hardwareFormat,
-            targetFormat: targetFormat,
-            converter: converter,
-            storage: captureStorage
-        )
+        let tapBlock = CueVoiceAudioCallbacks.makeCaptureTapBlock(storage: captureStorage)
         inputNode.installTap(onBus: 0, bufferSize: 2048, format: hardwareFormat, block: tapBlock)
 
         engine.prepare()
-        try engine.start()
+        do {
+            try engine.start()
+        } catch {
+            inputNode.removeTap(onBus: 0)
+            throw error
+        }
         self.captureEngine = engine
         self.isRecordingActive = true
     }
 
-    /// Detiene la grabación y devuelve las muestras convertidas a mono 48 kHz Float32.
-    public func stopRecording() -> [Float] {
-        guard isRecordingActive else { return [] }
+    /// Nivel de la voz mientras se graba (0 a 1), para el medidor.
+    public func consumeInputLevel() -> Float {
+        isRecordingActive ? captureStorage.consumeLevel(channel: captureChannel) : 0
+    }
+
+    /// Detiene la grabación y devuelve la voz convertida a mono 48 kHz Float32; `nil` si no llegó audio.
+    @discardableResult
+    public func stopRecording() -> CueVoiceTake? {
+        guard isRecordingActive else { return nil }
         captureEngine?.inputNode.removeTap(onBus: 0)
         captureEngine?.stop()
         captureEngine = nil
         isRecordingActive = false
-        return captureStorage.drainSamples()
+        guard let take = captureStorage.drain(channel: captureChannel) else { return nil }
+        return CueVoiceTake(
+            samples: CueVoiceAudioCallbacks.convertToLibraryRate(take.samples, from: captureSampleRate),
+            deviceName: captureDeviceName,
+            inputNumber: take.channel + 1,
+            inputCount: captureInputCount
+        )
     }
 
     // MARK: - Escucha previa únicamente por la salida de Indicaciones (C6)

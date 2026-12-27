@@ -23,6 +23,7 @@ public struct CueEditorSheet: View {
     @State private var isSaving = false
     @State private var draftSamples: [Float] = []
     @State private var recordingMessage: String?
+    private let inputSelection = CueInputSelection()
 
     private enum PhraseTab: String, CaseIterable {
         case universal = "Lista base"
@@ -268,6 +269,17 @@ public struct CueEditorSheet: View {
                                     }
                                     .buttonStyle(.plain)
                                     .disabled(isRecording)
+                                    .modifier(CustomPhraseMenu(
+                                        store: store,
+                                        phrase: phrase,
+                                        isBusy: isRecording || isSaving,
+                                        onRecord: {
+                                            newCustomPhraseName = ""
+                                            selectCustomPhrase(phrase.id)
+                                            Task { await beginRecording() }
+                                        },
+                                        onImported: { if selectedCustomID == phrase.id { discardDraft() } }
+                                    ))
                                 }
                             }
                         }
@@ -427,6 +439,16 @@ public struct CueEditorSheet: View {
         .preferredColorScheme(.dark)
         .onDisappear { stopRecorder() }
         .onChange(of: phraseMode) { _, _ in discardDraft() }
+        .onChange(of: store.voiceLibrary.customPhrases.map(\.id)) { _, ids in
+            guard let selected = selectedCustomID, !ids.contains(selected) else { return }
+            // Si se borró la frase de la indicación que se edita, esa indicación ya no existe.
+            if case .custom(let original)? = existingCue?.phrase, original == selected {
+                dismiss()
+                return
+            }
+            discardDraft()
+            selectedCustomID = ids.first
+        }
     }
 
     // MARK: - Grabar la voz propia sin salir de esta hoja
@@ -435,6 +457,7 @@ public struct CueEditorSheet: View {
         let isBlocked = store.isPlaybackActiveOrStarting
         let selectedIsRecorded = selectedCustomID.flatMap { store.voiceLibrary.customPhrase(id: $0) }?.isRecorded ?? false
         return VStack(alignment: .leading, spacing: 6) {
+            CueInputPicker(isDisabled: isRecording || isBlocked)
             HStack(spacing: 8) {
                 Button {
                     if isRecording {
@@ -459,7 +482,11 @@ public struct CueEditorSheet: View {
                 }
                 .buttonStyle(.bordered)
                 .disabled(isBlocked || isRecording || (draftSamples.isEmpty && !selectedIsRecorded))
-                Spacer()
+                if isRecording {
+                    CueInputLevelMeter(recorder: store.cueVoiceRecorder)
+                } else {
+                    Spacer()
+                }
             }
             if let message = isBlocked ? "Detén la canción para grabar o escuchar tu voz." : recordingMessage {
                 Text(message)
@@ -492,34 +519,43 @@ public struct CueEditorSheet: View {
             return
         }
         do {
-            try store.cueVoiceRecorder.startRecording(inputDeviceUID: nil)
+            try inputSelection.start(store.cueVoiceRecorder)
             draftSamples = []
             isRecording = true
-            recordingMessage = "Grabando… pulsa «Detener» al terminar."
+            recordingMessage = "Grabando… la barra debe moverse al hablar. Pulsa «Detener» al terminar."
         } catch {
             recordingMessage = "No se pudo grabar: \(error.localizedDescription)"
         }
     }
 
     private func finishRecording() {
-        let recorded = store.cueVoiceRecorder.stopRecording()
+        let take = store.cueVoiceRecorder.stopRecording()
         isRecording = false
-        guard let usable = Self.usableRecording(from: recorded) else {
+        guard let take, let usable = Self.usableRecording(from: take.samples) else {
             draftSamples = []
-            recordingMessage = "No se escuchó ninguna voz. Revisa el micrófono de la Mac y vuelve a grabar."
+            recordingMessage = Self.silentTakeMessage(take, isAutomatic: inputSelection.inputNumber == 0)
             return
         }
         draftSamples = usable
-        recordingMessage = String(
-            format: "Voz lista (%.1f s). Se guardará al pulsar «%@».",
+        let ready = String(
+            format: "Voz lista (%.1f s) desde %@. Se guardará al pulsar «%@».",
             Double(usable.count) / LibraryAudioFormat.sampleRate,
+            take.sourceLabelES,
             existingCue == nil ? "Agregar indicación" : "Guardar cambios"
         )
+        let isQuiet = (usable.lazy.map { abs($0) }.max() ?? 0) < 0.05
+        recordingMessage = isQuiet ? ready + " Se oye muy baja: sube la ganancia del micrófono y repite." : ready
+    }
+
+    static func silentTakeMessage(_ take: CueVoiceTake?, isAutomatic: Bool) -> String {
+        guard let take else { return "No llegó audio del micrófono. Revisa que esté conectado y vuelve a grabar." }
+        let place = isAutomatic && take.inputCount > 1 ? "ninguna entrada de «\(take.deviceName)»" : take.sourceLabelES
+        return "No se oyó tu voz en \(place). Revisa la conexión, la ganancia y, si es de condensador, los 48 V. Luego vuelve a grabar."
     }
 
     /// Recorta el silencio; `nil` si la toma está vacía o en silencio.
     static func usableRecording(from samples: [Float]) -> [Float]? {
-        guard (samples.lazy.map { abs($0) }.max() ?? 0) > 0.003 else { return nil }
+        guard (samples.lazy.map { abs($0) }.max() ?? 0) > 0.002 else { return nil }
         let trimmed = CueAudioIO.trimSilence(samples: samples).samples
         return Double(trimmed.count) >= 0.05 * LibraryAudioFormat.sampleRate ? trimmed : nil
     }

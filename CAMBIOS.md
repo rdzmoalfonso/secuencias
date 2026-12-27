@@ -1,0 +1,24 @@
+# Cambios para quien continúe el código
+
+Leer antes de empezar un encargo. Lo más reciente va arriba. Partir siempre de la rama `interfaz-consola`.
+
+## 26 de diciembre de 2026 · hechos por Claude
+
+### Grabación de indicaciones y menú
+- `CueVoiceRecorder.swift`: se guarda cada entrada por separado y se elige una al detener. **No volver a pasar de varios canales a mono con `AVAudioConverter`**: con más de 2 canales entrega silencio (probado con 6, como la MiniFuse 4).
+- `makeCaptureTapBlock(storage:)` cambió de firma y `stopRecording()` devuelve `CueVoiceTake?`.
+- `Views/CueVoiceControls.swift` (nuevo): selector de micrófono y entrada, medidor y menú de clic derecho. Lo comparten `CueEditorSheet` y `VoiceManagerSheet`.
+- `AppSessionStore+Cues.swift`: `renameCustomPhrase` y `deleteCustomPhrase`. Borrar quita también la indicación de todas las canciones y vacía Deshacer.
+
+### Ajustes de uso
+- Mute del maestro: `setMasterMuted`. Vive solo en la sesión; no se guarda ni cambia el nivel del fader.
+- `BeatTimelineResolver.snapIfEnabled` no ajusta fuera del tramo con click. `addCue` y `moveCue` aceptan `snapToBeat`.
+- «Vamp» y «Otra vez» salieron de la lista (`retiredCueIDs`), pero sus definiciones y audios se conservan para canciones que ya las usan.
+- La rueda acerca y aleja la forma de onda; el gesto horizontal o Mayúsculas + rueda la desplaza.
+- Los avisos se dibujan dentro de la ventana, no en un popover.
+- Todo botón con `.buttonStyle(.plain)` necesita `.contentShape(Rectangle())` dentro de su etiqueta; en los menús, el recuadro completo va dentro de la etiqueta.
+
+## Reglas del proyecto
+- Los audios de `App/Resources/Indicaciones` no están en git: no usar `git clean`.
+- No tocar la biblioteca real del usuario; probar con una copia mediante `--data-dir`.
+- `App/Packaging/build_release_app.sh` reemplaza `App/dist/Secuencias.app`; para entregar versiones de prueba, usar una carpeta nueva.

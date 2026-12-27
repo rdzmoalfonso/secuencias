@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import SequenceCore
 import XCTest
@@ -101,5 +102,84 @@ final class UserFeedbackRound2Tests: XCTestCase {
         let saved = await store.saveCustomPhraseRecording(phraseID: phrase.id, samples48kMono: voice, golpeMs: 10)
         XCTAssertTrue(saved)
         XCTAssertEqual(store.voiceLibrary.customPhrase(id: phrase.id)?.isRecorded, true)
+    }
+
+    // MARK: - Micrófono en interfaces de varias entradas
+
+    private func buffer(channels: Int, voiceOn channel: Int, amplitude: Float = 0.4) throws -> AVAudioPCMBuffer {
+        let layout = try XCTUnwrap(AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | UInt32(channels)))
+        let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, interleaved: false, channelLayout: layout)
+        let buf = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4_800))
+        buf.frameLength = 4_800
+        for ch in 0..<channels {
+            for i in 0..<4_800 {
+                buf.floatChannelData![ch][i] = (ch == channel ? amplitude : 0.001) * Float(sin(Double(i) * 0.05))
+            }
+        }
+        return buf
+    }
+
+    func testVoiceIsCapturedFromAnyInputOfAMultichannelInterface() throws {
+        for channels in [1, 2, 6, 18] {
+            for voice in 0..<channels {
+                let storage = CueVoiceCaptureStorage()
+                let tap = CueVoiceAudioCallbacks.makeCaptureTapBlock(storage: storage)
+                tap(try buffer(channels: channels, voiceOn: voice), AVAudioTime(sampleTime: 0, atRate: 48_000))
+                XCTAssertEqual(storage.consumeLevel(channel: nil), 0.4, accuracy: 0.01)
+                XCTAssertEqual(storage.consumeLevel(channel: nil), 0)
+                let take = try XCTUnwrap(storage.drain(channel: nil))
+                XCTAssertEqual(take.channel, voice, "\(channels) entradas")
+                XCTAssertNotNil(CueEditorSheet.usableRecording(from: take.samples))
+            }
+        }
+    }
+
+    func testFixedInputIsRespectedAndSilentInputIsExplained() throws {
+        let storage = CueVoiceCaptureStorage()
+        storage.append(try buffer(channels: 6, voiceOn: 4))
+        let take = try XCTUnwrap(storage.drain(channel: 1))
+        XCTAssertEqual(take.channel, 1)
+        XCTAssertNil(CueEditorSheet.usableRecording(from: take.samples))
+        let message = CueEditorSheet.silentTakeMessage(
+            CueVoiceTake(samples: [], deviceName: "MiniFuse 4", inputNumber: 2, inputCount: 6), isAutomatic: false
+        )
+        XCTAssertTrue(message.contains("«MiniFuse 4», entrada 2"))
+    }
+
+    func testDisconnectedSavedInputFallsBackToDefault() {
+        let a = AudioInputDeviceInfo(uid: "a", name: "A", sampleRate: 48_000, channelCount: 6)
+        let b = AudioInputDeviceInfo(uid: "b", name: "B", sampleRate: 48_000, channelCount: 1)
+        XCTAssertEqual(CueInputSelection.resolve(uid: "ya-no", defaultUID: "b", in: [a, b])?.uid, "b")
+        XCTAssertEqual(CueInputSelection.resolve(uid: "a", defaultUID: "b", in: [a, b])?.uid, "a")
+        XCTAssertEqual(CueInputSelection.channelIndex(inputNumber: 6, device: a), 5)
+        XCTAssertNil(CueInputSelection.channelIndex(inputNumber: 2, device: b))
+        XCTAssertNil(CueInputSelection.channelIndex(inputNumber: 0, device: a))
+    }
+
+    // MARK: - Menú de una indicación propia
+
+    func testRenameKeepsRecordingAndDeleteRemovesPhraseAudioAndCues() async throws {
+        let (store, dir) = try await makeStore()
+        defer { store.stopPollingAndShutdown(); try? FileManager.default.removeItem(at: dir) }
+        let phrase = try XCTUnwrap(store.createCustomCuePhrase(name: "Verso"))
+        let voice = (0..<24_000).map { Float(sin(Double($0) * 0.05)) * 0.4 }
+        await store.saveCustomPhraseRecording(phraseID: phrase.id, samples48kMono: voice, golpeMs: 10)
+
+        let renamed = await store.renameCustomPhrase(id: phrase.id, to: "Verso 2")
+        XCTAssertTrue(renamed)
+        let after = try XCTUnwrap(store.voiceLibrary.customPhrase(id: phrase.id))
+        XCTAssertEqual(after.name, "Verso 2")
+        XCTAssertTrue(after.isRecorded)
+        let audio = store.workspace.cues.resolveRelativeURL(try XCTUnwrap(after.relativeAudioPath))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: audio.path))
+
+        let blank = await store.renameCustomPhrase(id: phrase.id, to: "   ")
+        XCTAssertFalse(blank, "Un nombre vacío no debe reemplazar al actual")
+
+        let deleted = await store.deleteCustomPhrase(id: phrase.id)
+        XCTAssertTrue(deleted)
+        XCTAssertNil(store.voiceLibrary.customPhrase(id: phrase.id))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: audio.path))
+        XCTAssertTrue(CustomPhraseMenu.deleteMessage(songTitles: ["Uno"]).contains("«Uno»"))
     }
 }

@@ -1,7 +1,5 @@
-import AppKit
 import SequenceCore
 import SwiftUI
-import UniformTypeIdentifiers
 
 /// Gestor de voces propias y reemplazo/restauración de voces universales (C3–C6).
 /// - Pide permiso de micrófono solo al pulsar Grabar.
@@ -29,8 +27,7 @@ public struct VoiceManagerSheet: View {
 
     @State private var selectedTab: Tab = .custom
     @State private var newPhraseText: String = ""
-    @State private var inputDevices: [AudioInputDeviceInfo] = []
-    @State private var selectedInputUID: String?
+    private let inputSelection = CueInputSelection()
 
     // Estado de grabación en borrador antes de guardar (escuchar, repetir, recortar silencio, golpe_ms)
     @State private var activeTarget: RecordingTarget?
@@ -58,29 +55,7 @@ public struct VoiceManagerSheet: View {
             }
 
             // Selector de micrófono / entrada de audio (C6)
-            HStack(spacing: 10) {
-                Text("Entrada de micrófono:")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(LiveTheme.textSecondary)
-                Picker("", selection: $selectedInputUID) {
-                    Text("Predeterminada del sistema").tag(String?.none)
-                    ForEach(inputDevices) { dev in
-                        Text("\(dev.name) (\(Int(dev.sampleRate)) Hz)").tag(Optional(dev.uid))
-                    }
-                }
-                .labelsHidden()
-                .frame(maxWidth: 320)
-
-                Button {
-                    inputDevices = CueVoiceRecorder.availableInputDevices()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("Actualizar lista de entradas de micrófono")
-                Spacer()
-            }
+            CueInputPicker(isDisabled: isRecording)
 
             if store.isPlaybackActiveOrStarting {
                 HStack(spacing: 6) {
@@ -133,11 +108,16 @@ public struct VoiceManagerSheet: View {
         .frame(width: 680, height: 560)
         .background(LiveTheme.canvasBackground)
         .preferredColorScheme(.dark)
-        .onAppear {
-            inputDevices = CueVoiceRecorder.availableInputDevices()
-        }
         .onDisappear {
             cleanupRecorder()
+        }
+        .onChange(of: store.voiceLibrary.customPhrases.map(\.id)) { _, ids in
+            if case .custom(let id, _)? = activeTarget, !ids.contains(id) {
+                cleanupRecorder()
+                activeTarget = nil
+                draftSamples = []
+                statusMessage = nil
+            }
         }
     }
 
@@ -201,6 +181,10 @@ public struct VoiceManagerSheet: View {
                 .buttonStyle(.borderedProminent)
                 .tint(LiveTheme.accentPlay)
                 .disabled(draftSamples.isEmpty || isRecording)
+            }
+
+            if isRecording {
+                CueInputLevelMeter(recorder: store.cueVoiceRecorder)
             }
 
             if !draftSamples.isEmpty {
@@ -285,6 +269,13 @@ public struct VoiceManagerSheet: View {
                             }
                             .padding(8)
                             .background(RoundedRectangle(cornerRadius: 7).fill(LiveTheme.elevatedSurface))
+                            .contentShape(Rectangle())
+                            .modifier(CustomPhraseMenu(
+                                store: store,
+                                phrase: phrase,
+                                isBusy: isRecording,
+                                onRecord: { beginDraft(for: .custom(phrase.id, phrase.name)) }
+                            ))
                         }
                     }
                 }
@@ -389,7 +380,7 @@ public struct VoiceManagerSheet: View {
             return
         }
         do {
-            try store.cueVoiceRecorder.startRecording(inputDeviceUID: selectedInputUID)
+            try inputSelection.start(store.cueVoiceRecorder)
             isRecording = true
             statusMessage = "Grabando… Pulsa «Detener grabación» al terminar."
         } catch {
@@ -398,8 +389,14 @@ public struct VoiceManagerSheet: View {
     }
 
     private func stopRecordingDraft() {
-        let recorded = store.cueVoiceRecorder.stopRecording()
+        let take = store.cueVoiceRecorder.stopRecording()
         isRecording = false
+        guard let take, CueEditorSheet.usableRecording(from: take.samples) != nil else {
+            draftSamples = []
+            statusMessage = CueEditorSheet.silentTakeMessage(take, isAutomatic: inputSelection.inputNumber == 0)
+            return
+        }
+        let recorded = take.samples
         draftSamples = recorded
         draftGolpeMs = CueAudioIO.detectGolpeMs(samples: recorded)
         statusMessage = String(
@@ -441,15 +438,7 @@ public struct VoiceManagerSheet: View {
     }
 
     private func importAudioFile(onSelect: @escaping (URL) -> Void) {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        panel.allowedContentTypes = [.wav, .mp3, .aiff, .mpeg4Audio, .audio]
-        panel.prompt = "Importar audio"
-        if panel.runModal() == .OK, let url = panel.url {
-            onSelect(url)
-        }
+        if let url = CueAudioFilePicker.choose() { onSelect(url) }
     }
 
     private func cleanupRecorder() {
