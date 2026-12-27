@@ -4,6 +4,11 @@ Leer antes de empezar un encargo. Lo más reciente va arriba. Partir siempre de 
 
 ## 26 de diciembre de 2026 · hechos por Claude
 
+### Indicaciones con ordinales
+- El número hablado se confundía con el conteo. Ahora son «Segundo/Tercer/Cuarto verso», «Segundo/Tercer/Cuarto coro», «Segundo puente» y «Tercer puente» (`puente-3`, nueva). No volver a poner números en los nombres.
+- `verso-1`, `coro-1` y `puente-1` están retiradas de la lista y suenan como «Verso», «Coro» y «Puente». Los identificadores no cambiaron: las canciones guardadas se regeneran solas al cargarlas.
+- Voz: Leticia (ElevenLabs), la misma del resto del paquete.
+
 ### Ventana en cuatro franjas
 - Distribución pedida por el usuario, de arriba a abajo y a todo el ancho: controles e indicadores (`topStatusBar`), canciones (`SetlistStripView`, antes `SetlistSidebarView`), onda (`WaveformTimelineView`) y faders. Los avisos siguen al pie. Ya no hay columna izquierda; la biblioteca se abre con el botón «Biblioteca».
 - Entre canciones solo existen «Esperar» y «Continuar». No hay fundido automático ni cruce entre canciones en el motor: no mostrarlos en la interfaz hasta que existan.

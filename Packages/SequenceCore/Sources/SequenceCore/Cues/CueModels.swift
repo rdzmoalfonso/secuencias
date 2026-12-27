@@ -72,7 +72,7 @@ public struct UniversalCueCatalog: Codable, Equatable, Sendable {
     }
 }
 
-/// Definiciones base de las 32 indicaciones universales y 8 números (C1 / A2).
+/// Definiciones base de las 33 indicaciones universales y 8 números (C1 / A2).
 public enum UniversalCuePreset {
     public struct Definition: Equatable, Hashable, Sendable, Identifiable {
         public let id: String
@@ -91,19 +91,20 @@ public enum UniversalCuePreset {
     public static let baseCues: [Definition] = [
         Definition(id: "intro", displayName: "Intro", fileName: "intro.wav", kind: .indicacion),
         Definition(id: "verso", displayName: "Verso", fileName: "verso.wav", kind: .indicacion),
-        Definition(id: "verso-1", displayName: "Verso 1", fileName: "verso-1.wav", kind: .indicacion),
-        Definition(id: "verso-2", displayName: "Verso 2", fileName: "verso-2.wav", kind: .indicacion),
-        Definition(id: "verso-3", displayName: "Verso 3", fileName: "verso-3.wav", kind: .indicacion),
-        Definition(id: "verso-4", displayName: "Verso 4", fileName: "verso-4.wav", kind: .indicacion),
+        Definition(id: "verso-1", displayName: "Verso", fileName: "verso-1.wav", kind: .indicacion),
+        Definition(id: "verso-2", displayName: "Segundo verso", fileName: "verso-2.wav", kind: .indicacion),
+        Definition(id: "verso-3", displayName: "Tercer verso", fileName: "verso-3.wav", kind: .indicacion),
+        Definition(id: "verso-4", displayName: "Cuarto verso", fileName: "verso-4.wav", kind: .indicacion),
         Definition(id: "precoro", displayName: "Precoro", fileName: "precoro.wav", kind: .indicacion),
         Definition(id: "coro", displayName: "Coro", fileName: "coro.wav", kind: .indicacion),
-        Definition(id: "coro-1", displayName: "Coro 1", fileName: "coro-1.wav", kind: .indicacion),
-        Definition(id: "coro-2", displayName: "Coro 2", fileName: "coro-2.wav", kind: .indicacion),
-        Definition(id: "coro-3", displayName: "Coro 3", fileName: "coro-3.wav", kind: .indicacion),
-        Definition(id: "coro-4", displayName: "Coro 4", fileName: "coro-4.wav", kind: .indicacion),
+        Definition(id: "coro-1", displayName: "Coro", fileName: "coro-1.wav", kind: .indicacion),
+        Definition(id: "coro-2", displayName: "Segundo coro", fileName: "coro-2.wav", kind: .indicacion),
+        Definition(id: "coro-3", displayName: "Tercer coro", fileName: "coro-3.wav", kind: .indicacion),
+        Definition(id: "coro-4", displayName: "Cuarto coro", fileName: "coro-4.wav", kind: .indicacion),
         Definition(id: "puente", displayName: "Puente", fileName: "puente.wav", kind: .indicacion),
-        Definition(id: "puente-1", displayName: "Puente 1", fileName: "puente-1.wav", kind: .indicacion),
-        Definition(id: "puente-2", displayName: "Puente 2", fileName: "puente-2.wav", kind: .indicacion),
+        Definition(id: "puente-1", displayName: "Puente", fileName: "puente-1.wav", kind: .indicacion),
+        Definition(id: "puente-2", displayName: "Segundo puente", fileName: "puente-2.wav", kind: .indicacion),
+        Definition(id: "puente-3", displayName: "Tercer puente", fileName: "puente-3.wav", kind: .indicacion),
         Definition(id: "instrumental", displayName: "Instrumental", fileName: "instrumental.wav", kind: .indicacion),
         Definition(id: "solo", displayName: "Solo", fileName: "solo.wav", kind: .indicacion),
         Definition(id: "interludio", displayName: "Interludio", fileName: "interludio.wav", kind: .indicacion),
@@ -124,7 +125,9 @@ public enum UniversalCuePreset {
     ]
 
     /// Indicaciones retiradas de la lista por repetidas. Conservan su audio para las canciones que ya las usan.
-    public static let retiredCueIDs: Set<String> = ["vamp", "otra-vez"]
+    /// «verso-1», «coro-1» y «puente-1» dicen y muestran lo mismo que su versión sin número: un número hablado
+    /// se confundía con el conteo.
+    public static let retiredCueIDs: Set<String> = ["vamp", "otra-vez", "verso-1", "coro-1", "puente-1"]
 
     /// Indicaciones que se ofrecen al usuario.
     public static var selectableCues: [Definition] {

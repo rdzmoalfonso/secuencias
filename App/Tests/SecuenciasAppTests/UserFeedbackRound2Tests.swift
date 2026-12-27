@@ -45,10 +45,15 @@ final class UserFeedbackRound2Tests: XCTestCase {
         XCTAssertFalse(ids.contains("vamp"))
         XCTAssertFalse(ids.contains("otra-vez"))
         XCTAssertTrue(ids.contains("repetir") && ids.contains("sube"))
-        XCTAssertEqual(ids.count, 30)
+        XCTAssertEqual(ids.count, 28)
         XCTAssertTrue(ids.isSuperset(of: [
-            "verso-1", "verso-2", "verso-3", "verso-4", "coro-1", "coro-2", "coro-3", "coro-4", "puente-1", "puente-2"
+            "verso", "verso-2", "verso-3", "verso-4", "coro", "coro-2", "coro-3", "coro-4", "puente", "puente-2", "puente-3"
         ]))
+        XCTAssertTrue(ids.isDisjoint(with: ["verso-1", "coro-1", "puente-1"]))
+        XCTAssertEqual(UniversalCuePreset.definition(forID: "verso-1")?.displayName, "Verso")
+        for cue in UniversalCuePreset.selectableCues {
+            XCTAssertNil(cue.displayName.rangeOfCharacter(from: .decimalDigits), "Un número hablado se confunde con el conteo")
+        }
         XCTAssertNotNil(UniversalCuePreset.definition(forID: "vamp"), "Las canciones que ya la usan deben seguir sonando")
         XCTAssertNotNil(UniversalCuePreset.definition(forID: "otra-vez"))
     }
