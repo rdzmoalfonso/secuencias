@@ -4,7 +4,7 @@ Actualizado el 27 de diciembre de 2026. Versión más reciente: `App/dist/Consol
 
 Al terminar algo, márcalo con `[x]` y anota la fecha. Lo ya hecho se detalla en `CAMBIOS.md`.
 
-**Fechas:** 28, prueba con el equipo real (propuesta, sin confirmar) · 29, se congelan las funciones · 30, ensayo y decisión · 31, culto.
+**Fechas:** 28, resto de las pruebas con el equipo real (propuesta) · 29, se congelan las funciones · 30, ensayo y decisión · 31, culto.
 
 ## 1. Probar a mano en Consola ajustes 13
 
@@ -32,11 +32,11 @@ Hasta ahora todo se probó con audio simulado.
 
 MacBook Air M1, Behringer UMC1820 y Soundcraft Ui24R.
 
-- [ ] Confirmar si se pueden reunir los tres equipos el lunes 28.
+- [x] Reunir los tres equipos (27 de diciembre).
 - [x] Copiar la app a la MacBook Air y confirmar que abre (27 de diciembre). Hay que moverla a Aplicaciones **antes** de abrirla: desde otra carpeta el ícono rebotaba y no abría.
-- [x] Reproducir una secuencia en la M1 con una interfaz conectada: la detectó y repartió bien los canales (27 de diciembre, prueba del usuario). Falta saber qué interfaz fue.
+- [x] Reproducir un setlist y una canción en la M1 con la UMC1820 conectada a la consola: detectó la interfaz y repartió bien los canales (27 de diciembre, prueba del usuario; no se anotó cuánto duró).
 - [ ] Pasar la biblioteca (canciones, setlists, indicaciones y grabaciones) a la MacBook Air.
-- [ ] Revisar la salida de cada pista en la UMC1820.
+- [ ] Revisar la salida de cada pista en la UMC1820 con las canciones del culto. Con la secuencia de prueba salió bien.
 - [ ] 60 minutos seguidos con 16 pistas y cero cortes.
 - [ ] Desconectar y reconectar la interfaz: debe detenerse, avisar y no reanudar sola.
 - [ ] Setlist completo dos veces seguidas con la consola.
