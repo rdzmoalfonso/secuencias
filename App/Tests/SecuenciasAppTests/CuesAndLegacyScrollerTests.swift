@@ -9,7 +9,7 @@ import XCTest
 /// - Punto F: `LiveLayoutMetrics` y `MainLiveView` con `NSScroller.Style.legacy` (barras fijas de ratón),
 ///   17 canales (16 pistas + canal «Indicaciones»), con 2 avisos y sin avisos, a 1440×790 y 1120×700.
 /// - Punto A1 / D3: editar indicaciones mientras suena NO interrumpe el audio, muestra
-///   «Se oirá al detener y volver a reproducir» y aplica la pista nueva al detener; deshacer/rehacer;
+///   «Se aplicará al pausar o detener» y aplica la pista nueva al pausar o detener; deshacer/rehacer;
 ///   bloqueo en Modo en vivo con explicación.
 /// - Punto C3 / E / D4: aviso antes de entrar al Modo en vivo si hay «Falta grabar» sin impedirlo,
 ///   indicación actual y siguiente en vivo con compases/segundos, y canal «Indicaciones» en consola.
@@ -214,6 +214,85 @@ final class CuesAndLegacyScrollerTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(m1120.faderUsableTravel, 90.0)
     }
 
+    // MARK: - Lo borrado (palabra y conteo) no vuelve a sonar al pausar y seguir
+
+    /// Canción muda: lo único que puede sonar es la pista de indicaciones.
+    private func makeSilentSongStore(subdir: String) async throws -> (AppSessionStore, SimulatedAudioOutputBackend, CueEvent) {
+        let (store, backend) = try makeSimulatedStore(subdir: subdir, channelCount: 10, packDir: try makeSyntheticUniversalPackDir())
+        await store.startSession()
+        let folder = tempRoot.appendingPathComponent("Src/\(subdir)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try CueAudioIO.writeMonoFloat48kAtomic(
+            samples: [Float](repeating: 0, count: 480_000), to: folder.appendingPathComponent("01_Piano.wav")
+        )
+        await store.importSongFolders([folder], addToActiveSetlist: false)
+        _ = await store.createSetlist(name: "Culto")
+        await store.addSongToActiveSetlist(try XCTUnwrap(store.songs.first).id)
+        let added = await store.addCue(atFrame: 336_000, phrase: .universal(id: "coro"), leadIn: .bars(1), countIn: .oneBar)
+        await store.waitForPendingCueRender()
+        XCTAssertGreaterThan(store.activeCuePlan?.scheduledClips.filter(\.isCountInNumber).count ?? 0, 1)
+        return (store, backend, try XCTUnwrap(added))
+    }
+
+    private func renderToEnd(_ store: AppSessionStore, _ backend: SimulatedAudioOutputBackend, frames: Int = 400_000) async throws -> Float {
+        var peak: Float = 0
+        for _ in 0..<(frames / 8_192) {
+            peak = max(peak, backend.renderTotalFrames(8_192, blockSize: 512).flatMap { $0 }.map { abs($0) }.max() ?? 0)
+            try await Task.sleep(nanoseconds: 4_000_000)
+        }
+        await store.refreshEnginePoll()
+        return peak
+    }
+
+    func testCueStillSoundsWhenNotDeleted() async throws {
+        let (store, backend, _) = try await makeSilentSongStore(subdir: "Control")
+        defer { store.stopPollingAndShutdown() }
+        await store.play()
+        let peak = try await renderToEnd(store, backend)
+        XCTAssertGreaterThan(peak, 0.05)
+    }
+
+    func testDeletingWhilePlayingThenPausingRemovesPhraseAndCount() async throws {
+        let (store, backend, cue) = try await makeSilentSongStore(subdir: "BorrarSonando")
+        defer { store.stopPollingAndShutdown() }
+        await store.play()
+        _ = backend.renderTotalFrames(24_576, blockSize: 512)
+        await store.refreshEnginePoll()
+        XCTAssertEqual(store.engineState.transportState, .playing)
+
+        await store.deleteCue(id: cue.id)
+        await store.waitForPendingCueRender()
+        XCTAssertEqual(store.activeCuePlan?.scheduledClips.count, 0)
+        XCTAssertEqual(store.activeCuePlan?.warnings.count, 0)
+        XCTAssertTrue(store.hasPendingCueReloadOnStop)
+
+        await store.pause()
+        _ = backend.renderTotalFrames(8_192, blockSize: 512)
+        await store.refreshEnginePoll()
+        XCTAssertFalse(store.hasPendingCueReloadOnStop, "Pausar basta para aplicar lo borrado")
+        // El motor atiende el salto en el siguiente bloque de audio.
+        _ = backend.renderTotalFrames(2_048, blockSize: 512)
+        await store.refreshEnginePoll()
+        XCTAssertGreaterThan(store.playbackPosition.currentFrame, 20_000, "No debe regresar al inicio")
+
+        await store.play()
+        _ = backend.renderTotalFrames(2_048, blockSize: 512)
+        await store.refreshEnginePoll()
+        XCTAssertEqual(store.engineState.transportState, .playing)
+        XCTAssertGreaterThan(store.playbackPosition.currentFrame, 20_000, "Debe seguir desde donde se pausó")
+        let peak = try await renderToEnd(store, backend)
+        XCTAssertLessThan(peak, 0.001, "Ni la palabra ni el conteo deben sonar")
+    }
+
+    func testDeletingWhileStoppedAndPlayingImmediatelyIsSilent() async throws {
+        let (store, backend, cue) = try await makeSilentSongStore(subdir: "BorrarDetenida")
+        defer { store.stopPollingAndShutdown() }
+        await store.deleteCue(id: cue.id)
+        await store.play()
+        let peak = try await renderToEnd(store, backend)
+        XCTAssertLessThan(peak, 0.001)
+    }
+
     // MARK: - Editar indicaciones mientras suena no corta el audio, avisa y aplica al detener + Modo en vivo bloquea + Falta grabar
 
     func testEditingCuesWhilePlayingDoesNotInterruptAudioAppliesOnStopAndLiveModeLocks() async throws {
@@ -239,15 +318,15 @@ final class CuesAndLegacyScrollerTests: XCTestCase {
         XCTAssertNotNil(added)
         await store.waitForPendingCueRender()
 
-        // El audio NO debe haberse interrumpido; debe mostrarse el aviso «Se oirá al detener y volver a reproducir».
+        // El audio NO debe haberse interrumpido; debe mostrarse el aviso «Se aplicará al pausar o detener».
         let midAudio = backend.renderTotalFrames(4_096, blockSize: 512)
         await store.refreshEnginePoll()
         XCTAssertEqual(store.engineState.transportState, .playing, "Editar una indicación mientras suena JAMÁS debe cortar la música")
         XCTAssertEqual(store.diagnosticsUnderrunCount, 0)
         XCTAssertTrue(store.hasPendingCueReloadOnStop, "Debe quedar pendiente aplicar la pista nueva al detener")
         XCTAssertTrue(
-            store.alerts.contains(where: { $0.kind == .cuePendingReload && $0.message.contains("Se oirá al detener y volver a reproducir") }),
-            "Debe mostrar «Se oirá al detener y volver a reproducir»"
+            store.alerts.contains(where: { $0.kind == .cuePendingReload && $0.message.contains("Se aplicará al pausar o detener") }),
+            "Debe mostrar «Se aplicará al pausar o detener»"
         )
         // Confirmar que las pistas musicales siguieron emitiendo audio continuo.
         let musicPeak = midAudio[6].map { abs($0) }.max() ?? 0

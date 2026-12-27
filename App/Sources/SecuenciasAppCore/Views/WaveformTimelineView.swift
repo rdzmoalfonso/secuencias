@@ -732,7 +732,7 @@ public struct WaveformTimelineView: View {
                         .foregroundStyle(LiveTheme.textSecondary)
                 }
             } else if store.hasPendingCueReloadOnStop {
-                Text("Se oirá al detener y volver a reproducir")
+                Text("Se aplicará al pausar o detener")
                     .font(LiveTypography.microBold)
                     .foregroundStyle(LiveTheme.accentWarning)
                     .lineLimit(1)

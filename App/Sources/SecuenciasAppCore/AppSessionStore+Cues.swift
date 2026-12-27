@@ -773,8 +773,8 @@ public extension AppSessionStore {
                                 OperationalAlert(
                                     kind: .cuePendingReload,
                                     severity: .info,
-                                    title: "Indicación guardada",
-                                    message: "Se oirá al detener y volver a reproducir.",
+                                    title: "Cambio guardado",
+                                    message: "Se aplicará al pausar o detener.",
                                     isDismissible: true
                                 )
                             )

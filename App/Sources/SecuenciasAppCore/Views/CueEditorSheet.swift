@@ -135,13 +135,16 @@ public struct CueEditorSheet: View {
     }
 
     private var resolvedLeadIn: CueLeadIn {
-        switch leadInMode {
+        leadInMode == .seconds ? .seconds(max(0, customLeadInSeconds)) : Self.leadIn(for: leadInMode)
+    }
+
+    private static func leadIn(for preset: LeadInPreset) -> CueLeadIn {
+        switch preset {
         case .twoBars: return .bars(2.0)
         case .oneBar: return .bars(1.0)
         case .twoBeats: return .beats(2.0)
         case .oneBeat: return .beats(1.0)
-        case .none: return .bars(0.0)
-        case .seconds: return .seconds(max(0, customLeadInSeconds))
+        case .none, .seconds: return .bars(0.0)
         }
     }
 
@@ -152,20 +155,24 @@ public struct CueEditorSheet: View {
         return countIn
     }
 
-    private var previewCue: CueEvent {
+    private func previewCue(leadIn: CueLeadIn, countIn: CueCountIn) -> CueEvent {
         CueEvent(
             id: existingCue?.id ?? UUID(),
             targetFrame: targetFrame,
             phrase: resolvedPhrase,
-            leadIn: resolvedLeadIn,
-            countIn: effectiveCountIn
+            leadIn: leadIn,
+            countIn: countIn
         )
     }
 
     private var previewWarnings: [CueScheduleWarning] {
+        warnings(leadIn: resolvedLeadIn, countIn: effectiveCountIn)
+    }
+
+    private func warnings(leadIn: CueLeadIn, countIn: CueCountIn) -> [CueScheduleWarning] {
         guard let song = store.currentSong else { return [] }
         var doc = store.activeCueDocument ?? SongCueDocument(songID: song.id)
-        let candidate = previewCue
+        let candidate = previewCue(leadIn: leadIn, countIn: countIn)
         if let idx = doc.cues.firstIndex(where: { $0.id == candidate.id }) {
             doc.cues[idx] = candidate
         } else {
@@ -253,6 +260,10 @@ public struct CueEditorSheet: View {
         .background(LiveTheme.canvasBackground)
         .preferredColorScheme(.dark)
         .modifier(CustomPhraseDialogs(store: store, phrase: selectedPhrase, dialog: $phraseDialog))
+        .onAppear {
+            // Una indicación nueva empieza con opciones que caben; los avisos quedan para lo que se elija después.
+            if existingCue == nil { fitBeforeSongStart() }
+        }
         .onDisappear { stopRecorder() }
         .onChange(of: phraseMode) { _, _ in
             discardDraft()
@@ -502,28 +513,38 @@ public struct CueEditorSheet: View {
     private var warningsList: some View {
         let warnings = previewWarnings
         if !warnings.isEmpty {
+            let others = warnings.filter { !Self.startsTooEarly($0) }
             VStack(alignment: .leading, spacing: 8) {
-                ForEach(warnings) { warning in
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 11))
-                            .foregroundStyle(LiveTheme.accentWarning)
-                            .padding(.top, 2)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(warning.messageES)
-                                .font(.system(size: 12))
-                                .foregroundStyle(LiveTheme.textPrimary)
-                                .fixedSize(horizontal: false, vertical: true)
-                            if case .startsBeforeSongBeginning(_, _, _, let suggested?, _) = warning {
-                                Button("Usar «\(suggested.displayNameES)»") { applySuggestedToState(suggested) }
-                                    .controlSize(.small)
-                            }
+                if others.count < warnings.count {
+                    warningRow("Está muy cerca del inicio de la canción: la voz o el conteo no caben antes de este punto.") {
+                        if phraseMode != .countOnly {
+                            Button("Ajustar para que quepa") { fitBeforeSongStart() }
+                                .controlSize(.small)
                         }
                     }
+                }
+                ForEach(others) { warning in
+                    warningRow(warning.messageES) { EmptyView() }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.top, 10)
+        }
+    }
+
+    private func warningRow<Action: View>(_ text: String, @ViewBuilder action: () -> Action) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(LiveTheme.accentWarning)
+                .padding(.top, 2)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(text)
+                    .font(.system(size: 12))
+                    .foregroundStyle(LiveTheme.textPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+                action()
+            }
         }
     }
 
@@ -799,29 +820,24 @@ public struct CueEditorSheet: View {
         targetFrame = max(0, min(song.durationFrames, moved))
     }
 
-    private func applySuggestedToState(_ suggested: CueLeadIn) {
-        switch suggested {
-        case .bars(let b) where abs(b - 1.0) < 0.05:
-            leadInMode = .oneBar
-        case .bars(let b) where abs(b) < 0.05:
-            leadInMode = .none
-            if countIn != .none { countIn = .none }
-        case .beats(let bt) where abs(bt - 2.0) < 0.05:
-            leadInMode = .twoBeats
-            if countIn != .none { countIn = .none }
-        case .beats(let bt) where abs(bt - 1.0) < 0.05:
-            leadInMode = .oneBeat
-            if countIn != .none { countIn = .none }
-        case .beats:
-            leadInMode = .none
-            if countIn != .none { countIn = .none }
-        case .seconds(let sec):
-            leadInMode = .seconds
-            customLeadInSeconds = max(0, sec)
-            if countIn != .none { countIn = .none }
-        default:
-            leadInMode = .none
-            if countIn != .none { countIn = .none }
+    private static func startsTooEarly(_ warning: CueScheduleWarning) -> Bool {
+        if case .startsBeforeSongBeginning = warning { return true }
+        return false
+    }
+
+    /// Elige la mayor anticipación que cabe antes del punto; quita el conteo solo si tampoco cabe.
+    private func fitBeforeSongStart() {
+        guard previewWarnings.contains(where: Self.startsTooEarly) else { return }
+        let options: [(LeadInPreset, CueCountIn)] = [
+            (.oneBar, .oneBar), (.oneBar, .none), (.twoBeats, .none), (.oneBeat, .none), (.none, .none)
+        ]
+        for (lead, count) in options {
+            let fits = !warnings(leadIn: Self.leadIn(for: lead), countIn: count).contains(where: Self.startsTooEarly)
+            if fits || lead == .none {
+                leadInMode = lead
+                countIn = count
+                return
+            }
         }
     }
 }

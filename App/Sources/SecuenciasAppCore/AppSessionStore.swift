@@ -739,12 +739,12 @@ public final class AppSessionStore {
             }
         }
 
-        // D3: Cuando termina la rampa de detención y el motor queda detenido, aplicar la pista nueva de indicaciones.
+        // D3: Al terminar la rampa de pausa o detención, aplicar la pista nueva de indicaciones.
         if hasPendingCueReloadOnStop,
            !isLiveModeActive,
            !pendingPlaybackStart,
            !isBusyLoadingSong,
-           result.snapshot.transportState == .stopped {
+           result.snapshot.transportState == .stopped || result.snapshot.transportState == .paused {
             await applyPendingCueTrackReloadIfNeeded()
         }
 
@@ -1067,6 +1067,12 @@ public final class AppSessionStore {
             return .rejected(messageES: "Espera a que termine de cargar la canción actual.")
         }
         clearPendingSongSwitch()
+
+        // Nunca arrancar con una pista de indicaciones vieja: lo borrado seguiría sonando.
+        if !isLiveModeActive, !isPlaybackActiveOrStarting {
+            await waitForPendingCueRender()
+            await applyPendingCueTrackReloadIfNeeded()
+        }
 
         // Punto 5: Con setlist vacío o sin canción actual, nunca hacer sonar una canción previa del motor.
         guard let setlist = activeSetlist,
