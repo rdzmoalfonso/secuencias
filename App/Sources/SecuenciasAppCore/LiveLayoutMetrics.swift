@@ -14,25 +14,12 @@ import Foundation
 /// 5. A 1440 pt de ancho caben completos 17 canales (incluyendo la separación de 8 pt tras el Grupo de Dirección y las
 ///    líneas de 1 pt entre canales) más el MAESTRO fijo (86 pt + separador de 2 pt) sin desplazamiento horizontal.
 ///
-/// PRESUPUESTO VERTICAL CALCULADO (estimado en AppKit/SwiftUI con SF Pro >= 11 pt, nombre de canal 13 pt a 2 líneas,
-/// dB 12 pt, M/S 13 pt bold, 17 canales, regla de tiempo sobre la onda y barra horizontal `.legacy`):
-/// - Barra superior (`topStatusBar`, padding vertical 4+4, círculo reproducir 34 pt + línea 1 pt): ~43 pt (fijo ante avisos)
-/// - Cada aviso compacto de 1 línea (botón `.small` 20 pt + padding 3+3 + top 3 + borde 2):       ~31 pt (2 avisos = 62 pt; reserva 64 pt)
-/// - Sección intermedia compacta (columna Setlist/Biblioteca | forma de onda + regla + línea 1 pt): ~121 pt
-///     * Forma de onda: pad 4+4 (8) + gaps 2+2 (4) + relojes sin rótulo / indicación (32)
-///                      + regla de tiempo (18) + onda mín (34) + cueActionsToolbar (22) = 118 pt
-///     * Columna izquierda (pestañas 28 + encabezado setlist 30 + lista mín 62) = 120 pt
-/// - Mezclador plano sin fader y sin barra `.legacy`:                                              ~177 pt
-///     * Pad superior 4 + encabezado 22 + gap 4 + pad inferior 2 = 32 pt
-///     * Canal: pad vert 3+3 (6) + 5 gaps×2 (10) + ganancia sin rótulo GAIN (36) + dB 12 pt (15)
-///              + M/S 13 pt (20) + salida 11 pt (20) + nombre 2 líneas 13 pt + barra 4 pt (38) = 145 pt
-/// - Reserva barra horizontal fija `.legacy` (2 pt pad inferior + 15 pt scroller + 1 pt):          18 pt
-/// - Subtotal compacto sin fader y sin avisos: 43 + 121 + 177 + 18 = 359 pt.
-///   En 1120×700 con 2 avisos: 359 + 64 = 423 pt; quedan 277 pt para el fader (el fader alcanza ~214 pt,
-///   recorrido útil ~198 pt >> 90 pt mínimo).
-///   En 1440×790 sin avisos: el mezclador completo ocupa ~425 pt y la sección intermedia recibe ~320 pt
-///   (mostrando 5+ canciones en el setlist y una forma de onda amplia con regla de tiempo).
-///   Se añade colchón de seguridad en `compactContentWithoutFader = 360 pt` (vs ~298 pt de intermedia + mezclador).
+/// FRANJAS DE ARRIBA A ABAJO (mínimos compactos):
+/// 1. Controles e indicadores: 44 pt fijos, nunca dependen de los avisos.
+/// 2. Canciones y qué pasa entre ellas: 57 pt.
+/// 3. Onda: ~121 pt (indicación actual/siguiente, regla, onda y barra de indicaciones).
+/// 4. Faders: ~177 pt sin contar el recorrido del fader, más 18 pt para la barra horizontal fija `.legacy`.
+/// Los avisos van al pie (~32 pt cada uno).
 public struct LiveLayoutMetrics: Equatable, Sendable {
     public static let minimumWindowWidth: CGFloat = 1120
     public static let minimumWindowHeight: CGFloat = 700
@@ -69,8 +56,8 @@ public struct LiveLayoutMetrics: Equatable, Sendable {
     public let noticeTopPadding: CGFloat
     public let noticeVerticalPadding: CGFloat
 
-    // Columna izquierda
-    public let sidebarWidth: CGFloat
+    // Franja de canciones
+    public let songStripHeight: CGFloat
     public let cardPadding: CGFloat
 
     // Forma de onda, relojes e indicaciones
@@ -182,9 +169,9 @@ public struct LiveLayoutMetrics: Equatable, Sendable {
             - noticeAllowance
             - legacyHorizontalScrollerAllowance
 
-        // 3) Presupuesto del cuerpo (setlist / forma de onda con regla) y consola plana (sin fader ni scroller `.legacy`).
-        //    ~121 pt sección intermedia compacta + ~177 pt mezclador compacto + ~62 pt colchón = 360 pt.
-        let compactContentWithoutFader: CGFloat = 360.0
+        // 3) Presupuesto del cuerpo (canciones y forma de onda con regla) y consola plana (sin fader ni scroller `.legacy`).
+        //    ~57 pt canciones + ~121 pt onda compacta + ~177 pt mezclador compacto + ~55 pt colchón = 410 pt.
+        let compactContentWithoutFader: CGFloat = 410.0
         let faderDeltaMax = maximumFaderHeight - minimumFaderHeight // 110 pt
         let stage1Threshold = compactContentWithoutFader + maximumFaderHeight // 576 pt
         let spaciousThreshold = stage1Threshold + 180.0 // 756 pt
@@ -224,7 +211,7 @@ public struct LiveLayoutMetrics: Equatable, Sendable {
             sectionVerticalSpacing: lerp(3, 6, upperRatio),
             noticeTopPadding: lerp(3, 5, upperRatio),
             noticeVerticalPadding: lerp(3, 4, upperRatio),
-            sidebarWidth: isNarrow ? 250 : 284,
+            songStripHeight: lerp(56, 68, upperRatio),
             cardPadding: lerp(6, 10, upperRatio),
             clockFontSize: lerp(LiveTypography.Sizes.clockCompact, LiveTypography.Sizes.clockRegular, upperRatio),
             waveformHeight: lerp(34, 90, upperRatio),

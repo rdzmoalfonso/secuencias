@@ -120,6 +120,26 @@ public final class AppSessionStore {
     /// Mute del maestro: silencia todas las salidas sin mover el fader. No se guarda: la app siempre abre con sonido.
     public private(set) var isMasterMuted = false
     public private(set) var cueMusicOverlap: CueMusicOverlapReport?
+    /// Avisos de salidas compartidas que ya se dieron por enterados en esta sesión, por canción.
+    private var acknowledgedOverlaps: [UUID: AcknowledgedOverlap] = [:]
+    /// Solo lo que importa del cruce: qué salidas y qué pistas. Mover otra pista o recargar la canción no lo cambia.
+    private struct AcknowledgedOverlap: Equatable {
+        let channels: Set<Int>
+        let cueTracks: Set<String>
+        let musicTracks: Set<String>
+
+        init(_ report: CueMusicOverlapReport) {
+            channels = Set(report.sharedChannels)
+            cueTracks = Set(report.cueTrackNames)
+            musicTracks = Set(report.musicTrackNames)
+        }
+    }
+    /// Aviso que falta atender: vuelve a salir si cambian las salidas compartidas o en otra canción.
+    public var unacknowledgedCueMusicOverlap: CueMusicOverlapReport? {
+        guard let overlap = cueMusicOverlap else { return nil }
+        if let songID = currentSong?.id, acknowledgedOverlaps[songID] == AcknowledgedOverlap(overlap) { return nil }
+        return overlap
+    }
     public private(set) var activeTestToneChannel: Int?
 
     // Selección múltiple de pistas para asignar salida en lote (A3)
@@ -165,6 +185,7 @@ public final class AppSessionStore {
     public internal(set) var isRenderingCueTrack = false
     public internal(set) var isAnalyzingClickPulse = false
     public internal(set) var hasPendingCueReloadOnStop = false
+    @ObservationIgnored var cueReloadTask: Task<Void, Never>?
     public internal(set) var copiedCueEvent: CueEvent?
     public var selectedCueID: UUID?
     public var editingCueEvent: CueEvent?
@@ -709,6 +730,10 @@ public final class AppSessionStore {
             nextTracks = mergedTracks
             nextTrackRoutes = result.activeTrackRoutes
             nextOverlap = result.cueMusicOverlap
+            // Sin pistas todavía (canción cargando) no significa que el cruce se haya corregido.
+            if nextOverlap == nil, !result.activeTracks.isEmpty, !isBusyLoadingSong, acknowledgedOverlaps[currentSongID] != nil {
+                acknowledgedOverlaps[currentSongID] = nil
+            }
         } else if currentSong == nil || needsEngineReloadForSelection {
             nextTracks = []
             nextTrackRoutes = [:]
@@ -2529,6 +2554,12 @@ public final class AppSessionStore {
     }
 
     // MARK: - Alertas
+
+    /// Cierra el aviso de salidas compartidas sin cambiar ninguna ruta.
+    public func acknowledgeCueMusicOverlap() {
+        guard let songID = currentSong?.id, let overlap = cueMusicOverlap else { return }
+        acknowledgedOverlaps[songID] = AcknowledgedOverlap(overlap)
+    }
 
     public func dismissAlert(_ alert: OperationalAlert) {
         guard alert.isDismissible else { return }

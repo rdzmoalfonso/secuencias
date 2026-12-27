@@ -217,7 +217,7 @@ public enum WaveformTimeRuler {
 
 // MARK: - Vista principal de relojes, regla, forma de onda y barra de indicaciones
 
-/// Relojes grandes de tiempo transcurrido/restante, indicación actual/siguiente en vivo (sin recuadro),
+/// Indicación actual/siguiente en vivo (sin recuadro),
 /// regla de tiempo, forma de onda plana con marcadores arrastrables y `cueActionsToolbar`.
 /// El tiempo, el cabezal y el lector de indicación viven en subvistas aisladas que solo observan
 /// `store.playbackPosition`, evitando redibujar la forma de onda y la ventana 20 veces por segundo (Punto 6).
@@ -265,16 +265,15 @@ public struct WaveformTimelineView: View {
         let activeViewport = effectiveViewport
 
         VStack(spacing: metrics.waveformInnerSpacing) {
-            // Relojes grandes (peso regular, sin rótulos visibles) + indicación actual/próxima en el centro sin recuadro
-            IsolatedPlaybackClocksRow(
-                store: store,
-                positionStore: store.playbackPosition,
-                currentSong: store.currentSong,
-                isLiveMode: store.isLiveModeActive,
-                isDragging: isDragging,
-                dragNormalizedPosition: dragNormalizedPosition,
-                metrics: metrics
-            )
+            // Indicación actual y siguiente; solo ocupa lugar si la canción tiene indicaciones
+            if store.activeCueDocument?.cues.isEmpty == false {
+                IsolatedLiveCueRow(
+                    store: store,
+                    positionStore: store.playbackPosition,
+                    isLiveMode: store.isLiveModeActive,
+                    metrics: metrics
+                )
+            }
 
             // Regla de tiempo + forma de onda plana + marcadores + cabezal verde con punto arriba
             GeometryReader { geometry in
@@ -366,6 +365,13 @@ public struct WaveformTimelineView: View {
                         }
                     }
                     .frame(width: width, height: waveformInnerHeight)
+                    .overlay(alignment: .top) {
+                        IsolatedWaveformStatus(
+                            positionStore: store.playbackPosition,
+                            song: store.currentSong,
+                            dragNormalizedPosition: isDragging ? dragNormalizedPosition : nil
+                        )
+                    }
                     .overlay(alignment: .bottom) {
                         if !store.isLiveModeActive && activeViewport.isZoomed {
                             WaveformViewportScrollbar(
@@ -1195,134 +1201,119 @@ private struct CueMarkersOverlay: View {
 
 // MARK: - Subvistas aisladas de tiempo, indicación en vivo y cabezal (E / Punto 6)
 
-private struct IsolatedPlaybackClocksRow: View {
-    let store: AppSessionStore
+/// Relojes de la franja de controles: transcurrido y restante. Ancho fijo para que los botones no se muevan.
+struct TransportClocksView: View {
     let positionStore: PlaybackPositionStore
-    let currentSong: Song?
-    let isLiveMode: Bool
-    let isDragging: Bool
-    let dragNormalizedPosition: Double?
-    let metrics: LiveLayoutMetrics
+    let song: Song?
 
     var body: some View {
-        let elapsedSeconds = displayedElapsedSeconds
-        let remainingSeconds = displayedRemainingSeconds
-        let elapsedText = TimeFormatting.mmss(elapsedSeconds)
-        let remainingText = TimeFormatting.remainingMMSS(remainingSeconds)
-        let isFaded = positionStore.isMusicalFadeActive || positionStore.musicalFadeGain < 0.99
-        let liveCues = store.liveCueDisplayState(at: positionStore.currentFrame)
+        let elapsed = song == nil ? 0 : Double(positionStore.displayedElapsedSecond)
+        let remaining = song == nil ? 0 : Double(positionStore.displayedRemainingSecond)
+        let elapsedText = TimeFormatting.mmss(elapsed)
+        let remainingText = TimeFormatting.remainingMMSS(remaining)
 
-        HStack(alignment: .center, spacing: 10) {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(elapsedText)
-                .font(LiveTypography.dynamicNumeric(size: metrics.clockFontSize, weight: .regular))
+                .font(LiveTypography.dynamicNumeric(size: 26, weight: .regular))
                 .foregroundStyle(LiveTheme.textPrimary)
-                .lineLimit(1)
+                .frame(width: 82, alignment: .trailing)
                 .help("Transcurrido")
                 .accessibilityLabel("Transcurrido: \(elapsedText)")
-
-            Spacer(minLength: 6)
-
-            if let previewSeconds = previewSeekSeconds {
-                Text("Saltar a \(TimeFormatting.mmssTenths(previewSeconds))")
-                    .font(LiveTypography.bodySmallNumeric)
-                    .foregroundStyle(LiveTheme.accentPlay)
-                    .lineLimit(1)
-            } else if isFaded {
-                HStack(spacing: 6) {
-                    Image(systemName: "waveform.path.ecg")
-                        .font(.system(size: 12))
-                        .foregroundStyle(LiveTheme.accentFade)
-                    Text("FADE (\(Int((positionStore.musicalFadeGain * 100).rounded()))%) • Click y Guía activos")
-                        .font(LiveTypography.microNumericBold)
-                        .foregroundStyle(LiveTheme.accentFade)
-                        .lineLimit(1)
-                }
-            } else if liveCues.currentCueLabel != nil || liveCues.nextCueLabel != nil {
-                // Indicación actual y próxima en letra grande, sin recuadro.
-                let currentSize: CGFloat = isLiveMode
-                    ? metrics.liveCueTitleFontSize
-                    : max(18, metrics.liveCueTitleFontSize - 6)
-                let nextSize: CGFloat = isLiveMode
-                    ? metrics.liveCueNextFontSize
-                    : max(15, metrics.liveCueNextFontSize - 5)
-
-                HStack(alignment: .firstTextBaseline, spacing: 10) {
-                    if let current = liveCues.currentCueLabel {
-                        Text(current.uppercased())
-                            .font(LiveTypography.dynamicTitle(size: currentSize, weight: .bold))
-                            .foregroundStyle(liveCues.currentCueIsMissingAudio ? LiveTheme.accentWarning : LiveTheme.accentPlay)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .minimumScaleFactor(0.75)
-                    }
-                    if let next = liveCues.nextCueLabel {
-                        HStack(alignment: .firstTextBaseline, spacing: 5) {
-                            Text("→")
-                                .font(LiveTypography.dynamicTitle(size: nextSize, weight: .regular))
-                                .foregroundStyle(LiveTheme.textMuted)
-                            Text(next)
-                                .font(LiveTypography.dynamicTitle(size: nextSize, weight: .semibold))
-                                .foregroundStyle(liveCues.nextCueIsMissingAudio ? LiveTheme.accentWarning : LiveTheme.textPrimary)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                                .minimumScaleFactor(0.75)
-                            if let countdown = liveCues.countdownText {
-                                Text(countdown)
-                                    .font(LiveTypography.dynamicNumeric(size: nextSize, weight: .regular))
-                                    .foregroundStyle(LiveTheme.textSecondary)
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.75)
-                            }
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity)
-            }
-
-            Spacer(minLength: 6)
-
             Text(remainingText)
-                .font(LiveTypography.dynamicNumeric(size: metrics.clockFontSize, weight: .regular))
+                .font(LiveTypography.dynamicNumeric(size: 18, weight: .regular))
                 .foregroundStyle(
-                    (positionStore.isActivelyPlaying && remainingSeconds <= 15.0)
-                        ? LiveTheme.accentWarning
-                        : LiveTheme.textPrimary
+                    positionStore.isActivelyPlaying && remaining <= 15 ? LiveTheme.accentWarning : LiveTheme.textSecondary
                 )
-                .lineLimit(1)
+                .frame(width: 68, alignment: .leading)
                 .help("Restante")
                 .accessibilityLabel("Restante: \(remainingText)")
         }
+        .lineLimit(1)
+        .minimumScaleFactor(0.7)
     }
+}
 
-    private var displayedElapsedSeconds: TimeInterval {
-        guard let song = currentSong else { return 0 }
-        if let dragNorm = dragNormalizedPosition {
-            let targetFrame = clampFrameToTrim(song: song, normalized: dragNorm)
-            return Double(max(0, targetFrame - song.trimStartFrame)) / song.sampleRate
+/// Indicación actual y siguiente, en letra grande y con alto fijo.
+private struct IsolatedLiveCueRow: View {
+    let store: AppSessionStore
+    let positionStore: PlaybackPositionStore
+    let isLiveMode: Bool
+    let metrics: LiveLayoutMetrics
+
+    var body: some View {
+        let liveCues = store.liveCueDisplayState(at: positionStore.currentFrame)
+        let currentSize: CGFloat = isLiveMode
+            ? metrics.liveCueTitleFontSize
+            : max(18, metrics.liveCueTitleFontSize - 6)
+        let nextSize: CGFloat = isLiveMode
+            ? metrics.liveCueNextFontSize
+            : max(15, metrics.liveCueNextFontSize - 5)
+
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            if let current = liveCues.currentCueLabel {
+                Text(current.uppercased())
+                    .font(LiveTypography.dynamicTitle(size: currentSize, weight: .bold))
+                    .foregroundStyle(liveCues.currentCueIsMissingAudio ? LiveTheme.accentWarning : LiveTheme.accentPlay)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .minimumScaleFactor(0.75)
+            }
+            if let next = liveCues.nextCueLabel {
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    Text("→")
+                        .font(LiveTypography.dynamicTitle(size: nextSize, weight: .regular))
+                        .foregroundStyle(LiveTheme.textMuted)
+                    Text(next)
+                        .font(LiveTypography.dynamicTitle(size: nextSize, weight: .semibold))
+                        .foregroundStyle(liveCues.nextCueIsMissingAudio ? LiveTheme.accentWarning : LiveTheme.textPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .minimumScaleFactor(0.75)
+                    if let countdown = liveCues.countdownText {
+                        Text(countdown)
+                            .font(LiveTypography.dynamicNumeric(size: nextSize, weight: .regular))
+                            .foregroundStyle(LiveTheme.textSecondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                    }
+                }
+            }
         }
-        return Double(positionStore.displayedElapsedSecond)
+        .frame(maxWidth: .infinity)
+        .frame(height: (currentSize * 1.22).rounded())
     }
+}
 
-    private var displayedRemainingSeconds: TimeInterval {
-        guard let song = currentSong else { return 0 }
-        if let dragNorm = dragNormalizedPosition {
-            let targetFrame = clampFrameToTrim(song: song, normalized: dragNorm)
-            return Double(max(0, song.trimEndFrame - targetFrame)) / song.sampleRate
+/// Texto breve sobre la onda: a dónde se va a saltar, o que la música está en fade.
+private struct IsolatedWaveformStatus: View {
+    let positionStore: PlaybackPositionStore
+    let song: Song?
+    let dragNormalizedPosition: Double?
+
+    var body: some View {
+        if let text {
+            Text(text)
+                .font(LiveTypography.bodySmallNumeric)
+                .foregroundStyle(LiveTheme.accentPlay)
+                .lineLimit(1)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Capsule().fill(LiveTheme.canvasBackground.opacity(0.9)))
+                .padding(.top, 4)
+                .allowsHitTesting(false)
         }
-        return Double(positionStore.displayedRemainingSecond)
     }
 
-    private var previewSeekSeconds: TimeInterval? {
-        guard isDragging, let song = currentSong, let dragNorm = dragNormalizedPosition else {
-            return nil
+    private var text: String? {
+        if let song, let norm = dragNormalizedPosition {
+            let raw = Int64((max(0, min(1, norm)) * Double(song.durationFrames)).rounded())
+            let frame = max(song.trimStartFrame, min(song.trimEndFrame, raw))
+            return "Saltar a \(TimeFormatting.mmssTenths(Double(max(0, frame - song.trimStartFrame)) / song.sampleRate))"
         }
-        let targetFrame = clampFrameToTrim(song: song, normalized: dragNorm)
-        return Double(max(0, targetFrame - song.trimStartFrame)) / song.sampleRate
-    }
-
-    private func clampFrameToTrim(song: Song, normalized: Double) -> Int64 {
-        let raw = Int64((max(0, min(1, normalized)) * Double(song.durationFrames)).rounded())
-        return max(song.trimStartFrame, min(song.trimEndFrame, raw))
+        if positionStore.isMusicalFadeActive || positionStore.musicalFadeGain < 0.99 {
+            return "FADE (\(Int((positionStore.musicalFadeGain * 100).rounded()))%) • Click y Guía activos"
+        }
+        return nil
     }
 }
 

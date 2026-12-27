@@ -1,21 +1,23 @@
 import SequenceCore
 import SwiftUI
 
-/// Panel izquierdo plano de gestión y operación en vivo de setlists (R2 / R5).
-public struct SetlistSidebarView: View {
+/// Franja de canciones: setlist activo a la izquierda, canciones en fila y, entre ellas, qué pasa al terminar cada una.
+public struct SetlistStripView: View {
     @Bindable var store: AppSessionStore
+    let onOpenLibrary: () -> Void
     @State private var isCreateSetlistPresented = false
     @State private var newSetlistName = ""
     @State private var newSetlistTransitionMode: SongTransitionMode = .waitAtNext
     @State private var isRenameSetlistPresented = false
     @State private var renameSetlistText = ""
 
-    public init(store: AppSessionStore) {
+    public init(store: AppSessionStore, onOpenLibrary: @escaping () -> Void) {
         self.store = store
+        self.onOpenLibrary = onOpenLibrary
     }
 
     public var body: some View {
-        VStack(spacing: 0) {
+        HStack(spacing: 0) {
             // Encabezado compacto: nombre del setlist (menú para cambiarlo), + y opciones
             HStack(spacing: 4) {
                 if store.engineState.transportState.isActivelyPlaying {
@@ -65,7 +67,8 @@ public struct SetlistSidebarView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .contentShape(Rectangle())
                     }
-                    .menuStyle(.borderlessButton)
+                    .menuStyle(.button)
+                    .buttonStyle(.plain)
                     .menuIndicator(.hidden)
                     .help("Cambiar setlist activo")
                     .accessibilityLabel("Setlist activo: \(store.activeSetlist?.name ?? "Sin setlist")")
@@ -145,48 +148,16 @@ public struct SetlistSidebarView: View {
                 }
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 5)
+            .frame(width: 190)
 
             Rectangle()
                 .fill(LiveTheme.borderSubtle)
-                .frame(height: 1)
+                .frame(width: 1)
 
-            // Lista ordenada de canciones del setlist (filas planas y compactas)
             if let setlist = store.activeSetlist {
-                if setlist.items.isEmpty {
-                    VStack(spacing: 6) {
-                        Image(systemName: "music.note.list")
-                            .font(.system(size: 22))
-                            .foregroundStyle(LiveTheme.textMuted)
-                        Text("Este setlist está vacío")
-                            .font(LiveTypography.bodySemibold)
-                            .foregroundStyle(LiveTheme.textSecondary)
-                        Text("Cambia a «Biblioteca» para importar carpetas y agregar canciones.")
-                            .font(LiveTypography.microRegular)
-                            .foregroundStyle(LiveTheme.textMuted)
-                            .multilineTextAlignment(.center)
-                    }
-                    .padding(14)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    ScrollView {
-                        LazyVStack(spacing: 0) {
-                            ForEach(Array(setlist.items.enumerated()), id: \.element.id) { index, item in
-                                SetlistItemRowView(
-                                    store: store,
-                                    index: index,
-                                    item: item,
-                                    totalCount: setlist.items.count
-                                )
-                                Rectangle()
-                                    .fill(LiveTheme.borderSubtle.opacity(0.45))
-                                    .frame(height: 1)
-                            }
-                        }
-                    }
-                }
+                songRow(setlist)
             } else {
-                VStack(spacing: 8) {
+                HStack(spacing: 12) {
                     Text("Sin setlists creados")
                         .font(LiveTypography.bodySemibold)
                         .foregroundStyle(LiveTheme.textSecondary)
@@ -229,6 +200,45 @@ public struct SetlistSidebarView: View {
         } message: { confirmation in
             Text("Se eliminará el setlist «\(confirmation.setlistName)» (\(confirmation.itemCount) canciones). Las canciones permanecerán en tu biblioteca local.")
         }
+    }
+
+    private func songRow(_ setlist: Setlist) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 0) {
+                    ForEach(Array(setlist.items.enumerated()), id: \.element.id) { index, item in
+                        SetlistSongCard(store: store, index: index, item: item, totalCount: setlist.items.count)
+                            .id(item.id)
+                        if index < setlist.items.count - 1 {
+                            TransitionMenu(store: store, item: item)
+                        }
+                    }
+                    if !store.isEditingLocked {
+                        Button(action: onOpenLibrary) {
+                            Label("Agregar canción", systemImage: "plus")
+                                .font(LiveTypography.bodySmallSemibold)
+                                .foregroundStyle(LiveTheme.textSecondary)
+                                .padding(.horizontal, 14)
+                                .frame(maxHeight: .infinity)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Abrir la biblioteca para agregar canciones a este setlist")
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+            }
+            .onAppear { scrollToCurrent(proxy) }
+            .onChange(of: store.currentSetlistItemID) { _, _ in
+                withAnimation(.easeOut(duration: 0.2)) { scrollToCurrent(proxy) }
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func scrollToCurrent(_ proxy: ScrollViewProxy) {
+        if let id = store.currentSetlistItemID { proxy.scrollTo(id, anchor: .center) }
     }
 
     // MARK: - Hojas de crear / renombrar setlist
@@ -301,9 +311,57 @@ public struct SetlistSidebarView: View {
     }
 }
 
-// MARK: - Fila plana y compacta de canción en setlist
+// MARK: - Qué pasa entre una canción y la siguiente
 
-private struct SetlistItemRowView: View {
+private struct TransitionMenu: View {
+    let store: AppSessionStore
+    let item: SetlistItem
+
+    var body: some View {
+        let continues = item.transitionMode == .continueToNext
+        let label = VStack(spacing: 2) {
+            Image(systemName: continues ? "arrow.right" : "pause")
+                .font(.system(size: 12, weight: .bold))
+                .frame(height: 14)
+            Text(continues ? "Continuar" : "Esperar")
+                .font(LiveTypography.microMedium)
+        }
+        .foregroundStyle(continues ? LiveTheme.accentPlay : LiveTheme.textSecondary)
+        .frame(width: 66)
+        .frame(maxHeight: .infinity)
+        .contentShape(Rectangle())
+
+        if store.isEditingLocked {
+            label.help(item.transitionMode.displayNameES)
+        } else {
+            Menu {
+                ForEach(SongTransitionMode.allCases, id: \.self) { mode in
+                    Button {
+                        Task { await store.setItemTransitionMode(mode, forItem: item.id) }
+                    } label: {
+                        if mode == item.transitionMode {
+                            Label(mode.displayNameES, systemImage: "checkmark")
+                        } else {
+                            Text(mode.displayNameES)
+                        }
+                    }
+                }
+            } label: {
+                label
+            }
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .fixedSize(horizontal: true, vertical: false)
+            .help("Al terminar esta canción: \(item.transitionMode.displayNameES)")
+            .accessibilityLabel("Al terminar la canción: \(item.transitionMode.displayNameES)")
+        }
+    }
+}
+
+// MARK: - Tarjeta de canción
+
+private struct SetlistSongCard: View {
     @Bindable var store: AppSessionStore
     let index: Int
     let item: SetlistItem
@@ -329,16 +387,6 @@ private struct SetlistItemRowView: View {
 
     private var songTitle: String {
         song?.title ?? "Canción no encontrada"
-    }
-
-    private var leftBarColor: Color {
-        if isArmedSwitch {
-            return LiveTheme.accentWarning
-        }
-        if isCurrent {
-            return LiveTheme.accentPlay
-        }
-        return .clear
     }
 
     private var rowBackground: Color {
@@ -369,156 +417,44 @@ private struct SetlistItemRowView: View {
         return parts.joined(separator: " • ")
     }
 
-    var body: some View {
-        HStack(spacing: 0) {
-            // Barra izquierda de 3 pt para canción actual (verde) o cambio armado (naranja)
-            Rectangle()
-                .fill(leftBarColor)
-                .frame(width: 3)
-
-            HStack(alignment: .center, spacing: 6) {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 5) {
-                        Text(songTitle)
-                            .font(isCurrent ? LiveTypography.bodyBold : LiveTypography.bodySemibold)
-                            .foregroundStyle(LiveTheme.textPrimary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-
-                        if isArmedSwitch {
-                            Text("CONFIRMAR")
-                                .font(LiveTypography.microBold)
-                                .foregroundStyle(.black)
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 1)
-                                .background(LiveTheme.accentWarning)
-                        } else if isNext {
-                            HStack(spacing: 3) {
-                                Circle()
-                                    .fill(store.engineState.isNextSongPreloaded ? LiveTheme.accentPlay : LiveTheme.accentWarning)
-                                    .frame(width: 5, height: 5)
-                                Text("Sig.")
-                                    .font(LiveTypography.microMedium)
-                                    .foregroundStyle(LiveTheme.textMuted)
-                            }
-                            .accessibilityLabel(store.engineState.isNextSongPreloaded ? "Siguiente canción lista" : "Siguiente canción cargando")
-                        }
-                    }
-
-                    // Subtítulo compacto: «4/4 · Esperar» (acción editable al clic en edición)
-                    HStack(spacing: 4) {
-                        if let song {
-                            Text(song.timeSignature.description)
-                                .font(LiveTypography.microNumeric)
-                                .foregroundStyle(LiveTheme.textMuted)
-                            Text("·")
-                                .font(LiveTypography.microMedium)
-                                .foregroundStyle(LiveTheme.textMuted)
-                        }
-
-                        if store.isEditingLocked {
-                            Text(item.transitionMode == .continueToNext ? "Continuar" : "Esperar")
-                                .font(LiveTypography.microMedium)
-                                .foregroundStyle(item.transitionMode == .continueToNext ? LiveTheme.accentWarning : LiveTheme.textMuted)
-                                .lineLimit(1)
-                        } else {
-                            Button {
-                                toggleTransitionMode()
-                            } label: {
-                                Text(item.transitionMode == .continueToNext ? "Continuar" : "Esperar")
-                                    .font(LiveTypography.microMedium)
-                                    .foregroundStyle(item.transitionMode == .continueToNext ? LiveTheme.accentWarning : LiveTheme.textSecondary)
-                                    .lineLimit(1)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .help("Cambiar acción al terminar esta canción (\(item.transitionMode.displayNameES))")
-                            .accessibilityLabel("Acción al terminar \(songTitle): \(item.transitionMode.displayNameES)")
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    Task {
-                        await store.requestSelectSetlistItem(item.id)
-                    }
-                }
-
-                // Derecha: duración (o controles Subir/Bajar/Quitar al pasar el cursor en modo edición)
-                ZStack(alignment: .trailing) {
-                    if let song {
-                        Text(TimeFormatting.mmss(song.effectiveDurationSeconds))
-                            .font(LiveTypography.microNumericMedium)
-                            .foregroundStyle(LiveTheme.textSecondary)
-                            .opacity((!store.isEditingLocked && isHovered) ? 0 : 1)
-                    }
-
-                    if !store.isEditingLocked {
-                        HStack(spacing: 2) {
-                            Button {
-                                Task {
-                                    await store.moveSetlistItem(fromIndex: index, toIndex: max(0, index - 1))
-                                }
-                            } label: {
-                                Image(systemName: "arrow.up")
-                                    .font(.system(size: 11, weight: .bold))
-                                    .foregroundStyle(index == 0 ? LiveTheme.textMuted.opacity(0.45) : LiveTheme.textSecondary)
-                                    .frame(width: 20, height: 22)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(index == 0)
-                            .help("Subir en el setlist")
-                            .accessibilityLabel("Subir \(songTitle) en el setlist")
-
-                            Button {
-                                Task {
-                                    await store.moveSetlistItem(fromIndex: index, toIndex: min(totalCount - 1, index + 1))
-                                }
-                            } label: {
-                                Image(systemName: "arrow.down")
-                                    .font(.system(size: 11, weight: .bold))
-                                    .foregroundStyle(index >= totalCount - 1 ? LiveTheme.textMuted.opacity(0.45) : LiveTheme.textSecondary)
-                                    .frame(width: 20, height: 22)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(index >= totalCount - 1)
-                            .help("Bajar en el setlist")
-                            .accessibilityLabel("Bajar \(songTitle) en el setlist")
-
-                            Button {
-                                Task {
-                                    await store.removeSetlistItem(item.id)
-                                }
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 11, weight: .bold))
-                                    .foregroundStyle(LiveTheme.accentDanger)
-                                    .frame(width: 20, height: 22)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .help("Quitar del setlist")
-                            .accessibilityLabel("Quitar \(songTitle) del setlist")
-                        }
-                        .opacity(isHovered ? 1 : 0)
-                        .allowsHitTesting(isHovered)
-                    }
-                }
-                .fixedSize()
+    private var status: (text: String, color: Color)? {
+        if isArmedSwitch { return ("Confirmar", LiveTheme.accentWarning) }
+        if isCurrent {
+            switch store.engineState.transportState {
+            case .playing: return ("Sonando", LiveTheme.accentPlay)
+            case .paused, .pausing: return ("En pausa", LiveTheme.accentPause)
+            case .stopped, .stopping: return ("Lista", LiveTheme.textMuted)
             }
-            .padding(.leading, 8)
-            .padding(.trailing, 10)
-            .padding(.vertical, 6)
         }
-        .background(rowBackground)
-        .contentShape(Rectangle())
-        .onHover { hovering in
-            isHovered = hovering
+        if isNext {
+            return store.engineState.isNextSongPreloaded
+                ? ("Siguiente", LiveTheme.textSecondary)
+                : ("Cargando…", LiveTheme.accentWarning)
         }
+        return nil
+    }
+
+    private var detail: String {
+        guard let song else { return "" }
+        var parts: [String] = []
+        if let key = song.musicalKey { parts.append(key.rawValue) }
+        parts.append(TimeFormatting.mmss(song.effectiveDurationSeconds))
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        Button {
+            Task { await store.requestSelectSetlistItem(item.id) }
+        } label: {
+            card
+        }
+        .buttonStyle(.plain)
+        .overlay(alignment: .topTrailing) {
+            if isHovered, !store.isEditingLocked { editButtons }
+        }
+        .onHover { isHovered = $0 }
         .help(rowHelpText)
+        .accessibilityAddTraits(isCurrent ? .isSelected : [])
         .contextMenu {
             Button("Seleccionar canción") {
                 Task {
@@ -527,6 +463,9 @@ private struct SetlistItemRowView: View {
             }
 
             if !store.isEditingLocked {
+                if let song {
+                    Button("Editar canción…") { store.editingMetadataSong = song }
+                }
                 Divider()
 
                 Button(
@@ -539,14 +478,14 @@ private struct SetlistItemRowView: View {
 
                 Divider()
 
-                Button("Subir en el setlist") {
+                Button("Mover antes") {
                     Task {
                         await store.moveSetlistItem(fromIndex: index, toIndex: max(0, index - 1))
                     }
                 }
                 .disabled(index == 0)
 
-                Button("Bajar en el setlist") {
+                Button("Mover después") {
                     Task {
                         await store.moveSetlistItem(fromIndex: index, toIndex: min(totalCount - 1, index + 1))
                     }
@@ -565,6 +504,83 @@ private struct SetlistItemRowView: View {
                 Text("Edición bloqueada en Modo en vivo")
             }
         }
+    }
+
+    private var card: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(songTitle)
+                .font(isCurrent ? LiveTypography.bodyBold : LiveTypography.bodySemibold)
+                .foregroundStyle(LiveTheme.textPrimary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            HStack(spacing: 6) {
+                Text(detail)
+                    .font(LiveTypography.microNumericMedium)
+                    .foregroundStyle(LiveTheme.textSecondary)
+                Spacer(minLength: 4)
+                if let status {
+                    Text(status.text)
+                        .font(LiveTypography.microBold)
+                        .foregroundStyle(status.color)
+                }
+            }
+            .lineLimit(1)
+        }
+        .padding(.horizontal, 10)
+        .frame(width: 196)
+        .frame(maxHeight: .infinity)
+        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(rowBackground))
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(borderColor, lineWidth: isCurrent || isArmedSwitch ? 1.5 : 1)
+        )
+        .contentShape(Rectangle())
+    }
+
+    private var borderColor: Color {
+        if isArmedSwitch { return LiveTheme.accentWarning }
+        return isCurrent ? LiveTheme.accentPlay : LiveTheme.borderSubtle
+    }
+
+    private var editButtons: some View {
+        HStack(spacing: 0) {
+            editButton("chevron.left", "Mover \(songTitle) antes", isDisabled: index == 0) {
+                await store.moveSetlistItem(fromIndex: index, toIndex: max(0, index - 1))
+            }
+            editButton("chevron.right", "Mover \(songTitle) después", isDisabled: index >= totalCount - 1) {
+                await store.moveSetlistItem(fromIndex: index, toIndex: min(totalCount - 1, index + 1))
+            }
+            if let song {
+                editButton("pencil", "Editar los datos de \(songTitle)") { store.editingMetadataSong = song }
+            }
+            editButton("xmark", "Quitar \(songTitle) del setlist", color: LiveTheme.accentDanger) {
+                await store.removeSetlistItem(item.id)
+            }
+        }
+        .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(LiveTheme.elevatedSurface))
+        .padding(3)
+    }
+
+    private func editButton(
+        _ symbol: String,
+        _ title: String,
+        color: Color = LiveTheme.textSecondary,
+        isDisabled: Bool = false,
+        action: @escaping @MainActor () async -> Void
+    ) -> some View {
+        Button {
+            Task { await action() }
+        } label: {
+            Image(systemName: symbol)
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(color.opacity(isDisabled ? 0.4 : 1))
+                .frame(width: 24, height: 22)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .help(title)
+        .accessibilityLabel(title)
     }
 
     private func toggleTransitionMode() {

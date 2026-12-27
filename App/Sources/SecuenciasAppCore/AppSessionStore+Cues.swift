@@ -815,7 +815,7 @@ public extension AppSessionStore {
         }
         await waitForPendingCueRender()
         guard !isPlaybackActiveOrStarting, !isLiveModeActive else { return }
-        await reloadCurrentSongPreservingPosition()
+        await reloadCurrentSongPreservingPosition(onlyIfPending: true)
     }
 
     func regenerateCurrentCueTrackIfStaleWhenStopped() async {
@@ -826,10 +826,29 @@ public extension AppSessionStore {
         }
     }
 
-    private func reloadCurrentSongPreservingPosition() async {
+    /// Una sola recarga a la vez: el sondeo y «Pausar» pueden pedirla juntos, y la segunda leería la posición
+    /// ya en cero y dejaría la canción al inicio. Quien llega después espera y, si ya no falta nada, termina.
+    private func reloadCurrentSongPreservingPosition(onlyIfPending: Bool = false) async {
+        while let running = cueReloadTask {
+            await running.value
+        }
+        if onlyIfPending, !hasPendingCueReloadOnStop { return }
+        let task = Task { @MainActor in
+            await self.performCurrentSongReload()
+            self.cueReloadTask = nil
+        }
+        cueReloadTask = task
+        await task.value
+        await refreshEnginePoll()
+    }
+
+    private func performCurrentSongReload() async {
         guard let song = currentSong, let item = currentSetlistItem else { return }
         guard !isPlaybackActiveOrStarting else { return }
-        let savedFrame = playbackPosition.currentFrame
+        // La posición se pide al motor: la de la pantalla puede ser de un sondeo atrasado.
+        let engineSnapshot = await engineController.pollState().snapshot
+        let savedFrame = engineSnapshot.activeSongID == song.id ? engineSnapshot.currentFrame : playbackPosition.currentFrame
+        guard currentSong?.id == song.id, !isPlaybackActiveOrStarting else { return }
         let playbackSong = workspace.playbackSong(for: song)
         do {
             try await engineController.loadSong(
@@ -842,7 +861,6 @@ public extension AppSessionStore {
             }
             hasPendingCueReloadOnStop = false
             removeAlert(kind: .cuePendingReload)
-            await refreshEnginePoll()
         } catch {
             presentErrorAlert(kind: .cueRenderError, title: "No se pudo aplicar la nueva pista de indicaciones", error: error)
         }

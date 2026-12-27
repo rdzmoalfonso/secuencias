@@ -433,7 +433,11 @@ final class CuesCorrection1Tests: XCTestCase {
                 return docW > sv.bounds.width + 1
             }
             let consoleScrollViews = scrollers.filter { sv in
+                // La franja de canciones también se desplaza en horizontal, pero está por encima del MAESTRO.
                 sv.hasHorizontalScroller && sv.bounds.width > width * 0.5
+                    && sv.convert(sv.bounds, to: hosting).intersects(
+                        CGRect(x: 0, y: capturedMasterFrame.minY, width: width, height: capturedMasterFrame.height)
+                    )
             }
             XCTAssertFalse(consoleScrollViews.isEmpty, "[\(label)] Debe existir el ScrollView horizontal de la consola")
             for sv in consoleScrollViews {

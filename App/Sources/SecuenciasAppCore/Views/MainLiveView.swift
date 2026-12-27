@@ -101,18 +101,11 @@ public struct TransportBarFramePreferenceKey: PreferenceKey {
 /// Adapta su altura para verse completa sin recortes a 1440×790 y 1120×700 incluso con 2 avisos y 17 canales.
 /// Observa solo estado estructural del motor (`store.engineState`) para evitar redibujos en cada sondeo (Punto 6).
 public struct MainLiveView: View {
-    public enum SidebarTab: String, CaseIterable, Identifiable {
-        case setlist
-        case library
-
-        public var id: String { rawValue }
-    }
-
     @Bindable var store: AppSessionStore
     private let layoutSizeOverride: CGSize?
     private let enforceWindowMinimumFrame: Bool
 
-    @State private var sidebarTab: SidebarTab = .setlist
+    @State private var isLibraryPresented = false
     @State private var measuredContainerSize: CGSize?
 
     public init(
@@ -127,7 +120,7 @@ public struct MainLiveView: View {
 
     private var visibleNoticeCount: Int {
         store.alerts.count
-            + (store.cueMusicOverlap != nil ? 1 : 0)
+            + (store.unacknowledgedCueMusicOverlap != nil ? 1 : 0)
             + (store.pendingSongSwitch != nil ? 1 : 0)
     }
 
@@ -153,6 +146,7 @@ public struct MainLiveView: View {
                 .ignoresSafeArea()
 
             VStack(spacing: 0) {
+                // Franja 1: controles e indicadores principales
                 topStatusBar(metrics: metrics)
                     .padding(.horizontal, metrics.outerHorizontalPadding)
                     .padding(.vertical, metrics.topBarVerticalPadding)
@@ -162,26 +156,23 @@ public struct MainLiveView: View {
                     .fill(store.isLiveModeActive ? LiveTheme.accentLive.opacity(0.75) : LiveTheme.borderSubtle)
                     .frame(height: 1)
 
-                // Sección intermedia plana: Setlist/Biblioteca | línea 1 pt | Forma de onda + regla
-                HStack(alignment: .top, spacing: 0) {
-                    leftSidebar(metrics: metrics)
-                        .frame(width: metrics.sidebarWidth)
-                        .frame(minHeight: 120, maxHeight: .infinity)
-
-                    Rectangle()
-                        .fill(LiveTheme.borderSubtle)
-                        .frame(width: 1)
-
-                    WaveformTimelineView(store: store, metrics: metrics)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-                .frame(maxHeight: .infinity)
+                // Franja 2: canciones y qué pasa entre ellas
+                SetlistStripView(store: store, onOpenLibrary: { isLibraryPresented = true })
+                    .frame(height: metrics.songStripHeight)
 
                 Rectangle()
                     .fill(LiveTheme.borderSubtle)
                     .frame(height: 1)
 
-                // Mezclador plano a todo el ancho de la ventana (con MAESTRO fijo a la derecha)
+                // Franja 3: onda en ejecución
+                WaveformTimelineView(store: store, metrics: metrics)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                Rectangle()
+                    .fill(LiveTheme.borderSubtle)
+                    .frame(height: 1)
+
+                // Franja 4: mezclador plano a todo el ancho de la ventana (con MAESTRO fijo a la derecha)
                 LiveMixerView(store: store, metrics: metrics)
                     .layoutPriority(1)
 
@@ -272,6 +263,31 @@ public struct MainLiveView: View {
             Text("Las siguientes indicaciones están marcadas como «Falta grabar» (se verán en pantalla pero no sonarán):\n\n\(lines)")
         }
         .alert(
+            "¿Borrar canción de la biblioteca?",
+            isPresented: Binding(
+                get: { store.pendingSongDeletion != nil },
+                set: { if !$0 { store.pendingSongDeletion = nil } }
+            ),
+            presenting: store.pendingSongDeletion
+        ) { song in
+            Button("Cancelar", role: .cancel) {
+                store.pendingSongDeletion = nil
+            }
+            Button("Borrar canción", role: .destructive) {
+                Task {
+                    await store.confirmDeleteSong(song)
+                }
+            }
+        } message: { song in
+            Text("Se eliminará «\(song.title)» de la biblioteca local y de los setlists donde aparezca. Tus archivos originales en disco nunca se modifican.")
+        }
+        .onChange(of: store.pendingSongDeletion?.id) { _, id in
+            if id != nil { isLibraryPresented = false }
+        }
+        .onChange(of: store.editingMetadataSong?.id) { _, id in
+            if id != nil { isLibraryPresented = false }
+        }
+        .alert(
             "Resultado de la importación",
             isPresented: Binding(
                 get: { store.lastBatchImportSummary != nil },
@@ -311,7 +327,7 @@ public struct MainLiveView: View {
                 }
 
                 // Aviso C3 compacto de una línea cuando Click o Guía comparten salida con música
-                if let overlap = store.cueMusicOverlap {
+                if let overlap = store.unacknowledgedCueMusicOverlap {
                     cueMusicOverlapBanner(overlap, metrics: metrics)
                         .padding(.horizontal, metrics.outerHorizontalPadding)
                         .padding(.top, metrics.noticeTopPadding)
@@ -343,6 +359,12 @@ public struct MainLiveView: View {
 
     private func topStatusBar(metrics: LiveLayoutMetrics) -> some View {
         HStack(spacing: 10) {
+            tempoCell
+
+            TransportClocksView(positionStore: store.playbackPosition, song: store.currentSong)
+
+            topBarVerticalDivider
+
             // Transporte compacto: vive en la barra superior, así que nunca se mueve al aparecer avisos.
             transportControls(metrics: metrics)
                 .fixedSize()
@@ -356,14 +378,6 @@ public struct MainLiveView: View {
                 )
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("main-transport-bar")
-
-            topBarVerticalDivider
-
-            currentSongCell
-
-            if let nextSong = store.nextSong {
-                nextSongCell(nextSong)
-            }
 
             Spacer(minLength: 8)
 
@@ -431,6 +445,29 @@ public struct MainLiveView: View {
                 ? "Modo en vivo: edición bloqueada y la Mac no entra en reposo. Clic para volver a editar"
                 : "Modo edición. Clic para pasar a Modo en vivo: bloquea la edición y evita que la Mac entre en reposo")
             .accessibilityLabel(store.isLiveModeActive ? "Modo en vivo activo" : "Modo edición activo")
+
+            Button {
+                isLibraryPresented.toggle()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "music.note.list")
+                        .font(.system(size: 13, weight: .semibold))
+                    Text("Biblioteca")
+                        .font(LiveTypography.bodySmallSemibold)
+                }
+                .foregroundStyle(LiveTheme.textPrimary)
+                .padding(.horizontal, 4)
+                .frame(minHeight: 32)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Importar canciones y agregarlas al setlist")
+            .popover(isPresented: $isLibraryPresented, arrowEdge: .bottom) {
+                LibrarySidebarView(store: store)
+                    .frame(width: 340, height: 420)
+                    .background(LiveTheme.canvasBackground)
+                    .preferredColorScheme(.dark)
+            }
 
             // Menú de engranaje: Salidas y tono, Control remoto (con estado y teléfonos) y Diagnóstico (con underruns)
             settingsGearMenu
@@ -746,6 +783,16 @@ public struct MainLiveView: View {
                 .controlSize(.small)
                 .accessibilityLabel("Usar rutas recomendadas para separar Click y Guía de la música")
             }
+
+            Button {
+                store.acknowledgeCueMusicOverlap()
+            } label: {
+                Text("Enterado")
+                    .font(LiveTypography.microSemibold)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("Cerrar este aviso sin cambiar las salidas. Vuelve a salir si las cambias, en otra canción o al abrir la app de nuevo")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, metrics.noticeVerticalPadding)
@@ -798,120 +845,22 @@ public struct MainLiveView: View {
         .background(LiveTheme.accentWarning)
     }
 
-    // MARK: - Columna izquierda plana (pestañas de texto con línea inferior en la activa)
+    // MARK: - Tempo y compás
 
-    private func leftSidebar(metrics: LiveLayoutMetrics) -> some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 0) {
-                sidebarTabButton(title: "Setlist", tab: .setlist)
-                sidebarTabButton(title: "Biblioteca (\(store.songs.count))", tab: .library)
-            }
-            .padding(.horizontal, 8)
-            .overlay(alignment: .bottom) {
-                Rectangle()
-                    .fill(LiveTheme.borderSubtle)
-                    .frame(height: 1)
-            }
-
-            if sidebarTab == .setlist {
-                SetlistSidebarView(store: store)
-            } else {
-                LibrarySidebarView(store: store)
-            }
+    private var tempoCell: some View {
+        let bpm = store.currentSong?.tempoBPM ?? store.activeCueDocument?.beatGrid.averageBPM
+        return VStack(spacing: 1) {
+            Text(bpm.map { "\(Int($0.rounded()))" } ?? "—")
+                .font(LiveTypography.bodySmallNumeric)
+                .foregroundStyle(LiveTheme.textPrimary)
+            Text(store.currentSong?.timeSignature.description ?? "—")
+                .font(LiveTypography.microNumericMedium)
+                .foregroundStyle(LiveTheme.textSecondary)
         }
-    }
-
-    private func sidebarTabButton(title: String, tab: SidebarTab) -> some View {
-        let isActive = (sidebarTab == tab)
-        return Button {
-            sidebarTab = tab
-        } label: {
-            Text(title)
-                .font(isActive ? LiveTypography.bodySmallSemibold : LiveTypography.bodySmallMedium)
-                .foregroundStyle(isActive ? LiveTheme.textPrimary : LiveTheme.textMuted)
-                .lineLimit(1)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 7)
-                .frame(maxWidth: .infinity)
-                .overlay(alignment: .bottom) {
-                    Rectangle()
-                        .fill(isActive ? LiveTheme.accentPlay : Color.clear)
-                        .frame(height: 2)
-                }
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(isActive ? .isSelected : [])
-    }
-
-    // MARK: - Canción actual y siguiente dentro de la barra superior (R5)
-
-    private var currentSongCell: some View {
-        HStack(spacing: 6) {
-            VStack(alignment: .leading, spacing: 0) {
-                Text(store.currentSong?.title ?? "Sin canción")
-                    .font(LiveTypography.subheadlineBold)
-                    .foregroundStyle(LiveTheme.textPrimary)
-                Text(currentSongDetail)
-                    .font(LiveTypography.microNumericMedium)
-                    .foregroundStyle(transportStatus.color)
-            }
-            .lineLimit(1)
-            .truncationMode(.tail)
-
-            if let song = store.currentSong, !store.isEditingLocked {
-                Button {
-                    store.editingMetadataSong = song
-                } label: {
-                    Image(systemName: "pencil")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(LiveTheme.textSecondary)
-                        .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("Editar los datos de la canción")
-                .accessibilityLabel("Editar canción")
-            }
-        }
-        .help(store.currentSong?.title ?? "Importa una carpeta en Biblioteca y agrégala al setlist")
-        .layoutPriority(1)
-    }
-
-    private var currentSongDetail: String {
-        guard let song = store.currentSong else { return "Elige una del setlist" }
-        var parts = [transportStatus.label]
-        if let key = song.musicalKey { parts.append(key.rawValue) }
-        if let bpm = song.tempoBPM { parts.append("\(Int(bpm.rounded())) BPM") }
-        return parts.joined(separator: " • ")
-    }
-
-    private func nextSongCell(_ nextSong: Song) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: "arrow.right")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(LiveTheme.textMuted)
-            VStack(alignment: .leading, spacing: 0) {
-                Text(nextSong.title)
-                    .font(LiveTypography.bodySmallMedium)
-                    .foregroundStyle(LiveTheme.textSecondary)
-                Text(store.engineState.isNextSongPreloaded ? "Siguiente • Lista" : "Siguiente • Cargando…")
-                    .font(LiveTypography.microMedium)
-                    .foregroundStyle(store.engineState.isNextSongPreloaded ? LiveTheme.textMuted : LiveTheme.accentWarning)
-            }
-            .lineLimit(1)
-            .truncationMode(.tail)
-        }
-        .padding(.leading, 4)
-        .help("Siguiente: \(nextSong.title)")
-    }
-
-    private var transportStatus: (label: String, color: Color) {
-        switch store.engineState.transportState {
-        case .playing: return ("Sonando", LiveTheme.accentPlay)
-        case .paused, .pausing: return ("En pausa", LiveTheme.accentPause)
-        case .stopped, .stopping: return ("Detenida", LiveTheme.textMuted)
-        }
+        .lineLimit(1)
+        .frame(width: 34)
+        .help("Tempo (pulsos por minuto) y compás")
+        .accessibilityElement(children: .combine)
     }
 
     // MARK: - Botones de transporte sin caja (INICIO, REPRODUCIR/PAUSAR círculo 34 pt, SIGUIENTE, FADE)
@@ -1159,5 +1108,16 @@ private struct FadeCurveIcon: Shape {
         path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
         path.closeSubpath()
         return path
+    }
+}
+
+private extension SongBeatGrid {
+    /// Tempo medido en el click (o puesto a mano), para mostrarlo cuando la canción no lo trae escrito.
+    var averageBPM: Double? {
+        if let manualTempoBPM { return manualTempoBPM }
+        guard beatFrames.count > 8 else { return nil }
+        let gaps = zip(beatFrames.dropFirst(), beatFrames).map { $0 - $1 }.sorted()
+        let median = gaps[gaps.count / 2]
+        return median > 0 ? 60 * LibraryAudioFormat.sampleRate / Double(median) : nil
     }
 }

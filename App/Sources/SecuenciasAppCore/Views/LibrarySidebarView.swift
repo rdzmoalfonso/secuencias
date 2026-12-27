@@ -2,7 +2,7 @@ import AppKit
 import SequenceCore
 import SwiftUI
 
-/// Panel izquierdo plano de biblioteca local e importación de carpetas de canciones (R1 / A6).
+/// Panel de biblioteca local e importación de carpetas de canciones (R1 / A6).
 public struct LibrarySidebarView: View {
     @Bindable var store: AppSessionStore
     @State private var searchText = ""
@@ -78,25 +78,6 @@ public struct LibrarySidebarView: View {
                     }
                 }
             }
-        }
-        .alert(
-            "¿Borrar canción de la biblioteca?",
-            isPresented: Binding(
-                get: { store.pendingSongDeletion != nil },
-                set: { if !$0 { store.pendingSongDeletion = nil } }
-            ),
-            presenting: store.pendingSongDeletion
-        ) { song in
-            Button("Cancelar", role: .cancel) {
-                store.pendingSongDeletion = nil
-            }
-            Button("Borrar canción", role: .destructive) {
-                Task {
-                    await store.confirmDeleteSong(song)
-                }
-            }
-        } message: { song in
-            Text("Se eliminará «\(song.title)» de la biblioteca local y de los setlists donde aparezca. Tus archivos originales en disco nunca se modifican.")
         }
     }
 

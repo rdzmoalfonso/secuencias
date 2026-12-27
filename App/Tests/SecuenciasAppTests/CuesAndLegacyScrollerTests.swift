@@ -214,6 +214,52 @@ final class CuesAndLegacyScrollerTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(m1120.faderUsableTravel, 90.0)
     }
 
+    // MARK: - Dar por enterado el aviso de salidas compartidas
+
+    func testAcknowledgedOverlapStaysClosedUntilRoutesChange() async throws {
+        let (store, _) = try makeSimulatedStore(subdir: "Enterado", channelCount: 10, packDir: try makeSyntheticUniversalPackDir())
+        defer { store.stopPollingAndShutdown() }
+        await store.startSession()
+        await store.importSongFolders([try make16TrackSongFolder(named: "Enterado")], addToActiveSetlist: false)
+        _ = await store.createSetlist(name: "Culto")
+        await store.addSongToActiveSetlist(try XCTUnwrap(store.songs.first).id)
+        let piano = try XCTUnwrap(store.activeTracks.first { $0.category == .piano })
+        let original = store.outputAssignment(for: piano)
+
+        await store.setTrackOutput(.mono(channel: 1), for: piano.id)
+        await store.refreshEnginePoll()
+        XCTAssertNotNil(store.unacknowledgedCueMusicOverlap)
+
+        store.acknowledgeCueMusicOverlap()
+        await store.refreshEnginePoll()
+        XCTAssertNil(store.unacknowledgedCueMusicOverlap)
+        XCTAssertNotNil(store.cueMusicOverlap, "El cruce sigue existiendo; solo se cerró el aviso")
+
+        // Cambiar a otra entrada con la misma canción la recarga: el aviso debe seguir cerrado.
+        await store.addSongToActiveSetlist(try XCTUnwrap(store.songs.first).id)
+        let second = try XCTUnwrap(store.activeSetlist?.items.last)
+        await store.requestSelectSetlistItem(second.id)
+        for _ in 0..<50 where store.cueMusicOverlap == nil || store.currentSetlistItemID != second.id {
+            try await Task.sleep(nanoseconds: 100_000_000)
+            await store.refreshEnginePoll()
+        }
+        XCTAssertEqual(store.currentSetlistItemID, second.id)
+        XCTAssertNotNil(store.cueMusicOverlap)
+        XCTAssertNil(store.unacknowledgedCueMusicOverlap, "Recargar la canción no debe reabrir el aviso")
+
+        await store.setTrackOutput(.mono(channel: 2), for: piano.id)
+        await store.refreshEnginePoll()
+        XCTAssertNotNil(store.unacknowledgedCueMusicOverlap, "Otro cruce debe avisar de nuevo")
+
+        store.acknowledgeCueMusicOverlap()
+        await store.setTrackOutput(original, for: piano.id)
+        await store.refreshEnginePoll()
+        XCTAssertNil(store.cueMusicOverlap)
+        await store.setTrackOutput(.mono(channel: 2), for: piano.id)
+        await store.refreshEnginePoll()
+        XCTAssertNotNil(store.unacknowledgedCueMusicOverlap, "Si se corrigió y vuelve a pasar, debe avisar")
+    }
+
     // MARK: - Lo borrado (palabra y conteo) no vuelve a sonar al pausar y seguir
 
     /// Canción muda: lo único que puede sonar es la pista de indicaciones.

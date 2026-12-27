@@ -4,6 +4,12 @@ Leer antes de empezar un encargo. Lo más reciente va arriba. Partir siempre de 
 
 ## 26 de diciembre de 2026 · hechos por Claude
 
+### Ventana en cuatro franjas
+- Distribución pedida por el usuario, de arriba a abajo y a todo el ancho: controles e indicadores (`topStatusBar`), canciones (`SetlistStripView`, antes `SetlistSidebarView`), onda (`WaveformTimelineView`) y faders. Los avisos siguen al pie. Ya no hay columna izquierda; la biblioteca se abre con el botón «Biblioteca».
+- Entre canciones solo existen «Esperar» y «Continuar». No hay fundido automático ni cruce entre canciones en el motor: no mostrarlos en la interfaz hasta que existan.
+- `acknowledgeCueMusicOverlap()` («Enterado») cierra el aviso de salidas compartidas por canción y sesión. Las vistas usan `unacknowledgedCueMusicOverlap`. El aviso vuelve si cambian las salidas o pistas en conflicto.
+- `reloadCurrentSongPreservingPosition` corre una a la vez (`cueReloadTask`). No quitarlo: dos recargas juntas dejaban la canción al inicio al pausar.
+
 ### Avisos al pie
 - `MainLiveView.noticesFooter`: todos los avisos (alertas, cruce de salidas y confirmar cambio de canción) van debajo del mezclador, no arriba. Petición del usuario.
 
