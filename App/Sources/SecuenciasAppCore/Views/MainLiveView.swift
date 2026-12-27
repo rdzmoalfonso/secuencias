@@ -97,6 +97,28 @@ public struct TransportBarFramePreferenceKey: PreferenceKey {
     }
 }
 
+/// Clave de preferencia para verificar en pruebas que el ancho de la zona izquierda no depende del texto central.
+public struct TopBarLeftZoneFramePreferenceKey: PreferenceKey {
+    public static let defaultValue: CGRect = .zero
+    public static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        let next = nextValue()
+        if next != .zero {
+            value = next
+        }
+    }
+}
+
+/// Clave de preferencia para verificar en pruebas que el ancho de la zona derecha no depende del texto central.
+public struct TopBarRightZoneFramePreferenceKey: PreferenceKey {
+    public static let defaultValue: CGRect = .zero
+    public static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        let next = nextValue()
+        if next != .zero {
+            value = next
+        }
+    }
+}
+
 /// Pantalla principal en vivo de Secuencias para macOS (interfaz plana de consola).
 /// Adapta su altura para verse completa sin recortes a 1440×790 y 1120×700 incluso con 2 avisos y 17 canales.
 /// Observa solo estado estructural del motor (`store.engineState`) para evitar redibujos en cada sondeo (Punto 6).
@@ -146,19 +168,25 @@ public struct MainLiveView: View {
                 .ignoresSafeArea()
 
             VStack(spacing: 0) {
-                // Franja 1: controles e indicadores principales
+                // Franja 1: barra superior en tres zonas (transporte, información musical y sistema)
                 topStatusBar(metrics: metrics)
                     .padding(.horizontal, metrics.outerHorizontalPadding)
                     .padding(.vertical, metrics.topBarVerticalPadding)
-                    .background(LiveTheme.canvasBackground)
+                    .background(LiveTheme.panelBackground)
 
                 Rectangle()
                     .fill(store.isLiveModeActive ? LiveTheme.accentLive.opacity(0.75) : LiveTheme.borderSubtle)
                     .frame(height: 1)
 
-                // Franja 2: canciones y qué pasa entre ellas
-                SetlistStripView(store: store, onOpenLibrary: { isLibraryPresented = true })
-                    .frame(height: metrics.songStripHeight)
+                // Franja 2: setlist horizontal compacto y contraíble
+                SetlistStripView(
+                    store: store,
+                    onOpenLibrary: {
+                        if !store.isLiveModeActive {
+                            isLibraryPresented = true
+                        }
+                    }
+                )
 
                 Rectangle()
                     .fill(LiveTheme.borderSubtle)
@@ -287,6 +315,9 @@ public struct MainLiveView: View {
         .onChange(of: store.editingMetadataSong?.id) { _, id in
             if id != nil { isLibraryPresented = false }
         }
+        .onChange(of: store.isLiveModeActive) { _, isLive in
+            if isLive { isLibraryPresented = false }
+        }
         .alert(
             "Resultado de la importación",
             isPresented: Binding(
@@ -355,15 +386,55 @@ public struct MainLiveView: View {
         measuredContainerSize = size
     }
 
-    // MARK: - Barra superior
+    // MARK: - Barra superior (3 zonas independientes: transporte, información musical y sistema)
 
     private func topStatusBar(metrics: LiveLayoutMetrics) -> some View {
         HStack(spacing: 10) {
-            tempoCell
-
-            TransportClocksView(positionStore: store.playbackPosition, song: store.currentSong)
+            // Zona izquierda — Transporte (ancho fijo e independiente del texto central)
+            leftTransportZone(metrics: metrics)
+                .fixedSize(horizontal: true, vertical: false)
+                .background(
+                    GeometryReader { proxy in
+                        Color.clear.preference(
+                            key: TopBarLeftZoneFramePreferenceKey.self,
+                            value: proxy.frame(in: .named(TransportBarFramePreferenceKey.coordinateSpaceName))
+                        )
+                    }
+                )
+                .layoutPriority(2)
 
             topBarVerticalDivider
+
+            // Zona central — Información musical en tiempo real (subvista aislada que observa playbackPosition)
+            MusicalStatusView(store: store)
+                .frame(maxWidth: .infinity, alignment: .center)
+                .layoutPriority(1)
+
+            topBarVerticalDivider
+
+            // Zona derecha — Sistema (ancho fijo e independiente del texto central)
+            rightSystemZone
+                .fixedSize(horizontal: true, vertical: false)
+                .background(
+                    GeometryReader { proxy in
+                        Color.clear.preference(
+                            key: TopBarRightZoneFramePreferenceKey.self,
+                            value: proxy.frame(in: .named(TransportBarFramePreferenceKey.coordinateSpaceName))
+                        )
+                    }
+                )
+                .layoutPriority(2)
+        }
+    }
+
+    private func leftTransportZone(metrics: LiveLayoutMetrics) -> some View {
+        HStack(spacing: 6) {
+            bpmCell
+            topBarVerticalDivider
+            timeSignatureCell
+            topBarVerticalDivider
+
+            TransportClocksView(positionStore: store.playbackPosition, song: store.currentSong)
 
             // Transporte compacto: vive en la barra superior, así que nunca se mueve al aparecer avisos.
             transportControls(metrics: metrics)
@@ -378,17 +449,25 @@ public struct MainLiveView: View {
                 )
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("main-transport-bar")
+        }
+    }
 
-            Spacer(minLength: 8)
-
-            // Interfaz de audio: punto de estado y nombre (detalle solo si hay algo que atender)
-            Button {
+    private var rightSystemZone: some View {
+        HStack(spacing: 8) {
+            // Interfaz de audio: punto verde cuando está conectada sin problemas o advertencia si hay algo por atender
+            TopBarHoverButton(action: {
                 store.isRoutingSheetPresented = true
-            } label: {
+            }) {
                 HStack(spacing: 6) {
-                    Circle()
-                        .fill(deviceStatusDotColor)
-                        .frame(width: 8, height: 8)
+                    if deviceStatusIsHealthy {
+                        Circle()
+                            .fill(LiveTheme.accentPlay)
+                            .frame(width: 8, height: 8)
+                    } else {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(deviceStatusDotColor)
+                    }
                     VStack(alignment: .leading, spacing: 0) {
                         Text(store.engineState.activeDevice?.name ?? "Elegir interfaz")
                             .font(LiveTypography.bodySmallSemibold)
@@ -401,20 +480,19 @@ public struct MainLiveView: View {
                     }
                     .lineLimit(1)
                     .truncationMode(.tail)
+                    .frame(maxWidth: 145, alignment: .leading)
                 }
-                .padding(.horizontal, 4)
-                .frame(minHeight: 32)
+                .padding(.horizontal, 6)
+                .frame(minHeight: 30)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .frame(maxWidth: 220)
-            .fixedSize(horizontal: true, vertical: false)
             .help("Salidas de audio y tono de prueba • \(deviceStatusSubtitle)")
             .accessibilityLabel("Interfaz de audio: \(store.engineState.activeDevice?.name ?? "sin elegir"). \(deviceStatusSubtitle)")
+            .accessibilityIdentifier("top-bar-audio-device-button")
 
             topBarVerticalDivider
 
-            // Botón Edición / En vivo (En vivo relleno en verde, inconfundible)
+            // Selector Edición / En vivo (ancho estable para no mover el resto de la barra al cambiar de modo)
             Button {
                 Task {
                     await store.toggleLiveMode()
@@ -422,46 +500,60 @@ public struct MainLiveView: View {
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: store.isLiveModeActive ? "lock.fill" : "lock.open")
-                        .font(.system(size: 12, weight: .bold))
+                        .font(.system(size: 11, weight: .bold))
                     Text(store.isLiveModeActive ? "En vivo" : "Edición")
                         .font(LiveTypography.bodySmallBold)
                         .lineLimit(1)
                 }
                 .foregroundStyle(store.isLiveModeActive ? .black : LiveTheme.textPrimary)
-                .padding(.horizontal, 12)
-                .frame(height: 30)
+                .padding(.horizontal, 10)
+                .frame(minWidth: 88, minHeight: 30, maxHeight: 30)
                 .background(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(store.isLiveModeActive ? LiveTheme.accentLive : Color.clear)
+                        .fill(store.isLiveModeActive ? LiveTheme.accentLive : LiveTheme.controlBackground)
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .strokeBorder(store.isLiveModeActive ? LiveTheme.accentLive : LiveTheme.borderSubtle, lineWidth: 1)
                 )
-                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .animation(.easeInOut(duration: 0.15), value: store.isLiveModeActive)
             .help(store.isLiveModeActive
                 ? "Modo en vivo: edición bloqueada y la Mac no entra en reposo. Clic para volver a editar"
                 : "Modo edición. Clic para pasar a Modo en vivo: bloquea la edición y evita que la Mac entre en reposo")
             .accessibilityLabel(store.isLiveModeActive ? "Modo en vivo activo" : "Modo edición activo")
+            .accessibilityIdentifier("top-bar-mode-toggle")
 
-            Button {
-                isLibraryPresented.toggle()
-            } label: {
+            // Biblioteca: bloqueada en Modo en vivo para evitar modificaciones accidentales
+            TopBarHoverButton(
+                isDisabled: store.isLiveModeActive,
+                action: {
+                    if !store.isLiveModeActive {
+                        isLibraryPresented.toggle()
+                    }
+                }
+            ) {
                 HStack(spacing: 6) {
                     Image(systemName: "music.note.list")
                         .font(.system(size: 13, weight: .semibold))
                     Text("Biblioteca")
                         .font(LiveTypography.bodySmallSemibold)
+                        .lineLimit(1)
                 }
-                .foregroundStyle(LiveTheme.textPrimary)
-                .padding(.horizontal, 4)
-                .frame(minHeight: 32)
+                .foregroundStyle(store.isLiveModeActive ? LiveTheme.textMuted : LiveTheme.textPrimary)
+                .padding(.horizontal, 6)
+                .frame(minHeight: 30)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .help("Importar canciones y agregarlas al setlist")
+            .disabled(store.isLiveModeActive)
+            .opacity(store.isLiveModeActive ? 0.45 : 1.0)
+            .help(store.isLiveModeActive
+                ? "Biblioteca bloqueada en Modo en vivo"
+                : "Importar canciones y agregarlas al setlist")
+            .accessibilityLabel(store.isLiveModeActive ? "Biblioteca (bloqueada en Modo en vivo)" : "Biblioteca")
+            .accessibilityIdentifier("top-bar-library-button")
             .popover(isPresented: $isLibraryPresented, arrowEdge: .bottom) {
                 LibrarySidebarView(store: store)
                     .frame(width: 340, height: 420)
@@ -469,7 +561,7 @@ public struct MainLiveView: View {
                     .preferredColorScheme(.dark)
             }
 
-            // Menú de engranaje: Salidas y tono, Control remoto (con estado y teléfonos) y Diagnóstico (con underruns)
+            // Menú de engranaje: Salidas, tonalidad/canción, Control remoto y Diagnóstico
             settingsGearMenu
         }
     }
@@ -477,7 +569,7 @@ public struct MainLiveView: View {
     private var topBarVerticalDivider: some View {
         Rectangle()
             .fill(LiveTheme.borderSubtle)
-            .frame(width: 1, height: 22)
+            .frame(width: 1, height: 18)
     }
 
     private var settingsGearMenu: some View {
@@ -495,6 +587,16 @@ public struct MainLiveView: View {
                     Label("Usar estas salidas para canciones nuevas", systemImage: "square.and.arrow.down.on.square")
                 }
             }
+
+            if !store.isLiveModeActive, let song = store.currentSong {
+                Button {
+                    store.editingMetadataSong = song
+                } label: {
+                    Label("Editar canción, BPM y tonalidad…", systemImage: "music.note")
+                }
+            }
+
+            Divider()
 
             Button {
                 store.isRemoteControlSheetPresented = true
@@ -518,14 +620,14 @@ public struct MainLiveView: View {
                 Image(systemName: "gearshape")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(hasDiagnosticProblem ? LiveTheme.textPrimary : LiveTheme.textSecondary)
-                    .frame(width: 32, height: 32)
+                    .frame(width: 30, height: 30)
                     .contentShape(Rectangle())
 
                 if hasDiagnosticProblem {
                     Circle()
                         .fill(LiveTheme.accentDanger)
                         .frame(width: 7, height: 7)
-                        .offset(x: -5, y: 5)
+                        .offset(x: -4, y: 4)
                 }
             }
         }
@@ -535,6 +637,7 @@ public struct MainLiveView: View {
         .fixedSize()
         .help(gearMenuHelpText)
         .accessibilityLabel(gearMenuAccessibilityLabel)
+        .accessibilityIdentifier("top-bar-settings-menu")
     }
 
     private var hasDiagnosticProblem: Bool {
@@ -592,6 +695,25 @@ public struct MainLiveView: View {
             return nil
         }
         return deviceStatusSubtitle
+    }
+
+    /// Indica si la interfaz está conectada, a 48 kHz y sin avisos pendientes de ruta o reconexión.
+    private var deviceStatusIsHealthy: Bool {
+        guard case .connected = store.engineState.deviceConnectionState else {
+            return false
+        }
+        guard store.engineState.activeDevice != nil else {
+            return false
+        }
+        if store.engineState.routingValidation?.isValid == false {
+            return false
+        }
+        if store.engineState.canSwitchDeviceTo48kHz
+            || store.engineState.isConvertingSampleRate
+            || store.engineState.requiresRoutingReview {
+            return false
+        }
+        return true
     }
 
     private var deviceStatusDotColor: Color {
@@ -847,23 +969,36 @@ public struct MainLiveView: View {
 
     // MARK: - Tempo y compás
 
-    private var tempoCell: some View {
+    private var bpmCell: some View {
         let bpm = store.currentSong?.tempoBPM ?? store.activeCueDocument?.beatGrid.averageBPM
-        return VStack(spacing: 1) {
-            Text(bpm.map { "\(Int($0.rounded()))" } ?? "—")
-                .font(LiveTypography.bodySmallNumeric)
+        let bpmText = bpm.map { "\(Int($0.rounded()))" } ?? "—"
+        return VStack(spacing: 0) {
+            Text(bpmText)
+                .font(LiveTypography.bodyNumericBold)
                 .foregroundStyle(LiveTheme.textPrimary)
-            Text(store.currentSong?.timeSignature.description ?? "—")
-                .font(LiveTypography.microNumericMedium)
+            Text("BPM")
+                .font(LiveTypography.microMedium)
                 .foregroundStyle(LiveTheme.textSecondary)
         }
         .lineLimit(1)
-        .frame(width: 34)
-        .help("Tempo (pulsos por minuto) y compás")
+        .frame(width: 36)
+        .help("Tempo actual en pulsos por minuto")
         .accessibilityElement(children: .combine)
+        .accessibilityLabel("Tempo: \(bpmText) BPM")
     }
 
-    // MARK: - Botones de transporte sin caja (INICIO, REPRODUCIR/PAUSAR círculo 34 pt, SIGUIENTE, FADE)
+    private var timeSignatureCell: some View {
+        let sigText = store.currentSong?.timeSignature.description ?? "—"
+        return Text(sigText)
+            .font(LiveTypography.bodySmallNumeric)
+            .foregroundStyle(LiveTheme.textPrimary)
+            .lineLimit(1)
+            .frame(width: 28)
+            .help("Compás musical")
+            .accessibilityLabel("Compás: \(sigText)")
+    }
+
+    // MARK: - Botones de transporte sin caja (INICIO, REPRODUCIR/PAUSAR círculo verde menta 34 pt, SIGUIENTE, FADE)
 
     private func transportControls(metrics: LiveLayoutMetrics) -> some View {
         let isPlaying = store.engineState.transportState.isActivelyPlaying
@@ -875,7 +1010,7 @@ public struct MainLiveView: View {
 
         return HStack(spacing: 4) {
             // 1) VOLVER AL INICIO (solo icono sin caja, área mínima 32×32)
-            Button {
+            TopBarHoverButton(isDisabled: !hasSong) {
                 Task { await store.returnToStart() }
             } label: {
                 Image(systemName: "backward.end.fill")
@@ -884,20 +1019,19 @@ public struct MainLiveView: View {
                     .frame(minWidth: 32, minHeight: 32)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
             .disabled(!hasSong)
             .opacity(hasSong ? 1.0 : 0.4)
             .help("Volver al inicio: detiene suavemente y regresa al principio de la canción")
             .accessibilityLabel("Volver al inicio")
             .accessibilityIdentifier("transport-start-button")
 
-            // 2) REPRODUCIR / PAUSAR [Espacio] (círculo verde 34 pt; naranja al mostrar pausa)
+            // 2) REPRODUCIR / PAUSAR [Espacio] (círculo verde menta 34 pt)
             Button {
                 Task { await store.togglePlayPause() }
             } label: {
                 ZStack {
                     Circle()
-                        .fill(isPlaying ? LiveTheme.accentPause : LiveTheme.accentPlay)
+                        .fill(LiveTheme.accentPlay)
                         .frame(width: playSize, height: playSize)
                     Image(systemName: isPlaying ? "pause.fill" : "play.fill")
                         .font(.system(size: 14, weight: .bold))
@@ -905,7 +1039,7 @@ public struct MainLiveView: View {
                         .offset(x: isPlaying ? 0 : 1)
                 }
                 .frame(minWidth: playSize, minHeight: playSize)
-                .contentShape(Circle())
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(!hasSong || store.isBusyLoadingSong)
@@ -914,8 +1048,8 @@ public struct MainLiveView: View {
             .accessibilityLabel(playTitle)
             .accessibilityIdentifier("transport-play-button")
 
-            // 3) SIGUIENTE CANCIÓN (solo icono sin caja, área mínima 32×32; naranja cuando está armado)
-            Button {
+            // 3) SIGUIENTE CANCIÓN (solo icono sin caja, área mínima 32×32; ámbar cuando está armado)
+            TopBarHoverButton(isDisabled: store.nextSetlistItem == nil || store.isBusyLoadingSong) {
                 Task { await store.requestLoadNextSong() }
             } label: {
                 Image(systemName: "forward.end.fill")
@@ -924,7 +1058,6 @@ public struct MainLiveView: View {
                     .frame(minWidth: 32, minHeight: 32)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
             .disabled(store.nextSetlistItem == nil || store.isBusyLoadingSong)
             .opacity(store.nextSetlistItem != nil ? 1.0 : 0.4)
             .help(isPlaying ? "Pulsa dos veces para cambiar a la siguiente canción mientras suena la actual" : "Cargar la siguiente canción")
@@ -932,7 +1065,7 @@ public struct MainLiveView: View {
             .accessibilityIdentifier("transport-next-button")
 
             // 4) FADE [F] (curva FadeCurveIcon sin caja, área mínima 32×32; verde cuando está activo)
-            Button {
+            TopBarHoverButton(isDisabled: !hasSong) {
                 Task { await store.toggleMusicalFade() }
             } label: {
                 FadeCurveIcon()
@@ -942,7 +1075,6 @@ public struct MainLiveView: View {
                     .frame(minWidth: 32, minHeight: 32)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
             .disabled(!hasSong)
             .opacity(hasSong ? 1.0 : 0.4)
             .help(isFaded ? "Volver a subir las pistas musicales (F)" : "Bajar las pistas musicales; el click y la guía siguen (F)")
@@ -1093,6 +1225,42 @@ private struct RecommendedRoutesConfirmationSheet: View {
         .frame(width: 560)
         .background(LiveTheme.canvasBackground)
         .preferredColorScheme(.dark)
+    }
+}
+
+/// Botón plano de barra superior con realce discreto al pasar el cursor (150 ms).
+private struct TopBarHoverButton<Label: View>: View {
+    let isDisabled: Bool
+    let action: () -> Void
+    @ViewBuilder let label: () -> Label
+
+    @State private var isHovered = false
+
+    init(
+        isDisabled: Bool = false,
+        action: @escaping () -> Void,
+        @ViewBuilder label: @escaping () -> Label
+    ) {
+        self.isDisabled = isDisabled
+        self.action = action
+        self.label = label
+    }
+
+    var body: some View {
+        Button(action: action) {
+            label()
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(!isDisabled && isHovered ? LiveTheme.hoverRowSurface : Color.clear)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            withAnimation(.easeInOut(duration: 0.15)) {
+                isHovered = hovering
+            }
+        }
     }
 }
 

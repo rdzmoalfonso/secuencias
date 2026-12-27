@@ -2,28 +2,32 @@ import SequenceCore
 import SwiftUI
 
 /// Paleta oscura plana de alto contraste diseñada para operación en vivo en escenario o cabina.
-/// - Fondo plano casi negro (`#0B0B0C`) separado por líneas de 1 pt (blanco al 14 %).
-/// - Verde (`#4ADE80`) como único color de acento (reproducir, selección, cabezal, estado correcto y modo en vivo).
-/// - Naranja solo para avisos y pausa; rojo solo para errores, saturación y borrado.
+/// - Fondo principal `#0B0B0C`, fondo secundario `#141416`, controles `#232326`, separadores `#2C2C2F`.
+/// - Texto principal `#F5F5F7`, texto secundario `#A1A1AA`.
+/// - Verde principal `#62EF91` (reproducir, selección, sección actual, estado correcto y modo en vivo).
+/// - Ámbar `#FFB020` (próxima indicación, cuenta regresiva y avisos); rojo `#FF453A` (errores, saturación, mute y borrado).
+/// - Onda pendiente `#909096`.
 /// - Los colores distintivos por instrumento se conservan en los canales del mezclador.
 public enum LiveTheme {
     /// Fondo principal plano casi negro (`#0B0B0C`) para toda la ventana.
-    public static let canvasBackground = Color(red: 0.043, green: 0.043, blue: 0.047)
-    /// Superficie oscura neutra para hojas modales y paneles secundarios.
-    public static let panelBackground = Color(red: 0.067, green: 0.067, blue: 0.075)
-    /// Superficie neutra ligeramente elevada para controles en hojas modales.
-    public static let elevatedSurface = Color(red: 0.094, green: 0.094, blue: 0.106)
+    public static let canvasBackground = Color(red: 11.0 / 255.0, green: 11.0 / 255.0, blue: 12.0 / 255.0)
+    /// Fondo secundario (`#141416`) para barra superior, hojas modales y paneles secundarios.
+    public static let panelBackground = Color(red: 20.0 / 255.0, green: 20.0 / 255.0, blue: 22.0 / 255.0)
+    /// Superficie para controles, botones y menús discretos (`#232326`).
+    public static let controlBackground = Color(red: 35.0 / 255.0, green: 35.0 / 255.0, blue: 38.0 / 255.0)
+    /// Superficie neutra ligeramente elevada para controles en hojas modales (`#232326`).
+    public static let elevatedSurface = controlBackground
     /// Fondo continuo sutilmente más claro para el Grupo de Dirección en el mezclador (sin borde ni tinte).
-    public static let directionGroupSurface = Color(red: 0.125, green: 0.125, blue: 0.14)
+    public static let directionGroupSurface = panelBackground
     /// Fondo gris suave para la canción actual en el setlist.
-    public static let selectedRowSurface = Color.white.opacity(0.08)
-    /// Fondo gris muy sutil al pasar el cursor sobre una fila plana.
+    public static let selectedRowSurface = Color.white.opacity(0.07)
+    /// Fondo gris muy sutil al pasar el cursor sobre una fila plana o control.
     public static let hoverRowSurface = Color.white.opacity(0.04)
 
-    /// Líneas divisorias de 1 pt entre zonas (blanco al 14 %).
-    public static let borderSubtle = Color.white.opacity(0.14)
+    /// Líneas divisorias y separadores sutiles de 1 pt (`#2C2C2F`).
+    public static let borderSubtle = Color(red: 44.0 / 255.0, green: 44.0 / 255.0, blue: 47.0 / 255.0)
     /// Separadores más marcados (p. ej. borde de controles o división previa al MAESTRO).
-    public static let borderStrong = Color.white.opacity(0.26)
+    public static let borderStrong = Color.white.opacity(0.24)
     /// Separador vertical marcado entre los canales de pista y el MAESTRO fijo.
     public static let masterSeparator = Color.white.opacity(0.28)
 
@@ -31,54 +35,79 @@ public enum LiveTheme {
     public static let textSecondaryOpacity: Double = 0.84
     public static let textMutedOpacity: Double = 0.68
 
-    public static let textPrimary = Color.white
-    public static let textSecondary = Color.white.opacity(textSecondaryOpacity)
-    public static let textMuted = Color.white.opacity(textMutedOpacity)
+    /// Texto principal (`#F5F5F7`).
+    public static let textPrimary = Color(red: 245.0 / 255.0, green: 245.0 / 255.0, blue: 247.0 / 255.0)
+    /// Texto secundario (`#A1A1AA`).
+    public static let textSecondary = Color(red: 161.0 / 255.0, green: 161.0 / 255.0, blue: 170.0 / 255.0)
+    /// Texto atenuado para elementos inactivos y metadatos discretos.
+    public static let textMuted = Color(red: 132.0 / 255.0, green: 132.0 / 255.0, blue: 140.0 / 255.0)
 
-    /// Verde único de acento (`#4ADE80`): reproducir, selección, cabezal, estado correcto y modo en vivo.
-    public static let accentGreen = Color(red: 0.290, green: 0.871, blue: 0.502)
+    /// Verde principal menta (`#62EF91`): reproducir, selección, sección actual, estado correcto y modo en vivo.
+    public static let accentGreen = Color(red: 98.0 / 255.0, green: 239.0 / 255.0, blue: 145.0 / 255.0)
+    /// Ámbar (`#FFB020`): próxima indicación, cuenta regresiva y avisos.
+    public static let accentNext = Color(red: 255.0 / 255.0, green: 176.0 / 255.0, blue: 32.0 / 255.0)
+    /// Color de la forma de onda pendiente por reproducir (`#909096`).
+    public static let waveformPending = Color(red: 144.0 / 255.0, green: 144.0 / 255.0, blue: 150.0 / 255.0)
 
     public static let accentPlay = accentGreen
-    public static let accentPause = Color(red: 0.96, green: 0.62, blue: 0.14)
+    public static let accentPause = accentNext
     public static let accentFade = accentGreen
     public static let accentCue = accentGreen
     public static let accentLive = accentGreen
-    public static let accentWarning = Color(red: 0.96, green: 0.62, blue: 0.14)
-    public static let accentDanger = Color(red: 0.94, green: 0.27, blue: 0.27)
+    public static let accentWarning = accentNext
+    /// Rojo (`#FF453A`): errores, saturación, mute y acciones destructivas.
+    public static let accentDanger = Color(red: 255.0 / 255.0, green: 69.0 / 255.0, blue: 58.0 / 255.0)
+
+    /// Azul claro para el canal generado de Indicaciones.
+    public static let cueTrackColor = Color(red: 96.0 / 255.0, green: 165.0 / 255.0, blue: 250.0 / 255.0)
 
     /// Color distintivo propio por tipo de instrumento para la base y el recorrido del fader de cada canal.
     public static func categoryColor(for category: TrackCategory) -> Color {
         switch category {
         case .click:
-            return Color(red: 0.16, green: 0.74, blue: 0.92)
+            // Cian
+            return Color(red: 0.14, green: 0.80, blue: 0.93)
         case .guide:
-            return Color(red: 0.24, green: 0.58, blue: 0.96)
+            // Azul
+            return Color(red: 0.23, green: 0.51, blue: 0.96)
         case .drums:
-            return Color(red: 0.90, green: 0.36, blue: 0.28)
+            // Coral
+            return Color(red: 0.93, green: 0.37, blue: 0.30)
         case .percussion:
-            return Color(red: 0.92, green: 0.50, blue: 0.24)
+            // Naranja
+            return Color(red: 0.96, green: 0.52, blue: 0.18)
         case .bass:
+            // Morado
             return Color(red: 0.58, green: 0.36, blue: 0.92)
         case .loops:
-            return Color(red: 0.72, green: 0.38, blue: 0.84)
+            // Morado suave
+            return Color(red: 0.70, green: 0.40, blue: 0.88)
         case .piano:
-            return Color(red: 0.16, green: 0.74, blue: 0.50)
+            // Verde
+            return Color(red: 0.18, green: 0.80, blue: 0.44)
         case .keys:
-            return Color(red: 0.14, green: 0.68, blue: 0.60)
+            // Turquesa
+            return Color(red: 0.12, green: 0.78, blue: 0.70)
         case .pads:
-            return Color(red: 0.26, green: 0.66, blue: 0.74)
+            // Violeta (sintetizadores/pads)
+            return Color(red: 0.52, green: 0.44, blue: 0.94)
         case .guitars:
-            return Color(red: 0.90, green: 0.68, blue: 0.18)
+            // Amarillo
+            return Color(red: 0.95, green: 0.78, blue: 0.16)
         case .vocals:
-            return Color(red: 0.88, green: 0.34, blue: 0.58)
+            // Rosa
+            return Color(red: 0.90, green: 0.34, blue: 0.58)
         case .strings:
-            return Color(red: 0.44, green: 0.68, blue: 0.32)
+            // Verde suave
+            return Color(red: 0.44, green: 0.72, blue: 0.38)
         case .brass:
-            return Color(red: 0.84, green: 0.56, blue: 0.26)
+            // Ámbar cálido
+            return Color(red: 0.88, green: 0.58, blue: 0.24)
         case .effects:
-            return Color(red: 0.46, green: 0.54, blue: 0.86)
+            // Violeta azulado (sintetizadores/FX)
+            return Color(red: 0.48, green: 0.52, blue: 0.92)
         case .other:
-            return Color(red: 0.46, green: 0.52, blue: 0.60)
+            return Color(red: 0.50, green: 0.55, blue: 0.62)
         }
     }
 }

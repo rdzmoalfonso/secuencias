@@ -6,6 +6,12 @@ Leer antes de empezar un encargo. Lo más reciente va arriba. Partir siempre de 
 
 Pedido por el usuario el 27 de diciembre. Especificación, imagen y encargos por partes en `encargos/rediseno/`. Respaldo: `App/dist/Consola ajustes 7` (commit `f574a52`).
 
+### Parte 1 · Estilo, barra superior y setlist (probada)
+
+- Paleta nueva en `LiveTheme`; `MusicalStatusView` muestra canción, sección actual, próxima y cuenta mm:ss. En ventanas angostas retira primero el nombre de la canción (`ViewThatFits`).
+- Setlist de 40 pt, contraíble y reordenable arrastrando solo en edición.
+- Claude corrigió después de Antigravity: el cálculo de `MusicalStatusView` salió de `body` a `currentSnapshot()` porque no compilaba.
+
 ## 26 de diciembre de 2026 · hechos por Claude
 
 ### Indicaciones con ordinales
