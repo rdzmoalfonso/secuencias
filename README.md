@@ -229,7 +229,7 @@ TMPDIR=/tmp CLANG_MODULE_CACHE_PATH=/tmp/clang-module-cache SWIFTPM_MODULECACHE_
 
 La aplicación está compilada de forma nativa para **Apple Silicon (`arm64`)** en modo **Release**, con compatibilidad mínima **macOS 14** y sin dependencias externas (solo frameworks incluidos en macOS).
 
-1. **Copiar la app**: copia la carpeta completa `App/dist/Secuencias.app` (mediante memoria USB, AirDrop o disco externo) a la carpeta `/Applications` (Aplicaciones) de la MacBook Air M1.
+1. **Copiar la app**: copia la carpeta completa `App/dist/Secuencias.app` (mediante memoria USB, AirDrop o disco externo) a la carpeta `/Applications` (Aplicaciones) de la MacBook Air M1. Hazlo antes de abrirla: desde otra carpeta puede quedarse rebotando en el Dock sin abrir.
 2. **Quitar marca de cuarentena (si se copió desde AirDrop o internet)**: si macOS avisa que la app proviene de un desarrollador no identificado o bloquea su apertura, realiza una de estas dos opciones:
    - **Desde Finder / Ajustes del Sistema**: haz clic derecho sobre `Secuencias.app` → **Abrir**; si macOS la bloquea, abre **Ajustes del Sistema → Privacidad y seguridad**, baja hasta la sección Seguridad y pulsa **Abrir de todos modos** junto a *Secuencias*.
    - **O desde Terminal** (una sola vez tras copiarla):
