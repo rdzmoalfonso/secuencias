@@ -1146,6 +1146,9 @@ private struct IsolatedCueStripView: View {
                 store.selectedCueID = cue.id
                 store.editingCueEvent = cue
             },
+            onOpenCue: { cueID in
+                Task { await store.goToCueAndEdit(id: cueID) }
+            },
             onCopyCue: { cueID in
                 guard !store.isLiveModeActive else { return }
                 store.copyCue(id: cueID)
@@ -1202,6 +1205,8 @@ private struct CueStripContentView: View, Equatable {
     let cueFramesByID: [UUID: Int64]
     let onSelectCue: (UUID) -> Void
     let onEditCue: (UUID) -> Void
+    /// Doble clic: lleva la canción al punto de la indicación y abre su ventana.
+    let onOpenCue: (UUID) -> Void
     let onCopyCue: (UUID) -> Void
     let onDuplicateCue: (UUID) -> Void
     let onDeleteCue: (UUID) -> Void
@@ -1248,6 +1253,7 @@ private struct CueStripContentView: View, Equatable {
                     dragCoordinateSpace: Self.dragCoordinateSpace,
                     onSelect: { onSelectCue(pill.id) },
                     onEdit: { onEditCue(pill.id) },
+                    onOpen: { onOpenCue(pill.id) },
                     onCopy: { onCopyCue(pill.id) },
                     onDuplicate: { onDuplicateCue(pill.id) },
                     onDelete: { onDeleteCue(pill.id) },
@@ -1280,6 +1286,7 @@ private struct CueStripPillView: View {
     let dragCoordinateSpace: String
     let onSelect: () -> Void
     let onEdit: () -> Void
+    let onOpen: () -> Void
     let onCopy: () -> Void
     let onDuplicate: () -> Void
     let onDelete: () -> Void
@@ -1359,7 +1366,7 @@ private struct CueStripPillView: View {
         let statusSuffix = statusParts.isEmpty ? "" : " • \(statusParts.joined(separator: ", "))"
         let actionHint = isLiveMode
             ? "Bloqueado en Modo en vivo"
-            : "Arrastra para mover (con Opción, sin ajustar al pulso) • Doble clic o clic derecho para editar"
+            : "Arrastra para mover (con Opción, sin ajustar al pulso) • Doble clic para ir a este punto y editar"
         return "\(pill.fullLabel) (\(formattedTime))\(statusSuffix) — \(actionHint)"
     }
 
@@ -1406,7 +1413,7 @@ private struct CueStripPillView: View {
         .accessibilityLabel("\(pill.fullLabel), \(formattedTime)")
         .onTapGesture(count: 2) {
             guard !isLiveMode else { return }
-            onEdit()
+            onOpen()
         }
         .onTapGesture(count: 1) {
             onSelect()

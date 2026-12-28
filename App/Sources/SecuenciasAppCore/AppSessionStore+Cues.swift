@@ -272,6 +272,17 @@ public extension AppSessionStore {
         await commitCueDocumentEdit(doc, for: song, selectCueID: id)
     }
 
+    /// Lleva la canción al punto de la indicación (respetando inicio y final) y abre «Editar indicación».
+    /// Si está sonando, sigue sonando desde ahí.
+    func goToCueAndEdit(id: UUID) async {
+        guard ensureEditingAllowed(action: "editar indicaciones"),
+              let song = currentSong,
+              let cue = activeCueDocument?.cues.first(where: { $0.id == id }) else { return }
+        selectedCueID = cue.id
+        editingCueEvent = cue
+        await seek(toFrame: max(song.trimStartFrame, min(song.trimEndFrame, cue.targetFrame)))
+    }
+
     func copyCue(id: UUID) {
         guard ensureEditingAllowed(action: "copiar indicaciones") else { return }
         guard let cue = activeCueDocument?.cues.first(where: { $0.id == id }) else { return }

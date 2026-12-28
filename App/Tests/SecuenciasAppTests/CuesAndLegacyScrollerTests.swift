@@ -290,6 +290,24 @@ final class CuesAndLegacyScrollerTests: XCTestCase {
         return peak
     }
 
+    func testOpeningCueMovesSongToItsPointAndLiveModeBlocksIt() async throws {
+        let (store, _, cue) = try await makeSilentSongStore(subdir: "IrAIndicacion")
+        defer { store.stopPollingAndShutdown() }
+        await store.seek(toFrame: 0)
+        await store.goToCueAndEdit(id: cue.id)
+        XCTAssertEqual(store.playbackPosition.currentFrame, cue.targetFrame)
+        XCTAssertEqual(store.editingCueEvent?.id, cue.id)
+        XCTAssertEqual(store.selectedCueID, cue.id)
+
+        store.editingCueEvent = nil
+        await store.seek(toFrame: 0)
+        await store.toggleLiveMode()
+        XCTAssertTrue(store.isLiveModeActive)
+        await store.goToCueAndEdit(id: cue.id)
+        XCTAssertEqual(store.playbackPosition.currentFrame, 0)
+        XCTAssertNil(store.editingCueEvent)
+    }
+
     func testCueStillSoundsWhenNotDeleted() async throws {
         let (store, backend, _) = try await makeSilentSongStore(subdir: "Control")
         defer { store.stopPollingAndShutdown() }
