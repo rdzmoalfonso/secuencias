@@ -1,12 +1,12 @@
 # Pendientes
 
-Actualizado el 27 de diciembre de 2026. Versión más reciente: `App/dist/Consola ajustes 15`. Respaldo: `App/dist/Consola ajustes 7`.
+Actualizado el 28 de diciembre de 2026. Versión más reciente: `App/dist/Consola ajustes 16`. Respaldo: `App/dist/Consola ajustes 7`.
 
 Al terminar algo, márcalo con `[x]` y anota la fecha. Lo ya hecho se detalla en `CAMBIOS.md`.
 
 **Fechas:** 28, resto de las pruebas con el equipo real (propuesta) · 29, se congelan las funciones · 30, ensayo y decisión · 31, culto.
 
-## 1. Probar a mano en Consola ajustes 15
+## 1. Probar a mano en Consola ajustes 16
 
 Hasta ahora todo se probó con audio simulado.
 
@@ -44,7 +44,7 @@ MacBook Air M1, Behringer UMC1820 y Soundcraft Ui24R.
 
 ## 4. Antes del 31
 
-- [ ] Elegir la versión del culto: ajustes 15 si pasa las pruebas, o ajustes 7. Lo que no esté probado el 29 no entra.
+- [ ] Elegir la versión del culto: ajustes 16 si pasa las pruebas, o ajustes 7. Lo que no esté probado el 29 no entra.
 - [ ] Copiar `~/Library/Application Support/Secuencias` a otro disco. GitHub no respalda canciones, setlists ni grabaciones propias.
 - [ ] Usar canciones en WAV si es posible: algunos MP3 pueden entrar unos milisegundos tarde.
 - [ ] Tener listo Playback como respaldo.
@@ -53,6 +53,7 @@ MacBook Air M1, Behringer UMC1820 y Soundcraft Ui24R.
 
 - [x] Voces y conteos a tiempo con el click (28 de diciembre): análisis automático del click, alineación por la vocal y ajuste a mano por voz.
 - [ ] Confirmar de oído las voces alineadas, en la Mac del culto y con la interfaz.
+- [x] Clic, doble clic, arrastre y clic derecho en las indicaciones actúan sobre la elegida, comprobado con ratón (28 de diciembre).
 - [ ] Doble clic en una indicación: el usuario dijo «propiedades de esa canción». Se abre «Editar indicación»; confirmar si quería «Editar canción».
 
 - [ ] Forma de onda («espectrograma»): falta la explicación de «selecciona desde el principio». El usuario la dejó para después.

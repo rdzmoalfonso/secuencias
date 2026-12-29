@@ -27,6 +27,11 @@ Pedido por el usuario el 27 de diciembre. Especificación, imagen y encargos por
 - Dos pruebas anteriores se actualizaron por el cambio pedido: tope de 96 pt por canal y recorrido del fader en Edición con 2 avisos (ahora mínimo 90 pt; en En vivo, 180 pt).
 - Sin comprobar: el arrastre del separador con ratón real y el audio en una interfaz física.
 
+### Clic en las indicaciones de la franja (28 de diciembre)
+
+- El clic, el doble clic, el arrastre y el menú los recibía siempre la última etiqueta. Causa: `.help`, `.onHover` y `.contextMenu` iban después de `.position`, que ocupa toda la franja. `.position` va siempre al final.
+- Los clics simulados en las pruebas no lo detectan: comprobar con ratón real en la app compilada.
+
 ### Voces y conteos a tiempo con el click (28 de diciembre)
 
 - Causa principal: el click solo se analizaba al pulsar «Analizar click» en «Pulso». Sin eso, el conteo iba a 120 BPM. Ahora `detectPulseIfMissing(for:)` lo analiza al cargar la canción o al agregar una indicación, y mueve al golpe más cercano las indicaciones que ya existían. No toca un pulso ya detectado o manual, ni actúa en Modo en vivo.

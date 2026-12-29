@@ -1405,7 +1405,6 @@ private struct CueStripPillView: View {
         )
         .frame(width: pill.rect.width, height: pill.rect.height, alignment: .center)
         .contentShape(Rectangle())
-        .position(x: pill.centerX, y: pill.centerY)
         .animation(.easeInOut(duration: 0.15), value: pill.isCurrent)
         .animation(.easeInOut(duration: 0.15), value: pill.isNext)
         .onHover { isHovered = $0 }
@@ -1440,6 +1439,9 @@ private struct CueStripPillView: View {
                 Text("Edición bloqueada en Modo en vivo")
             }
         }
+        // Siempre al final: `position` ocupa toda la franja, y la ayuda, el menú contextual o el resaltado
+        // aplicados después cubrirían las demás etiquetas (el clic lo recibía siempre la última).
+        .position(x: pill.centerX, y: pill.centerY)
     }
 }
 
@@ -1530,10 +1532,11 @@ private struct CueStripGroupMenuView: View {
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .frame(width: group.rect.width, height: group.rect.height)
-        .position(x: group.centerX, y: group.centerY)
         .onHover { isHovered = $0 }
         .help(helpText)
         .accessibilityLabel("Grupo de \(group.count) indicaciones")
+        // Al final por el mismo motivo que en las etiquetas individuales.
+        .position(x: group.centerX, y: group.centerY)
     }
 }
 
