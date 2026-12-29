@@ -297,8 +297,63 @@ public enum CueAudioIO {
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Calcula `golpe_ms` (tiempo desde el inicio del archivo hasta la parte fuerte de la palabra) (C5).
+    /// Calcula `golpe_ms`: tiempo desde el inicio del archivo hasta donde empieza la primera vocal, que es
+    /// lo que el oído toma como el momento en que se dice la palabra («Dos» se oye en la «o», no en la «d»).
     public static func detectGolpeMs(samples: [Float], sampleRate: Double = LibraryAudioFormat.sampleRate) -> Double {
+        let hop = Int((sampleRate / 1_000).rounded()) // 1 ms
+        guard hop > 0, samples.count > hop else { return 0 }
+
+        // Banda de las vocales (300–2500 Hz): deja casi fuera «s», «f» y los soplidos.
+        var band = samples.map(Double.init)
+        for _ in 0..<2 {
+            secondOrderFilter(&band, cutoffHz: 300, isHighPass: true, sampleRate: sampleRate)
+            secondOrderFilter(&band, cutoffHz: 2_500, isHighPass: false, sampleRate: sampleRate)
+        }
+        let energy = stride(from: 0, to: band.count, by: hop).map { start in
+            band[start..<min(band.count, start + hop)].reduce(0) { $0 + $1 * $1 } / Double(hop)
+        }
+        let half = 14
+        let window = (-half...half).map { 0.5 + 0.5 * cos(Double.pi * Double($0) / Double(half + 1)) }
+        let windowSum = window.reduce(0, +)
+        let envelope = energy.indices.map { i -> Double in
+            var sum = 0.0
+            for k in max(-half, -i)...min(half, energy.count - 1 - i) { sum += energy[i + k] * window[k + half] }
+            return (sum / windowSum).squareRoot()
+        }
+        guard let peak = envelope.max(), peak > 1e-4 else { return 0 }
+
+        // Primera sílaba: primer máximo local que llega al 20 % del pico. Su vocal empieza donde sube a la mitad.
+        guard let nucleus = envelope.indices.first(where: { i in
+            envelope[i] >= 0.2 * peak
+                && envelope[i] >= (envelope[max(0, i - 40)...min(envelope.count - 1, i + 40)].max() ?? 0)
+        }) else { return 0 }
+        var onset = nucleus
+        while onset > 0, envelope[onset - 1] > 0.5 * envelope[nucleus] { onset -= 1 }
+        return Double(onset)
+    }
+
+    private static func secondOrderFilter(
+        _ x: inout [Double], cutoffHz: Double, isHighPass: Bool, sampleRate: Double
+    ) {
+        let w = 2 * Double.pi * cutoffHz / sampleRate
+        let alpha = sin(w) / 2.0.squareRoot()
+        let c = cos(w)
+        let a0 = 1 + alpha
+        let b0 = (isHighPass ? 1 + c : 1 - c) / 2 / a0
+        let b1 = (isHighPass ? -(1 + c) : 1 - c) / a0
+        let a1 = -2 * c / a0
+        let a2 = (1 - alpha) / a0
+        var x1 = 0.0, x2 = 0.0, y1 = 0.0, y2 = 0.0
+        for i in x.indices {
+            let v = x[i]
+            let y = b0 * v + b1 * x1 + b0 * x2 - a1 * y1 - a2 * y2
+            x2 = x1; x1 = v; y2 = y1; y1 = y
+            x[i] = y
+        }
+    }
+
+    /// Cálculo anterior (30 % del pico). Solo sirve para reconocer los valores automáticos ya guardados y recalcularlos.
+    static func legacyGolpeMs(samples: [Float], sampleRate: Double = LibraryAudioFormat.sampleRate) -> Double {
         guard !samples.isEmpty, sampleRate > 0 else { return 0.0 }
         let windowFrames = max(1, Int((0.005 * sampleRate).rounded())) // 5 ms
         let hopFrames = max(1, Int((0.001 * sampleRate).rounded())) // 1 ms

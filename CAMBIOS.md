@@ -27,6 +27,14 @@ Pedido por el usuario el 27 de diciembre. Especificación, imagen y encargos por
 - Dos pruebas anteriores se actualizaron por el cambio pedido: tope de 96 pt por canal y recorrido del fader en Edición con 2 avisos (ahora mínimo 90 pt; en En vivo, 180 pt).
 - Sin comprobar: el arrastre del separador con ratón real y el audio en una interfaz física.
 
+### Voces y conteos a tiempo con el click (28 de diciembre)
+
+- Causa principal: el click solo se analizaba al pulsar «Analizar click» en «Pulso». Sin eso, el conteo iba a 120 BPM. Ahora `detectPulseIfMissing(for:)` lo analiza al cargar la canción o al agregar una indicación, y mueve al golpe más cercano las indicaciones que ya existían. No toca un pulso ya detectado o manual, ni actúa en Modo en vivo.
+- Si el click va rápido, el tempo escrito en la canción o el acento de cada compás deciden si cada golpe es un tiempo.
+- `detectGolpeMs` busca el comienzo de la primera vocal, no el 30 % del pico. `indicaciones.json` se recalculó igual (el «Dos» quedó en 112 ms, aprobado de oído). Las grabaciones propias se recalculan una sola vez (`realignRecordingsIfNeeded`), salvo las ajustadas a mano.
+- `CueVoiceLibrary.timingAdjustmentsMs`: ajuste a mano por voz, −300 a +300 ms, en todas las canciones. Control `VoiceTimingControl` en «Editar indicación» y en «Voces», con escucha sobre click. Una versión anterior de la app borra estos ajustes si guarda las voces.
+- El aviso de encime sale desde 60 ms, o desde 150 ms entre una palabra y su propio conteo.
+
 ### Doble clic en una indicación (28 de diciembre)
 
 - `goToCueAndEdit(id:)`: lleva la canción al punto de la indicación y abre «Editar indicación». Si está sonando, sigue desde ahí. En Modo en vivo no hace nada. «Editar indicación…» del clic derecho no mueve la canción.

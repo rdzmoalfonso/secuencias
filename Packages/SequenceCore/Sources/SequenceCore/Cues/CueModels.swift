@@ -232,6 +232,25 @@ public struct CueVoiceLibrary: Codable, Equatable, Sendable {
     public var schemaVersion: Int
     public var customPhrases: [CustomCuePhrase]
     public var universalOverrides: [String: UniversalVoiceOverride]
+    /// Ajuste a mano por voz, en ms: negativo la adelanta, positivo la atrasa. Se suma al cálculo automático.
+    public var timingAdjustmentsMs: [String: Double] = [:]
+    /// Versión del cálculo automático con la que se alinearon las grabaciones propias.
+    public var alignmentVersion: Int?
+
+    public static let currentAlignmentVersion = 2
+    public static let timingAdjustmentLimitMs = 300.0
+
+    public static func timingKey(for phrase: CuePhraseSource) -> String? {
+        switch phrase {
+        case .universal(let id): return "universal:\(id)"
+        case .custom(let id): return "custom:\(id.uuidString)"
+        case .countOnly: return nil
+        }
+    }
+
+    public func timingAdjustmentMs(for phrase: CuePhraseSource) -> Double {
+        Self.timingKey(for: phrase).flatMap { timingAdjustmentsMs[$0] } ?? 0
+    }
 
     public init(
         schemaVersion: Int = CueVoiceLibrary.currentSchemaVersion,
@@ -247,6 +266,8 @@ public struct CueVoiceLibrary: Codable, Equatable, Sendable {
         case schemaVersion
         case customPhrases
         case universalOverrides
+        case timingAdjustmentsMs
+        case alignmentVersion
     }
 
     public init(from decoder: Decoder) throws {
@@ -255,6 +276,8 @@ public struct CueVoiceLibrary: Codable, Equatable, Sendable {
             ?? Self.currentSchemaVersion
         self.customPhrases = try container.decode([CustomCuePhrase].self, forKey: .customPhrases)
         self.universalOverrides = try container.decode([String: UniversalVoiceOverride].self, forKey: .universalOverrides)
+        self.timingAdjustmentsMs = try container.decodeIfPresent([String: Double].self, forKey: .timingAdjustmentsMs) ?? [:]
+        self.alignmentVersion = try container.decodeIfPresent(Int.self, forKey: .alignmentVersion)
     }
 
     public func customPhrase(id: UUID) -> CustomCuePhrase? {

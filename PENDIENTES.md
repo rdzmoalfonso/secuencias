@@ -1,12 +1,12 @@
 # Pendientes
 
-Actualizado el 27 de diciembre de 2026. Versión más reciente: `App/dist/Consola ajustes 14`. Respaldo: `App/dist/Consola ajustes 7`.
+Actualizado el 27 de diciembre de 2026. Versión más reciente: `App/dist/Consola ajustes 15`. Respaldo: `App/dist/Consola ajustes 7`.
 
 Al terminar algo, márcalo con `[x]` y anota la fecha. Lo ya hecho se detalla en `CAMBIOS.md`.
 
 **Fechas:** 28, resto de las pruebas con el equipo real (propuesta) · 29, se congelan las funciones · 30, ensayo y decisión · 31, culto.
 
-## 1. Probar a mano en Consola ajustes 14
+## 1. Probar a mano en Consola ajustes 15
 
 Hasta ahora todo se probó con audio simulado.
 
@@ -44,14 +44,15 @@ MacBook Air M1, Behringer UMC1820 y Soundcraft Ui24R.
 
 ## 4. Antes del 31
 
-- [ ] Elegir la versión del culto: ajustes 14 si pasa las pruebas, o ajustes 7. Lo que no esté probado el 29 no entra.
+- [ ] Elegir la versión del culto: ajustes 15 si pasa las pruebas, o ajustes 7. Lo que no esté probado el 29 no entra.
 - [ ] Copiar `~/Library/Application Support/Secuencias` a otro disco. GitHub no respalda canciones, setlists ni grabaciones propias.
 - [ ] Usar canciones en WAV si es posible: algunos MP3 pueden entrar unos milisegundos tarde.
 - [ ] Tener listo Playback como respaldo.
 
 ## 5. Por decidir o aclarar
 
-- [ ] El «Dos» del conteo se oye tarde. La app lo coloca exacto, pero en `numero-2.wav` la vocal llega unos 85 ms después del golpe marcado (`golpe_ms` 25; propuesto, unos 110). No corregir hasta que el usuario lo confirme con la prueba de escucha.
+- [x] Voces y conteos a tiempo con el click (28 de diciembre): análisis automático del click, alineación por la vocal y ajuste a mano por voz.
+- [ ] Confirmar de oído las voces alineadas, en la Mac del culto y con la interfaz.
 - [ ] Doble clic en una indicación: el usuario dijo «propiedades de esa canción». Se abre «Editar indicación»; confirmar si quería «Editar canción».
 
 - [ ] Forma de onda («espectrograma»): falta la explicación de «selecciona desde el principio». El usuario la dejó para después.

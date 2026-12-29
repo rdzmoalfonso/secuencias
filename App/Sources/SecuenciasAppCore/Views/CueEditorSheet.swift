@@ -204,6 +204,11 @@ public struct CueEditorSheet: View {
         phraseMode == .custom && (isNamingNew || selectedPhrase == nil)
     }
 
+    private var canAdjustVoiceTiming: Bool {
+        guard phraseMode == .custom else { return true }
+        return !isNamingPhrase && !isRecording && draftSamples.isEmpty && (selectedPhrase?.isRecorded ?? false)
+    }
+
     private var canCommit: Bool {
         guard !isRecording, !isSaving else { return false }
         return !isNamingPhrase || !pendingPhraseName.isEmpty
@@ -224,6 +229,15 @@ public struct CueEditorSheet: View {
 
                 if phraseMode != .countOnly {
                     phraseRow
+                    if canAdjustVoiceTiming {
+                        HStack {
+                            rowTitle("Tiempo de la voz")
+                            Spacer(minLength: 12)
+                            VoiceTimingControl(store: store, phrase: resolvedPhrase)
+                        }
+                        .frame(height: 36)
+                        .help("Se aplica a esta voz en todas las canciones")
+                    }
                     menuRow("Anticipación", value: leadInLabel) {
                         ForEach(LeadInPreset.allCases) { preset in
                             checkButton(preset.menuLabel, isOn: leadInMode == preset) { leadInMode = preset }

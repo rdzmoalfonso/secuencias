@@ -22,7 +22,9 @@ public enum ClickPulseDetector {
     public static func analyzeClickTrack(
         at wavURL: URL,
         clickTrackID: UUID? = nil,
-        sampleRate: Double = LibraryAudioFormat.sampleRate
+        sampleRate: Double = LibraryAudioFormat.sampleRate,
+        timeSignature: TimeSignature? = nil,
+        tempoBPM: Double? = nil
     ) throws -> SongBeatGrid {
         let meta = try CueAudioIO.inspectWAVHeader(at: wavURL)
         guard meta.frameCount > 0 else {
@@ -66,7 +68,18 @@ public enum ClickPulseDetector {
             sampleRate: sampleRate
         )
 
-        let initialMode = proposal?.recommendedMode ?? .everyHitIsBeat
+        var initialMode = proposal?.recommendedMode ?? .everyHitIsBeat
+        if let proposal {
+            if let tempoBPM, tempoBPM > 0 {
+                // El tempo escrito en la canción decide si cada golpe es un tiempo o media parte.
+                let asBeat = abs(log(tempoBPM / proposal.rawHitBPM)), asHalf = abs(log(tempoBPM / proposal.proposedBeatBPM))
+                if asBeat < asHalf { initialMode = .everyHitIsBeat }
+            } else if !proposal.hasAlternatingTones, let timeSignature,
+                      isAccentPeriod(timeSignature.numerator, rawHits: rawHits, gapFilled: gapFilled) {
+                // El acento vuelve cada compás exacto de golpes: cada golpe es un tiempo.
+                initialMode = .everyHitIsBeat
+            }
+        }
         let resolvedBeats = extractBeatFrames(from: gapFilledFrames, mode: initialMode)
 
         return SongBeatGrid(
@@ -91,10 +104,15 @@ public enum ClickPulseDetector {
     public static func analyzeClickTrackAsync(
         at wavURL: URL,
         clickTrackID: UUID? = nil,
-        sampleRate: Double = LibraryAudioFormat.sampleRate
+        sampleRate: Double = LibraryAudioFormat.sampleRate,
+        timeSignature: TimeSignature? = nil,
+        tempoBPM: Double? = nil
     ) async throws -> SongBeatGrid {
         try await Task.detached(priority: .userInitiated) {
-            try analyzeClickTrack(at: wavURL, clickTrackID: clickTrackID, sampleRate: sampleRate)
+            try analyzeClickTrack(
+                at: wavURL, clickTrackID: clickTrackID, sampleRate: sampleRate,
+                timeSignature: timeSignature, tempoBPM: tempoBPM
+            )
         }.value
     }
 
@@ -619,6 +637,26 @@ public enum ClickPulseDetector {
     }
 
     // MARK: - Paso 3: Alternancia de dos tonos y propuesta de subdivisión (B2)
+
+    /// Indica si un golpe distinto (por tono o por fuerza) se repite cada `period` golpes.
+    private static func isAccentPeriod(_ period: Int, rawHits: [RawHit], gapFilled: [GapFilledHit]) -> Bool {
+        guard period >= 2, gapFilled.count >= period * 3 else { return false }
+        func isDistinct(_ value: (RawHit) -> Double, minRatio: Double) -> Bool {
+            (0..<period).contains { phase in
+                var accented: [Double] = [], others: [Double] = []
+                for (i, entry) in gapFilled.enumerated() {
+                    guard entry.isDetected, let raw = entry.detectedIndex else { continue }
+                    if i % period == phase { accented.append(value(rawHits[raw])) } else { others.append(value(rawHits[raw])) }
+                }
+                guard accented.count >= 3, others.count >= 3 else { return false }
+                accented.sort(); others.sort()
+                // Se toleran unos pocos golpes raros en los extremos.
+                let lowAccent = accented[accented.count / 10], highOther = others[others.count - 1 - others.count / 10]
+                return lowAccent > highOther * minRatio
+            }
+        }
+        return isDistinct({ $0.spectralCentroidHz }, minRatio: 1.12) || isDistinct({ Double($0.peakAmplitude) }, minRatio: 1.25)
+    }
 
     private static func analyzeSubdivisionAndToneAlternation(
         rawHits: [RawHit],

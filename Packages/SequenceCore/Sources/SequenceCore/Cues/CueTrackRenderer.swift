@@ -320,7 +320,10 @@ public enum CueSchedulePlanner {
             for i in 0..<(allCandidates.count - 1) {
                 let first = allCandidates[i]
                 let second = allCandidates[i + 1]
-                if first.endFrame > second.startFrame {
+                // Un encime corto es solo la cola de la palabra: no estorba ni amerita aviso.
+                let isOwnCount = first.cueID == second.cueID && second.isCountInNumber
+                let toleratedMs = isOwnCount ? 150.0 : 60.0
+                if Double(first.endFrame - second.startFrame) > toleratedMs * LibraryAudioFormat.sampleRate / 1_000 {
                     let overlapFrames = first.endFrame - second.startFrame
                     let overlapMs = Double(overlapFrames) / LibraryAudioFormat.sampleRate * 1000.0
                     let firstName = first.isCountInNumber ? "Conteo «\(first.label)»" : "«\(first.label)»"
@@ -349,7 +352,7 @@ public enum CueSchedulePlanner {
 
     /// Calcula el desplazamiento exacto en muestras de `golpe_ms` a 48 kHz.
     public static func golpeSampleOffset(golpeMs: Double) -> Int64 {
-        Int64((max(0, golpeMs) * LibraryAudioFormat.sampleRate / 1000.0).rounded())
+        Int64((golpeMs * LibraryAudioFormat.sampleRate / 1000.0).rounded())
     }
 
     /// Sugiere la mayor anticipación menor que quepa antes de la muestra 0 (A5).

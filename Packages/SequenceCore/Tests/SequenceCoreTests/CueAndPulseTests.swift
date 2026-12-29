@@ -239,6 +239,27 @@ final class CueAndPulseTests: XCTestCase {
         XCTAssertEqual(pack.catalog.numberEntries.count, 8)
     }
 
+    /// La alineación automática busca la vocal, no la consonante, y recalcula una vez las grabaciones ya guardadas.
+    func testVoicesAlignOnTheVowelAndOldRecordingsAreRealignedOnce() throws {
+        var voice = [Float](repeating: 0, count: 24_000)
+        for i in 1_200..<4_800 { voice[i] = 0.16 * Float(sin(2 * Double.pi * 180 * Double(i) / 48_000)) } // consonante
+        for i in 4_800..<16_000 { voice[i] = 0.5 * Float(sin(2 * Double.pi * 700 * Double(i) / 48_000)) } // vocal
+        XCTAssertEqual(CueAudioIO.legacyGolpeMs(samples: voice), 25, accuracy: 4)
+        XCTAssertEqual(CueAudioIO.detectGolpeMs(samples: voice), 100, accuracy: 6)
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("Voces-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try CueStore(rootURL: root)
+        let auto = try store.createCustomPhrase(name: "Automática"), manual = try store.createCustomPhrase(name: "A mano")
+        try store.saveCustomPhraseAudio(phraseID: auto.id, samples48kMono: voice, golpeMs: CueAudioIO.legacyGolpeMs(samples: voice))
+        try store.saveCustomPhraseAudio(phraseID: manual.id, samples48kMono: voice, golpeMs: 60)
+        try store.realignRecordingsIfNeeded()
+        let library = store.currentVoiceLibrary()
+        XCTAssertEqual(try XCTUnwrap(library.customPhrase(id: auto.id)).golpeMs, 100, accuracy: 6)
+        XCTAssertEqual(library.customPhrase(id: manual.id)?.golpeMs, 60)
+        XCTAssertEqual(library.alignmentVersion, CueVoiceLibrary.currentAlignmentVersion)
+    }
+
     // MARK: - I1: Cada indicación queda con su golpe_ms en la muestra calculada (diferencia 0)
 
     func testI1_GolpeMsLandsAtExactCalculatedSampleZeroDifference() async throws {

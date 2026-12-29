@@ -105,7 +105,7 @@ public struct VoiceManagerSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 680, height: 560)
+        .frame(width: 760, height: 560)
         .background(LiveTheme.canvasBackground)
         .preferredColorScheme(.dark)
         .onDisappear {
@@ -166,7 +166,7 @@ public struct VoiceManagerSheet: View {
                     let trimmed = CueAudioIO.trimSilence(samples: draftSamples)
                     draftSamples = trimmed.samples
                     draftGolpeMs = CueAudioIO.detectGolpeMs(samples: draftSamples)
-                    statusMessage = "Silencio recortado (\(Int(trimmed.trimmedLeadingMs.rounded())) ms al inicio). Nuevo golpe_ms: \(Int(draftGolpeMs.rounded())) ms."
+                    statusMessage = "Silencio recortado (\(Int(trimmed.trimmedLeadingMs.rounded())) ms al inicio). Cae en el click a los \(Int(draftGolpeMs.rounded())) ms."
                 } label: {
                     Label("Recortar silencio", systemImage: "scissors")
                 }
@@ -192,7 +192,7 @@ public struct VoiceManagerSheet: View {
                     Text(String(format: "Duración: %.0f ms", durationMs))
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(LiveTheme.textSecondary)
-                    Text("golpe_ms:")
+                    Text("Cae en el click a los:")
                         .font(.system(size: 11, weight: .semibold))
                     Slider(value: $draftGolpeMs, in: 0...max(10, durationMs), step: 1)
                     Text("\(Int(draftGolpeMs.rounded())) ms")
@@ -238,7 +238,7 @@ public struct VoiceManagerSheet: View {
                                         .font(.system(size: 12.5, weight: .bold))
                                     Text(
                                         phrase.isRecorded
-                                            ? String(format: "Grabada • %.0f ms • golpe_ms: %.0f ms", Double(phrase.durationFrames) / 48.0, phrase.golpeMs)
+                                            ? String(format: "Grabada • %.1f s", Double(phrase.durationFrames) / 48_000)
                                             : "Falta grabar (se ve en pantalla, no suena)"
                                     )
                                     .font(.system(size: 10.5, design: .monospaced))
@@ -247,6 +247,7 @@ public struct VoiceManagerSheet: View {
                                 Spacer()
 
                                 if phrase.isRecorded {
+                                    VoiceTimingControl(store: store, phrase: .custom(phraseID: phrase.id))
                                     Button("Escuchar") {
                                         previewExisting(relativePath: phrase.relativeAudioPath)
                                     }
@@ -290,8 +291,6 @@ public struct VoiceManagerSheet: View {
             VStack(spacing: 5) {
                 ForEach(UniversalCuePreset.selectableCues + UniversalCuePreset.numbers) { preset in
                     let override = store.voiceLibrary.universalOverrides[preset.id]
-                    let entry = store.universalCuePack?.catalog.entry(forID: preset.id)
-                    let golpeMs = override?.golpeMs ?? entry?.golpeMs ?? 0
 
                     HStack(spacing: 8) {
                         VStack(alignment: .leading, spacing: 2) {
@@ -315,13 +314,14 @@ public struct VoiceManagerSheet: View {
                                         .foregroundStyle(LiveTheme.accentWarning)
                                 }
                             }
-                            Text(String(format: "%@ • golpe_ms: %.0f ms", override != nil ? "Grabación propia" : "Voz universal", golpeMs))
+                            Text(override != nil ? "Grabación propia" : "Voz universal")
                                 .font(.system(size: 10.5, design: .monospaced))
                                 .foregroundStyle(LiveTheme.textSecondary)
                         }
 
                         Spacer()
 
+                        VoiceTimingControl(store: store, phrase: .universal(id: preset.id))
                         Button("Escuchar") {
                             if let rel = override?.relativeAudioPath {
                                 previewExisting(relativePath: rel)
@@ -400,7 +400,7 @@ public struct VoiceManagerSheet: View {
         draftSamples = recorded
         draftGolpeMs = CueAudioIO.detectGolpeMs(samples: recorded)
         statusMessage = String(
-            format: "Grabados %.0f ms. golpe_ms calculado: %.0f ms. Puedes escuchar, recortar silencio o ajustar golpe_ms antes de guardar.",
+            format: "Grabados %.0f ms. Cae en el click a los %.0f ms. Puedes escuchar, recortar silencio o ajustarlo antes de guardar.",
             Double(recorded.count) / 48.0,
             draftGolpeMs
         )

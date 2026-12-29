@@ -5,7 +5,7 @@
   "indicaciones": [
     {
       "id": "intro",
-      "golpe_ms": 20,
+      "golpe_ms": 28,
       "nombre": "Intro",
       "texto": "Intro",
       "archivo": "intro.wav",
@@ -13,7 +13,7 @@
     },
     {
       "id": "verso",
-      "golpe_ms": 110,
+      "golpe_ms": 109,
       "nombre": "Verso",
       "texto": "Verso",
       "archivo": "verso.wav",
@@ -21,7 +21,7 @@
     },
     {
       "id": "verso-1",
-      "golpe_ms": 110,
+      "golpe_ms": 109,
       "nombre": "Verso",
       "texto": "Verso",
       "archivo": "verso-1.wav",
@@ -29,7 +29,7 @@
     },
     {
       "id": "verso-2",
-      "golpe_ms": 160,
+      "golpe_ms": 86,
       "nombre": "Segundo verso",
       "texto": "Segundo verso",
       "archivo": "verso-2.wav",
@@ -37,7 +37,7 @@
     },
     {
       "id": "verso-3",
-      "golpe_ms": 190,
+      "golpe_ms": 44,
       "nombre": "Tercer verso",
       "texto": "Tercer verso",
       "archivo": "verso-3.wav",
@@ -45,7 +45,7 @@
     },
     {
       "id": "verso-4",
-      "golpe_ms": 50,
+      "golpe_ms": 61,
       "nombre": "Cuarto verso",
       "texto": "Cuarto verso",
       "archivo": "verso-4.wav",
@@ -53,7 +53,7 @@
     },
     {
       "id": "precoro",
-      "golpe_ms": 15,
+      "golpe_ms": 14,
       "nombre": "Precoro",
       "texto": "Precoro",
       "archivo": "precoro.wav",
@@ -61,7 +61,7 @@
     },
     {
       "id": "coro",
-      "golpe_ms": 20,
+      "golpe_ms": 48,
       "nombre": "Coro",
       "texto": "Coro",
       "archivo": "coro.wav",
@@ -69,7 +69,7 @@
     },
     {
       "id": "coro-1",
-      "golpe_ms": 20,
+      "golpe_ms": 48,
       "nombre": "Coro",
       "texto": "Coro",
       "archivo": "coro-1.wav",
@@ -77,7 +77,7 @@
     },
     {
       "id": "coro-2",
-      "golpe_ms": 170,
+      "golpe_ms": 92,
       "nombre": "Segundo coro",
       "texto": "Segundo coro",
       "archivo": "coro-2.wav",
@@ -85,7 +85,7 @@
     },
     {
       "id": "coro-3",
-      "golpe_ms": 210,
+      "golpe_ms": 46,
       "nombre": "Tercer coro",
       "texto": "Tercer coro",
       "archivo": "coro-3.wav",
@@ -93,7 +93,7 @@
     },
     {
       "id": "coro-4",
-      "golpe_ms": 50,
+      "golpe_ms": 49,
       "nombre": "Cuarto coro",
       "texto": "Cuarto coro",
       "archivo": "coro-4.wav",
@@ -101,7 +101,7 @@
     },
     {
       "id": "puente",
-      "golpe_ms": 35,
+      "golpe_ms": 43,
       "nombre": "Puente",
       "texto": "Puente",
       "archivo": "puente.wav",
@@ -109,7 +109,7 @@
     },
     {
       "id": "puente-1",
-      "golpe_ms": 35,
+      "golpe_ms": 43,
       "nombre": "Puente",
       "texto": "Puente",
       "archivo": "puente-1.wav",
@@ -117,7 +117,7 @@
     },
     {
       "id": "puente-2",
-      "golpe_ms": 180,
+      "golpe_ms": 92,
       "nombre": "Segundo puente",
       "texto": "Segundo puente",
       "archivo": "puente-2.wav",
@@ -125,7 +125,7 @@
     },
     {
       "id": "puente-3",
-      "golpe_ms": 210,
+      "golpe_ms": 43,
       "nombre": "Tercer puente",
       "texto": "Tercer puente",
       "archivo": "puente-3.wav",
@@ -133,7 +133,7 @@
     },
     {
       "id": "instrumental",
-      "golpe_ms": 25,
+      "golpe_ms": 15,
       "nombre": "Instrumental",
       "texto": "Instrumental",
       "archivo": "instrumental.wav",
@@ -141,7 +141,7 @@
     },
     {
       "id": "solo",
-      "golpe_ms": 180,
+      "golpe_ms": 184,
       "nombre": "Solo",
       "texto": "Solo",
       "archivo": "solo.wav",
@@ -149,7 +149,7 @@
     },
     {
       "id": "interludio",
-      "golpe_ms": 25,
+      "golpe_ms": 26,
       "nombre": "Interludio",
       "texto": "Interludio",
       "archivo": "interludio.wav",
@@ -157,7 +157,7 @@
     },
     {
       "id": "vamp",
-      "golpe_ms": 120,
+      "golpe_ms": 121,
       "nombre": "Vamp",
       "texto": "Vamp",
       "archivo": "vamp.wav",
@@ -165,7 +165,7 @@
     },
     {
       "id": "acapella",
-      "golpe_ms": 25,
+      "golpe_ms": 27,
       "nombre": "Acapella",
       "texto": "Acapella",
       "archivo": "acapella.wav",
@@ -181,7 +181,7 @@
     },
     {
       "id": "repetir",
-      "golpe_ms": 40,
+      "golpe_ms": 35,
       "nombre": "Repetir",
       "texto": "Repetir",
       "archivo": "repetir.wav",
@@ -189,7 +189,7 @@
     },
     {
       "id": "ultima-vez",
-      "golpe_ms": 15,
+      "golpe_ms": 10,
       "nombre": "Última vez",
       "texto": "Última vez",
       "archivo": "ultima-vez.wav",
@@ -197,7 +197,7 @@
     },
     {
       "id": "otra-vez",
-      "golpe_ms": 15,
+      "golpe_ms": 9,
       "nombre": "Otra vez",
       "texto": "Otra vez",
       "archivo": "otra-vez.wav",
@@ -213,7 +213,7 @@
     },
     {
       "id": "sale-bateria",
-      "golpe_ms": 160,
+      "golpe_ms": 161,
       "nombre": "Sale batería",
       "texto": "Sale batería",
       "archivo": "sale-bateria.wav",
@@ -221,7 +221,7 @@
     },
     {
       "id": "entra-banda",
-      "golpe_ms": 25,
+      "golpe_ms": 34,
       "nombre": "Entra banda",
       "texto": "Entra banda",
       "archivo": "entra-banda.wav",
@@ -229,7 +229,7 @@
     },
     {
       "id": "solo-voces",
-      "golpe_ms": 145,
+      "golpe_ms": 149,
       "nombre": "Solo voces",
       "texto": "Solo voces",
       "archivo": "solo-voces.wav",
@@ -237,7 +237,7 @@
     },
     {
       "id": "suave",
-      "golpe_ms": 180,
+      "golpe_ms": 188,
       "nombre": "Suave",
       "texto": "Suave",
       "archivo": "suave.wav",
@@ -245,7 +245,7 @@
     },
     {
       "id": "sube",
-      "golpe_ms": 165,
+      "golpe_ms": 167,
       "nombre": "Sube",
       "texto": "Sube",
       "archivo": "sube.wav",
@@ -253,7 +253,7 @@
     },
     {
       "id": "corte",
-      "golpe_ms": 15,
+      "golpe_ms": 53,
       "nombre": "Corte",
       "texto": "Corte",
       "archivo": "corte.wav",
@@ -269,7 +269,7 @@
     },
     {
       "id": "numero-1",
-      "golpe_ms": 15,
+      "golpe_ms": 12,
       "nombre": "Uno",
       "texto": "Uno",
       "archivo": "numero-1.wav",
@@ -277,7 +277,7 @@
     },
     {
       "id": "numero-2",
-      "golpe_ms": 25,
+      "golpe_ms": 112,
       "nombre": "Dos",
       "texto": "Dos",
       "archivo": "numero-2.wav",
@@ -285,7 +285,7 @@
     },
     {
       "id": "numero-3",
-      "golpe_ms": 25,
+      "golpe_ms": 26,
       "nombre": "Tres",
       "texto": "Tres",
       "archivo": "numero-3.wav",
@@ -293,7 +293,7 @@
     },
     {
       "id": "numero-4",
-      "golpe_ms": 55,
+      "golpe_ms": 69,
       "nombre": "Cuatro",
       "texto": "Cuatro",
       "archivo": "numero-4.wav",
@@ -301,7 +301,7 @@
     },
     {
       "id": "numero-5",
-      "golpe_ms": 155,
+      "golpe_ms": 153,
       "nombre": "Cinco",
       "texto": "Cinco",
       "archivo": "numero-5.wav",
@@ -309,7 +309,7 @@
     },
     {
       "id": "numero-6",
-      "golpe_ms": 180,
+      "golpe_ms": 178,
       "nombre": "Seis",
       "texto": "Seis",
       "archivo": "numero-6.wav",
@@ -317,7 +317,7 @@
     },
     {
       "id": "numero-7",
-      "golpe_ms": 180,
+      "golpe_ms": 227,
       "nombre": "Siete",
       "texto": "Siete",
       "archivo": "numero-7.wav",
@@ -325,7 +325,7 @@
     },
     {
       "id": "numero-8",
-      "golpe_ms": 15,
+      "golpe_ms": 13,
       "nombre": "Ocho",
       "texto": "Ocho",
       "archivo": "numero-8.wav",

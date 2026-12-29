@@ -379,6 +379,7 @@ public final class CueStore: @unchecked Sendable {
             var updated = voiceLibrary
             updated.customPhrases[idx].relativeAudioPath = relativePath
             updated.customPhrases[idx].golpeMs = computedGolpe
+            updated.timingAdjustmentsMs["custom:\(phraseID.uuidString)"] = nil // Era para el audio anterior.
             updated.customPhrases[idx].durationFrames = Int64(samples48kMono.count)
             updated.customPhrases[idx].contentHash = hash
             updated.customPhrases[idx].updatedAt = Date()
@@ -431,6 +432,7 @@ public final class CueStore: @unchecked Sendable {
             var updated = voiceLibrary
             let path = updated.customPhrases[idx].relativeAudioPath
             updated.customPhrases.remove(at: idx)
+            updated.timingAdjustmentsMs["custom:\(id.uuidString)"] = nil
             try persistVoiceLibraryLocked(updated)
             voiceLibrary = updated
             return path
@@ -475,6 +477,7 @@ public final class CueStore: @unchecked Sendable {
             try ensureVoiceLibraryWritableLocked()
             var updated = voiceLibrary
             updated.universalOverrides[universalID] = override
+            updated.timingAdjustmentsMs["universal:\(universalID)"] = nil
             try persistVoiceLibraryLocked(updated)
             voiceLibrary = updated
         }
@@ -524,12 +527,55 @@ public final class CueStore: @unchecked Sendable {
             }
             var updated = voiceLibrary
             updated.universalOverrides.removeValue(forKey: universalID)
+            updated.timingAdjustmentsMs["universal:\(universalID)"] = nil
             try persistVoiceLibraryLocked(updated)
             voiceLibrary = updated
             return existing.relativeAudioPath
         }
         if let removedPath {
             try? FileManager.default.removeItem(at: resolveRelativeURL(removedPath))
+        }
+    }
+
+    /// Adelanta (negativo) o atrasa (positivo) una voz en todas las canciones que la usan.
+    public func setTimingAdjustment(for phrase: CuePhraseSource, milliseconds: Double) throws {
+        guard let key = CueVoiceLibrary.timingKey(for: phrase) else { return }
+        let limit = CueVoiceLibrary.timingAdjustmentLimitMs
+        let value = max(-limit, min(limit, milliseconds.rounded()))
+        try lock.withLock {
+            try ensureVoiceLibraryWritableLocked()
+            var updated = voiceLibrary
+            updated.timingAdjustmentsMs[key] = value == 0 ? nil : value
+            try persistVoiceLibraryLocked(updated)
+            voiceLibrary = updated
+        }
+    }
+
+    /// Recalcula una sola vez las grabaciones propias alineadas con el cálculo anterior.
+    /// Las que se ajustaron a mano no coinciden con aquel cálculo y se respetan.
+    public func realignRecordingsIfNeeded() throws {
+        let library = currentVoiceLibrary()
+        guard (library.alignmentVersion ?? 1) < CueVoiceLibrary.currentAlignmentVersion,
+              library.customPhrases.contains(where: \.isRecorded) || !library.universalOverrides.isEmpty else { return }
+
+        func realigned(_ path: String?, _ stored: Double) -> Double? {
+            guard let path, let samples = try? CueAudioIO.readMonoFloat48k(from: resolveRelativeURL(path)),
+                  abs(CueAudioIO.legacyGolpeMs(samples: samples) - stored) <= 0.6 else { return nil }
+            return CueAudioIO.detectGolpeMs(samples: samples)
+        }
+        try lock.withLock {
+            try ensureVoiceLibraryWritableLocked()
+            var updated = voiceLibrary
+            for i in updated.customPhrases.indices {
+                let phrase = updated.customPhrases[i]
+                if let value = realigned(phrase.relativeAudioPath, phrase.golpeMs) { updated.customPhrases[i].golpeMs = value }
+            }
+            for (id, override) in updated.universalOverrides {
+                if let value = realigned(override.relativeAudioPath, override.golpeMs) { updated.universalOverrides[id]?.golpeMs = value }
+            }
+            updated.alignmentVersion = CueVoiceLibrary.currentAlignmentVersion
+            try persistVoiceLibraryLocked(updated)
+            voiceLibrary = updated
         }
     }
 
@@ -566,7 +612,7 @@ public final class CueStore: @unchecked Sendable {
                         key: "custom:\(custom.id.uuidString)",
                         displayName: custom.name,
                         audioURL: url,
-                        golpeMs: custom.golpeMs,
+                        golpeMs: custom.golpeMs - lib.timingAdjustmentMs(for: phrase),
                         durationFrames: custom.durationFrames,
                         contentHash: custom.contentHash,
                         isMissingRecording: false,
@@ -604,7 +650,7 @@ public final class CueStore: @unchecked Sendable {
                     key: "override:\(id)",
                     displayName: displayName,
                     audioURL: url,
-                    golpeMs: override.golpeMs,
+                    golpeMs: override.golpeMs - lib.timingAdjustmentMs(for: .universal(id: id)),
                     durationFrames: override.durationFrames,
                     contentHash: override.contentHash,
                     isMissingRecording: false,
@@ -620,7 +666,7 @@ public final class CueStore: @unchecked Sendable {
                     key: "universal:\(id)",
                     displayName: entry.nombre,
                     audioURL: url,
-                    golpeMs: entry.golpeMs,
+                    golpeMs: entry.golpeMs - lib.timingAdjustmentMs(for: .universal(id: id)),
                     durationFrames: frames,
                     contentHash: pack.fileHashesByID[id],
                     isMissingRecording: false,

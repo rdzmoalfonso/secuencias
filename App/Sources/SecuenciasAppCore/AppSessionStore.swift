@@ -184,6 +184,8 @@ public final class AppSessionStore {
     public internal(set) var voiceLibrary: CueVoiceLibrary
     public internal(set) var isRenderingCueTrack = false
     public internal(set) var isAnalyzingClickPulse = false
+    /// Canciones cuyo click no se pudo leer en esta sesión, para no repetir el intento en cada carga.
+    @ObservationIgnored var songIDsWithUnreadableClick: Set<UUID> = []
     public internal(set) var hasPendingCueReloadOnStop = false
     @ObservationIgnored var cueReloadTask: Task<Void, Never>?
     public internal(set) var copiedCueEvent: CueEvent?
@@ -395,6 +397,7 @@ public final class AppSessionStore {
         hasStarted = true
 
         simulatedClockDriver?.start()
+        try? workspace.cues.realignRecordingsIfNeeded()
         refreshCatalogStateFromDisk()
 
         let devices = await engineController.availableOutputDevices()
@@ -1365,6 +1368,8 @@ public final class AppSessionStore {
               let targetSong = song(for: item.songID) else {
             return
         }
+
+        await detectPulseIfMissing(for: targetSong)
 
         let previousItemID = currentSetlistItemID
         pendingPlaybackStart = false

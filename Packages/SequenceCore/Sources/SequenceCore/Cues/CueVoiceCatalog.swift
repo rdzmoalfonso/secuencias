@@ -35,6 +35,7 @@ public struct ResolvedVoiceAsset: Equatable, Sendable {
     public let key: String
     public let displayName: String
     public let audioURL: URL?
+    /// Punto del archivo que cae en el click, ya con el ajuste a mano. Puede ser negativo si la voz se atrasa.
     public let golpeMs: Double
     public let durationFrames: Int64
     public let contentHash: String?
@@ -58,7 +59,7 @@ public struct ResolvedVoiceAsset: Equatable, Sendable {
         self.key = key
         self.displayName = displayName
         self.audioURL = audioURL
-        self.golpeMs = max(0, golpeMs)
+        self.golpeMs = golpeMs
         self.durationFrames = max(0, durationFrames)
         self.contentHash = contentHash
         self.isMissingRecording = isMissingRecording

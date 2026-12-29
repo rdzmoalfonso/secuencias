@@ -308,6 +308,69 @@ final class CuesAndLegacyScrollerTests: XCTestCase {
         XCTAssertNil(store.editingCueEvent)
     }
 
+    private func makeClickStore(
+        _ name: String, bpm: Double, meter: Int, pack: URL
+    ) async throws -> (AppSessionStore, first: Double, step: Double) {
+        let step = 60 * 48_000 / bpm, first = 13_777.0
+        var click = [Float](repeating: 0, count: 48_000 * 20)
+        for hit in 0..<Int((Double(click.count) - first - 1_500) / step) {
+            let accent = hit % meter == 0, start = Int((first + Double(hit) * step).rounded())
+            for i in 0..<1_400 {
+                click[start + i] = (accent ? 0.9 : 0.6) * exp(-Float(i) / 300)
+                    * Float(sin(2 * Double.pi * (accent ? 1_600 : 1_100) * Double(i) / 48_000))
+            }
+        }
+        let folder = tempRoot.appendingPathComponent("Src/\(name)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try CueAudioIO.writeMonoFloat48kAtomic(samples: click, to: folder.appendingPathComponent("01_Click.wav"))
+        let (store, _) = try makeSimulatedStore(subdir: name, channelCount: 10, packDir: pack)
+        await store.startSession()
+        await store.importSongFolders([folder], addToActiveSetlist: false)
+        let song = try XCTUnwrap(store.songs.first)
+        _ = await store.updateSongMetadata(
+            songID: song.id,
+            update: SongMetadataUpdate(timeSignature: TimeSignature(numerator: meter, denominator: 4))
+        )
+        _ = await store.createSetlist(name: "Culto")
+        await store.addSongToActiveSetlist(song.id)
+        return (store, first, step)
+    }
+
+    /// Sin tocar «Pulso»: el conteo debe caer en cada golpe del click, aunque el punto se elija a ojo.
+    func testCountFollowsTheClickWithoutOpeningPulse() async throws {
+        let pack = try makeSyntheticUniversalPackDir()
+        for (n, bpm, meter) in [(1, 60.0, 4), (2, 72, 4), (3, 97.3, 3), (4, 130, 4), (5, 174, 4)] {
+            let (store, first, step) = try await makeClickStore("Click\(n)", bpm: bpm, meter: meter, pack: pack)
+            defer { store.stopPollingAndShutdown() }
+            let bar = Int((9 * bpm / 60 / Double(meter)).rounded())
+            let one = first + Double(bar * meter) * step
+            let cue = await store.addCue(atFrame: Int64(one) + 4_320, phrase: .universal(id: "coro"), countIn: .oneBar)
+            XCTAssertEqual(Double(try XCTUnwrap(cue).targetFrame), one, accuracy: 96, "\(bpm) BPM")
+            let anchors = (store.activeCuePlan?.scheduledClips ?? []).map { Double($0.anchorFrame) }
+            XCTAssertEqual(anchors.count, meter, "\(bpm) BPM")
+            for (i, anchor) in anchors.enumerated() {
+                XCTAssertEqual(anchor, one - Double(meter - i) * step, accuracy: 96, "\(bpm) BPM, tiempo \(i + 1)")
+            }
+        }
+    }
+
+    func testMovingAVoiceShiftsItEverywhereAndSurvivesReload() async throws {
+        let (store, _, cue) = try await makeSilentSongStore(subdir: "AjusteDeVoz")
+        defer { store.stopPollingAndShutdown() }
+        func start(_ label: String) -> Int64? { store.activeCuePlan?.scheduledClips.first { $0.label == label }?.startFrame }
+        let word = try XCTUnwrap(start("Coro")), two = try XCTUnwrap(start("2"))
+        await store.setVoiceTimingAdjustment(for: cue.phrase, milliseconds: -30)
+        await store.waitForPendingCueRender()
+        XCTAssertEqual(start("Coro"), word - 1_440)
+        XCTAssertEqual(start("2"), two)
+        await store.setVoiceTimingAdjustment(for: cue.phrase, milliseconds: 50) // Más que su propio golpe (20 ms).
+        await store.waitForPendingCueRender()
+        XCTAssertEqual(start("Coro"), word + 2_400)
+        let reopened = try CueStore(rootURL: store.workspace.cues.rootURL)
+        XCTAssertEqual(reopened.currentVoiceLibrary().timingAdjustmentMs(for: cue.phrase), 50)
+        XCTAssertFalse(store.isCueTrackStale(for: try XCTUnwrap(store.currentSong)))
+    }
+
     func testCueStillSoundsWhenNotDeleted() async throws {
         let (store, backend, _) = try await makeSilentSongStore(subdir: "Control")
         defer { store.stopPollingAndShutdown() }

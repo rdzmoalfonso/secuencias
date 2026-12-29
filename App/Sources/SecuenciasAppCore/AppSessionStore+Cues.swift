@@ -216,10 +216,13 @@ public extension AppSessionStore {
         guard ensureEditingAllowed(action: "agregar indicaciones") else { return nil }
         guard let song = targetSong ?? currentSong else { return nil }
 
+        // Sin pulso, el conteo iría a un tempo supuesto: leer antes el click y caer en su golpe más cercano.
+        let hasNewPulse = await detectPulseIfMissing(for: song)
         var doc = (song.id == activeCueDocument?.songID ? activeCueDocument : nil)
             ?? workspace.cues.document(for: song.id)
         let resolver = BeatTimelineResolver(song: song, beatGrid: doc.beatGrid)
-        let snapped = snapToBeat ? resolver.snapIfEnabled(rawFrame) : max(0, min(song.durationFrames, rawFrame))
+        let snapped = snapToBeat || hasNewPulse ? resolver.snapIfEnabled(rawFrame) : max(0, min(song.durationFrames, rawFrame))
+        warnIfCountHasNoPulse(countIn, resolver: resolver)
 
         let newCue = CueEvent(
             targetFrame: snapped,
@@ -378,6 +381,82 @@ public extension AppSessionStore {
 
     // MARK: - Pulso y detección de click (B1–B3)
 
+    /// Lee el click por su cuenta la primera vez que hace falta, para que voces y conteos sigan su tempo.
+    /// Las indicaciones que ya existían se mueven al golpe más cercano. No toca un pulso ya detectado o puesto a mano.
+    @discardableResult
+    func detectPulseIfMissing(for song: Song) async -> Bool {
+        guard !isLiveModeActive, !workspace.cues.isSongCueReadOnly(for: song.id),
+              workspace.cues.document(for: song.id).beatGrid.source == .disabled,
+              !songIDsWithUnreadableClick.contains(song.id),
+              let clickTrack = song.tracks.first(where: { $0.category == .click }) else { return false }
+        let grid = try? await ClickPulseDetector.analyzeClickTrackAsync(
+            at: workspace.library.audioURL(for: clickTrack),
+            clickTrackID: clickTrack.id,
+            timeSignature: song.timeSignature,
+            tempoBPM: song.tempoBPM
+        )
+        guard let grid, grid.isReliableDetection else {
+            songIDsWithUnreadableClick.insert(song.id)
+            return false
+        }
+        // Mientras se leía pudo cambiar el documento o entrar el Modo en vivo.
+        var doc = workspace.cues.document(for: song.id)
+        guard !isLiveModeActive, doc.beatGrid.source == .disabled else { return false }
+        doc.beatGrid = grid
+        let resolver = BeatTimelineResolver(song: song, beatGrid: grid)
+        for i in doc.cues.indices { doc.cues[i].targetFrame = resolver.snapIfEnabled(doc.cues[i].targetFrame) }
+        guard let saved = try? workspace.cues.saveDocument(doc) else { return false }
+        if activeCueDocument?.songID == song.id { activeCueDocument = saved }
+        return true
+    }
+
+    private func warnIfCountHasNoPulse(_ countIn: CueCountIn, resolver: BeatTimelineResolver) {
+        guard countIn.barCount > 0, resolver.effectiveBeatFrames.count < 2 else { return }
+        let bpm = Int((resolver.fallbackTempoBPM ?? 120).rounded())
+        upsertAlert(
+            OperationalAlert(
+                kind: .cueWarning,
+                severity: .warning,
+                title: "El conteo no sigue un click",
+                message: "No se pudo leer el pulso de esta canción y se cuenta a \(bpm) BPM. Abre «Pulso» y pon el tempo y el primer tiempo.",
+                isDismissible: true
+            )
+        )
+    }
+
+    /// Adelanta (negativo) o atrasa (positivo) una voz en todas las canciones que la usan.
+    func setVoiceTimingAdjustment(for phrase: CuePhraseSource, milliseconds: Double) async {
+        guard ensureEditingAllowed(action: "ajustar el tiempo de una voz") else { return }
+        do {
+            try workspace.cues.setTimingAdjustment(for: phrase, milliseconds: milliseconds)
+            syncCueStateForCurrentSong(resetUndo: false)
+            if let song = currentSong, isCueTrackStale(for: song) { scheduleCueTrackRender(for: song) }
+        } catch {
+            presentErrorAlert(kind: .cueRenderError, title: "No se pudo ajustar la voz", error: error)
+        }
+    }
+
+    /// Voz sobre cuatro golpes de click, al tempo de la canción: la palabra debe caer en el tercero.
+    func voiceOverClick(for phrase: CuePhraseSource) -> [Float]? {
+        guard let asset = workspace.cues.resolveVoiceAsset(for: phrase, universalPack: universalCuePack),
+              let url = asset.audioURL, let voice = try? CueAudioIO.readMonoFloat48k(from: url) else { return nil }
+        let rate = LibraryAudioFormat.sampleRate
+        let grid = activeCueDocument?.beatGrid ?? .empty
+        let bpm = currentSong.flatMap { BeatTimelineResolver(song: $0, beatGrid: grid).localBPM(at: $0.durationFrames / 2) } ?? 90
+        let beat = Int(rate * 60 / max(40, min(200, bpm)))
+        let lead = Int(rate / 2)
+        let start = max(0, lead + 2 * beat - Int((asset.golpeMs * rate / 1_000).rounded()))
+        var mix = [Float](repeating: 0, count: max(lead + 4 * beat, start + voice.count))
+        let gain = CueAudioIO.normalizationGain(for: voice)
+        for i in voice.indices { mix[start + i] += voice[i] * gain * 0.8 }
+        for hit in 0..<4 {
+            for i in 0..<1_440 {
+                mix[lead + hit * beat + i] += 0.35 * exp(-Float(i) / 300) * Float(sin(2 * Double.pi * 1_500 * Double(i) / rate))
+            }
+        }
+        return mix.map { max(-1, min(1, $0)) }
+    }
+
     /// Analiza la pista de click de la canción actual fuera del hilo principal y guarda el resultado (B1).
     func analyzeClickPulseForCurrentSong() async {
         guard ensureEditingAllowed(action: "analizar el pulso del click") else { return }
@@ -402,7 +481,9 @@ public extension AppSessionStore {
         do {
             let detectedGrid = try await ClickPulseDetector.analyzeClickTrackAsync(
                 at: clickURL,
-                clickTrackID: clickTrack.id
+                clickTrackID: clickTrack.id,
+                timeSignature: song.timeSignature,
+                tempoBPM: song.tempoBPM
             )
             var doc = activeCueDocument ?? workspace.cues.document(for: song.id)
             doc.beatGrid = detectedGrid
