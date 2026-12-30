@@ -40,6 +40,7 @@ private final class LiveKeyboardShortcutCoordinator {
             if store.isRoutingSheetPresented
                 || store.isDiagnosticsSheetPresented
                 || store.isRemoteControlSheetPresented
+                || store.isUpdaterSheetPresented
                 || store.editingMetadataSong != nil
                 || store.editingCueEvent != nil
                 || store.isAddingNewCuePresented
@@ -226,6 +227,9 @@ public struct MainLiveView: View {
         }
         .sheet(isPresented: $store.isRemoteControlSheetPresented) {
             RemoteControlSheet(store: store)
+        }
+        .sheet(isPresented: $store.isUpdaterSheetPresented) {
+            UpdaterSheet(store: store)
         }
         .sheet(item: $store.editingMetadataSong) { song in
             SongMetadataEditorSheet(store: store, song: song)
@@ -445,6 +449,27 @@ public struct MainLiveView: View {
             }
             .buttonStyle(.plain)
             .help("Abrir panel de diagnóstico del motor de audio")
+
+            // Acceso compacto al actualizador integrado
+            Button {
+                store.isUpdaterSheetPresented = true
+            } label: {
+                Image(systemName: "arrow.down.circle")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(LiveTheme.textSecondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, compact ? 5 : 6)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(LiveTheme.elevatedSurface)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(LiveTheme.borderSubtle, lineWidth: 1)
+                    )
+            }
+            .buttonStyle(.plain)
+            .help("Buscar e instalar actualizaciones de Secuencias")
 
             // Interruptor prominente de MODO EN VIVO (R3 / R5)
             Button {

@@ -415,6 +415,13 @@ struct SecuenciasMacApp: App {
                 }
                 .keyboardShortcut("r", modifiers: [.command])
                 .disabled(store == nil)
+
+                Divider()
+
+                Button("Buscar actualizaciones…") {
+                    store?.isUpdaterSheetPresented = true
+                }
+                .disabled(store == nil)
             }
         }
     }
