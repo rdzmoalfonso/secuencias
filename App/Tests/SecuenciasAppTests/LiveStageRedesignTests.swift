@@ -174,7 +174,7 @@ final class LiveStageRedesignTests: XCTestCase {
 
         let window = NSWindow(
             contentRect: CGRect(origin: NSPoint(x: -10_000, y: -10_000), size: targetSize),
-            styleMask: [.titled, .closable, .resizable],
+            styleMask: [.borderless], // una ventana con título se recorta al tamaño de la pantalla
             backing: .buffered,
             defer: false
         )
