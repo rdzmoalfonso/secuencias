@@ -173,6 +173,7 @@ public final class AppSessionStore {
     public var isRoutingSheetPresented = false
     public var isDiagnosticsSheetPresented = false
     public var isRemoteControlSheetPresented = false
+    public var isUpdaterSheetPresented = false
     public var editingMetadataSong: Song?
     public var pendingSetlistDeletion: SetlistDeleteConfirmation?
     public var pendingSongDeletion: Song?

@@ -1,0 +1,137 @@
+name: Compilar y publicar Secuencias (macOS arm64)
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Descargar código
+        uses: actions/checkout@v4
+
+      - name: Mostrar versión de Swift y macOS
+        run: |
+          sw_vers
+          swift --version
+
+      - name: Configurar certificado de firma (opcional)
+        env:
+          CERT_P12_B64: ${{ secrets.MACOS_SIGNING_CERT_P12 }}
+          CERT_PASSWORD: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD }}
+          CERT_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+        run: |
+          if [[ -z "${CERT_P12_B64:-}" || -z "${CERT_PASSWORD:-}" ]]; then
+            echo "No se configuró MACOS_SIGNING_CERT_P12; se usará firma ad-hoc."
+            exit 0
+          fi
+          KEYCHAIN_PATH="$RUNNER_TEMP/secuencias-build.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+          CERT_PATH="$RUNNER_TEMP/secuencias-signing.p12"
+
+          printf '%s' "$CERT_P12_B64" | base64 --decode > "$CERT_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+
+          IDENTITY="${CERT_IDENTITY:-}"
+          if [[ -z "$IDENTITY" ]]; then
+            IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | awk -F'"' '/"/{print $2; exit}')"
+          fi
+          if [[ -z "$IDENTITY" ]]; then
+            IDENTITY="$(security find-identity -p codesigning "$KEYCHAIN_PATH" | awk '/1\)/{print $2; exit}')"
+          fi
+
+          if [[ -z "$IDENTITY" ]]; then
+            echo "ERROR: Se importó el certificado .p12 pero no se encontró una identidad de firma de código." >&2
+            exit 1
+          fi
+
+          echo "KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+          echo "SIGNING_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+          echo "Identidad lista para firmar: $IDENTITY"
+
+      - name: Ejecutar pruebas de SequenceCore
+        run: swift test --package-path Packages/SequenceCore
+
+      - name: Ejecutar pruebas de SecuenciasApp
+        run: swift test --package-path App
+
+      - name: Calcular versión del Release
+        id: meta
+        run: |
+          BASE_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' App/Packaging/Info.plist)"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_NAME="${GITHUB_REF#refs/tags/}"
+            APP_VERSION="${TAG_NAME#v}"
+          else
+            APP_VERSION="${BASE_VERSION}"
+            TAG_NAME="v${BASE_VERSION}-build.${GITHUB_RUN_NUMBER}"
+          fi
+          echo "app_version=$APP_VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag_name=$TAG_NAME" >> "$GITHUB_OUTPUT"
+          echo "Versión: $APP_VERSION | Tag: $TAG_NAME"
+
+      - name: Compilar y empaquetar Secuencias.app (.dmg y .zip)
+        env:
+          ALLOW_MISSING_CUE_WAVS: "1"
+          VERSION: ${{ steps.meta.outputs.app_version }}
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          chmod +x App/Packaging/build_release_app.sh
+          ./App/Packaging/build_release_app.sh
+
+      - name: Subir artefactos (.dmg y .zip)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Secuencias-arm64
+          path: |
+            App/dist/Secuencias-arm64.dmg
+            App/dist/Secuencias-arm64.zip
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Publicar Release descargable
+        if: startsWith(github.ref, 'refs/heads/main') || startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag_name }}
+          name: Secuencias ${{ steps.meta.outputs.tag_name }} (macOS arm64)
+          body: |
+            Compilación nativa de **Secuencias** para **Apple Silicon (arm64, macOS 14 o superior)**.
+
+            ### Instalación
+            1. Descarga **`Secuencias-arm64.dmg`** (o **`Secuencias-arm64.zip`**).
+            2. Abre el `.dmg` y arrastra **`Secuencias.app`** a **Aplicaciones**.
+            3. Si macOS muestra aviso de desarrollador no identificado (firma ad-hoc), ábrela con clic derecho → **Abrir**, o ejecuta en Terminal:
+               ```bash
+               xattr -cr /Applications/Secuencias.app
+               codesign --force --deep --sign - /Applications/Secuencias.app
+               ```
+
+            > **Nota sobre audios de indicaciones (`*.wav`):** los archivos `.wav` no se incluyen en el repositorio ni en este paquete; deben colocarse localmente en el equipo que ejecuta la app.
+          files: |
+            App/dist/Secuencias-arm64.dmg
+            App/dist/Secuencias-arm64.zip
+
+      - name: Limpiar keychain temporal
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/secuencias-signing.p12"
+          if [[ -f "$RUNNER_TEMP/secuencias-build.keychain-db" ]]; then
+            security delete-keychain "$RUNNER_TEMP/secuencias-build.keychain-db" || true
+          fi

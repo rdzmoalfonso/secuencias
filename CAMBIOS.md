@@ -1,6 +1,16 @@
 # Cambios para quien continúe el código
 
-Leer antes de empezar un encargo. Lo más reciente va arriba. Partir siempre de la rama `interfaz-consola`.
+Leer antes de empezar un encargo. Lo más reciente va arriba. Partir siempre de la versión más nueva: 0.5.0 (rama `version-0.5`) o posterior. No partir del código 0.4.0 ni de los releases `v0.4.0-build.*`: son del 25 de diciembre, anteriores al rediseño.
+
+## 0.5.0 · Trabajo de Antigravity sobre Consola ajustes 16 (30 de diciembre)
+
+- Entraron de `main` (`5f4653a` a `fc123d0`): actualizador desde GitHub Releases, sus pruebas, compilación y publicación con GitHub Actions, firma con certificado, `.dmg` y `.zip`.
+- El actualizador se abre desde el engrane y desde el menú de la app. No se agregó el botón a la barra superior, por el diseño minimalista.
+- Versión 0.5.0 para que los releases 0.4.0, que son código viejo, nunca se ofrezcan como actualización.
+- Instalación: se copia y verifica la versión nueva junto a la instalada antes de intercambiarlas; si falla, queda la actual. Se vuelve a comprobar que nada suene después de descargar. Si la app instalada tiene certificado, la nueva debe traer el mismo.
+- Ya no se copian voces de la app vieja dentro de la nueva (rompía la firma): los audios universales están en git, y el empaquetador falla si falta alguno. Pendiente en `build-macos.yml`: quitar `ALLOW_MISSING_CUE_WAVS` (ya no hace nada) y la nota que dice que los audios no se incluyen; requiere permiso `workflow` de GitHub.
+- `build_release_app.sh` no reemplaza una app existente fuera de GitHub Actions; usar `SECUENCIAS_DIST_DIR`.
+- Sin comprobar: una actualización real de punta a punta, el empaquetador modificado y estas pruebas en GitHub Actions.
 
 ## Rediseño en curso
 

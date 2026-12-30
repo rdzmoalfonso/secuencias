@@ -40,6 +40,7 @@ private final class LiveKeyboardShortcutCoordinator {
             if store.isRoutingSheetPresented
                 || store.isDiagnosticsSheetPresented
                 || store.isRemoteControlSheetPresented
+                || store.isUpdaterSheetPresented
                 || store.editingMetadataSong != nil
                 || store.editingCueEvent != nil
                 || store.isAddingNewCuePresented
@@ -282,6 +283,9 @@ public struct MainLiveView: View {
         }
         .sheet(isPresented: $store.isRemoteControlSheetPresented) {
             RemoteControlSheet(store: store)
+        }
+        .sheet(isPresented: $store.isUpdaterSheetPresented) {
+            UpdaterSheet(store: store)
         }
         .sheet(item: $store.editingMetadataSong) { song in
             SongMetadataEditorSheet(store: store, song: song)
@@ -652,6 +656,14 @@ public struct MainLiveView: View {
                     diagnosticsMenuItemLabel,
                     systemImage: "gauge.with.dots.needle.67percent"
                 )
+            }
+
+            Divider()
+
+            Button {
+                store.isUpdaterSheetPresented = true
+            } label: {
+                Label("Buscar actualizaciones…", systemImage: "arrow.down.circle")
             }
         } label: {
             ZStack(alignment: .topTrailing) {

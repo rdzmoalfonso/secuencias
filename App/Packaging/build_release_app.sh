@@ -4,8 +4,13 @@ set -euo pipefail
 # Empaqueta Secuencias.app en Release arm64 (mínimo macOS 14) listo para copiar a una MacBook Air M1 sin Xcode.
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-DIST_DIR="$APP_DIR/dist"
+DIST_DIR="${SECUENCIAS_DIST_DIR:-$APP_DIR/dist}"
 APP_BUNDLE="$DIST_DIR/Secuencias.app"
+# En la Mac del usuario, App/dist/Secuencias.app es la versión aprobada: no reemplazar una app existente.
+if [[ -z "${GITHUB_ACTIONS:-}" && -e "$APP_BUNDLE" ]]; then
+  echo "ERROR: ya existe $APP_BUNDLE. Indica otra carpeta con SECUENCIAS_DIST_DIR." >&2
+  exit 1
+fi
 SCRATCH_DIR="${SECUENCIAS_SCRATCH_PATH:-/tmp/secuencias-app-release-build}"
 
 mkdir -p /tmp/clang-module-cache /tmp/swiftpm-cache /tmp/swiftpm-config /tmp/swiftpm-security "$DIST_DIR"
@@ -53,11 +58,17 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/Secuencias"
 chmod +x "$APP_BUNDLE/Contents/MacOS/Secuencias"
 cp "$SCRIPT_DIR/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
+if [[ -n "${VERSION:-}" ]]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP_BUNDLE/Contents/Info.plist"
+fi
+if [[ -n "${BUILD_NUMBER:-}" ]]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$APP_BUNDLE/Contents/Info.plist"
+fi
 printf 'APPL????' > "$APP_BUNDLE/Contents/PkgInfo"
 
 INDICACIONES_SRC="$APP_DIR/Resources/Indicaciones"
 INDICACIONES_DST="$APP_BUNDLE/Contents/Resources/Indicaciones"
-echo "==> Validando y copiando audios universales de indicaciones..."
+echo "==> Validando y copiando índice/audios de indicaciones..."
 if [[ ! -f "$INDICACIONES_SRC/indicaciones.json" ]]; then
   echo "ERROR: Falta $INDICACIONES_SRC/indicaciones.json" >&2
   exit 1
@@ -98,13 +109,41 @@ CLANG_MODULE_CACHE_PATH=/tmp/clang-module-cache \
 swift -module-cache-path /tmp/clang-module-cache \
   "$SCRIPT_DIR/generate_icon.swift" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 
-echo "==> Firmando ad-hoc para ejecución local en macOS Apple Silicon..."
-if codesign --force --deep --sign - "$APP_BUNDLE" 2>/dev/null; then
-  echo "Firma ad-hoc aplicada correctamente."
+SIGNING_IDENTITY="${SIGNING_IDENTITY:-}"
+KEYCHAIN_PATH="${KEYCHAIN_PATH:-}"
+if [[ -n "$SIGNING_IDENTITY" ]]; then
+  echo "==> Firmando con certificado estable: $SIGNING_IDENTITY"
+  SIGN_ARGS=(--force --deep --timestamp=none --sign "$SIGNING_IDENTITY")
+  if [[ -n "$KEYCHAIN_PATH" ]]; then
+    SIGN_ARGS+=(--keychain "$KEYCHAIN_PATH")
+  fi
+  codesign "${SIGN_ARGS[@]}" "$APP_BUNDLE"
+  codesign --verify --deep --strict "$APP_BUNDLE"
 else
-  echo "Aviso: codesign no pudo ejecutarse en este entorno; aplica 'codesign --force --deep --sign - Secuencias.app' al copiar si macOS lo solicita."
+  echo "==> Firmando ad-hoc para ejecución local en macOS Apple Silicon..."
+  if codesign --force --deep --sign - "$APP_BUNDLE" 2>/dev/null; then
+    codesign --verify --deep --strict "$APP_BUNDLE"
+    echo "Firma ad-hoc aplicada correctamente."
+  else
+    echo "Aviso: codesign no pudo ejecutarse en este entorno; aplica 'codesign --force --deep --sign - Secuencias.app' al copiar si macOS lo solicita."
+  fi
 fi
+
+echo "==> Empaquetando ZIP..."
+rm -f "$DIST_DIR/Secuencias-arm64.zip" "$DIST_DIR/Secuencias-arm64.dmg"
+(cd "$DIST_DIR" && ditto -c -k --sequesterRsrc --keepParent "Secuencias.app" "Secuencias-arm64.zip")
+
+echo "==> Empaquetando DMG..."
+DMG_STAGE="$DIST_DIR/dmg_stage"
+rm -rf "$DMG_STAGE"
+mkdir -p "$DMG_STAGE"
+cp -R "$APP_BUNDLE" "$DMG_STAGE/"
+ln -s /Applications "$DMG_STAGE/Applications"
+hdiutil create -volname "Secuencias" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DIST_DIR/Secuencias-arm64.dmg" >/dev/null
+rm -rf "$DMG_STAGE"
 
 echo "==> Verificación del binario:"
 file "$APP_BUNDLE/Contents/MacOS/Secuencias"
-echo "Listo: $APP_BUNDLE"
+echo "==> Artefactos generados:"
+ls -lh "$DIST_DIR"
+
