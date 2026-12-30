@@ -23,7 +23,7 @@ public struct UpdaterSheet: View {
     }
 
     private var isBlockedForInstall: Bool {
-        store.isLiveModeEnabled || store.snapshot.transportState != .stopped
+        store.isLiveModeActive || store.snapshot.transportState != .stopped
     }
 
     public var body: some View {
@@ -205,7 +205,7 @@ public struct UpdaterSheet: View {
         }
         .padding(20)
         .frame(width: 540)
-        .background(LiveTheme.background)
+        .background(LiveTheme.panelBackground)
         .preferredColorScheme(.dark)
     }
 
