@@ -603,7 +603,7 @@ public struct MainLiveView: View {
             .accessibilityLabel(store.isLiveModeActive ? "Biblioteca (bloqueada en Modo en vivo)" : "Biblioteca")
             .accessibilityIdentifier("top-bar-library-button")
 
-            // Menú de engranaje: Salidas, tonalidad/canción, Control remoto y Diagnóstico
+            // Menú de engranaje: acceso categorizado a canción, audio, voces, red, diagnóstico y actualizaciones
             settingsGearMenu
         }
     }
@@ -615,55 +615,79 @@ public struct MainLiveView: View {
     }
 
     private var settingsGearMenu: some View {
-        Menu {
-            Button {
-                store.isRoutingSheetPresented = true
-            } label: {
-                Label("Salidas de audio y tono de prueba", systemImage: "slider.horizontal.3")
-            }
+        let beatGrid = store.activeCueDocument?.beatGrid
+        let needsDownbeat = (beatGrid?.source == .detectedFromClick && beatGrid?.isDownbeatConfirmed == false)
 
-            if !store.isLiveModeActive && store.currentSong != nil && store.engineState.activeDevice != nil {
-                Button {
-                    store.requestSaveDeviceTemplateFromCurrentSong()
-                } label: {
-                    Label("Usar estas salidas para canciones nuevas", systemImage: "square.and.arrow.down.on.square")
-                }
-            }
-
+        return Menu {
             if !store.isLiveModeActive, let song = store.currentSong {
-                Button {
-                    store.editingMetadataSong = song
-                } label: {
-                    Label("Editar canción, BPM y tonalidad…", systemImage: "music.note")
+                Section("Canción actual") {
+                    Button {
+                        store.editingMetadataSong = song
+                    } label: {
+                        Label("Editar canción, BPM y tonalidad…", systemImage: "music.note")
+                    }
+
+                    Button {
+                        store.isPulseSetupSheetPresented = true
+                    } label: {
+                        Label(
+                            needsDownbeat ? "Pulso y tiempo «1» (Confirmar «1»)…" : "Pulso y tiempo «1»…",
+                            systemImage: "metronome"
+                        )
+                    }
                 }
             }
 
-            Divider()
+            Section(store.isLiveModeActive ? "Audio y salidas" : "Audio y voces") {
+                Button {
+                    store.isRoutingSheetPresented = true
+                } label: {
+                    Label("Salidas de audio y tono de prueba…", systemImage: "slider.horizontal.3")
+                }
 
-            Button {
-                store.isRemoteControlSheetPresented = true
-            } label: {
-                Label(
-                    remoteMenuItemLabel,
-                    systemImage: store.remoteStatus.isRunning ? "wifi" : "wifi.slash"
-                )
+                if !store.isLiveModeActive && store.currentSong != nil && store.engineState.activeDevice != nil {
+                    Button {
+                        store.requestSaveDeviceTemplateFromCurrentSong()
+                    } label: {
+                        Label("Usar estas salidas para canciones nuevas", systemImage: "square.and.arrow.down.on.square")
+                    }
+                }
+
+                if !store.isLiveModeActive {
+                    Button {
+                        store.isVoiceManagerSheetPresented = true
+                    } label: {
+                        Label("Voces e indicaciones…", systemImage: "mic.fill")
+                    }
+                }
             }
 
-            Button {
-                store.isDiagnosticsSheetPresented = true
-            } label: {
-                Label(
-                    diagnosticsMenuItemLabel,
-                    systemImage: "gauge.with.dots.needle.67percent"
-                )
+            Section("Conexión y sistema") {
+                Button {
+                    store.isRemoteControlSheetPresented = true
+                } label: {
+                    Label(
+                        remoteMenuItemLabel,
+                        systemImage: store.remoteStatus.isRunning ? "wifi" : "wifi.slash"
+                    )
+                }
+
+                Button {
+                    store.isDiagnosticsSheetPresented = true
+                } label: {
+                    Label(
+                        diagnosticsMenuItemLabel,
+                        systemImage: "gauge.with.dots.needle.67percent"
+                    )
+                }
             }
 
-            Divider()
-
-            Button {
-                store.isUpdaterSheetPresented = true
-            } label: {
-                Label("Buscar actualizaciones…", systemImage: "arrow.down.circle")
+            Section("Aplicación") {
+                Button {
+                    store.isUpdaterSheetPresented = true
+                } label: {
+                    Label("Buscar actualizaciones…", systemImage: "arrow.down.circle")
+                }
             }
         } label: {
             ZStack(alignment: .topTrailing) {
@@ -723,16 +747,16 @@ public struct MainLiveView: View {
 
     private var gearMenuHelpText: String {
         if hasDiagnosticProblem {
-            return "Atención en diagnóstico (\(diagnosticProblemSummary)) • Salidas de audio, \(remoteMenuItemLabel) y Diagnóstico"
+            return "Atención en diagnóstico (\(diagnosticProblemSummary)) • Canción, audio, voces, control remoto, diagnóstico y actualizaciones"
         }
-        return "Opciones: Salidas de audio y tono de prueba • \(remoteMenuItemLabel) • \(diagnosticsMenuItemLabel)"
+        return "Menú general: canción, audio y voces, \(remoteMenuItemLabel), \(diagnosticsMenuItemLabel) y actualizaciones"
     }
 
     private var gearMenuAccessibilityLabel: String {
         if hasDiagnosticProblem {
-            return "Opciones. Atención: \(diagnosticProblemSummary)"
+            return "Menú general. Atención: \(diagnosticProblemSummary)"
         }
-        return "Opciones de audio, control remoto y diagnóstico"
+        return "Menú general de configuración"
     }
 
     /// Segunda línea de la interfaz de audio: `nil` cuando está conectada a 48 kHz y sin nada pendiente.

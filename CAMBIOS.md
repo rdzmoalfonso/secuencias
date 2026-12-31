@@ -2,6 +2,16 @@
 
 Leer antes de empezar un encargo, junto con las reglas de `AGENTS.md`. Lo más reciente va arriba. Partir siempre de lo último de `main`. No partir del código 0.4.0 ni de los releases `v0.4.0-build.*`: son del 25 de diciembre, anteriores al rediseño.
 
+## 0.5.0 · Menú general del engrane categorizado (30 de diciembre)
+
+- Se reorganizó `settingsGearMenu` en `App/Sources/SecuenciasAppCore/Views/MainLiveView.swift` usando secciones nativas (`Section`):
+  - **Canción actual** (solo en Edición con canción cargada): `Editar canción, BPM y tonalidad…` y `Pulso y tiempo «1»…` (muestra `(Confirmar «1»)…` si falta confirmar el tiempo 1).
+  - **Audio y voces** (o **Audio y salidas** en Modo en vivo): `Salidas de audio y tono de prueba…`, `Usar estas salidas para canciones nuevas` (solo Edición con canción e interfaz activa) y `Voces e indicaciones…` (solo Edición).
+  - **Conexión y sistema**: `Control remoto` (con estado y teléfonos conectados) y `Diagnóstico` (con underruns y errores de disco).
+  - **Aplicación**: `Buscar actualizaciones…`.
+- Se actualizaron `gearMenuHelpText` y `gearMenuAccessibilityLabel` para reflejar todas las categorías. No se quitó ninguna opción ni se modificó el comportamiento en Modo en vivo.
+- Sin comprobar localmente: este entorno es Linux sin Swift/macOS, así que no se corrieron `swift test` aquí ni se revisó visualmente en macOS. La verificación queda en GitHub Actions (`build-macos.yml`) y prueba manual en la Mac.
+
 ## 0.5.0 · Trabajo de Antigravity sobre Consola ajustes 16 (30 de diciembre)
 
 - Entraron de `main` (`5f4653a` a `fc123d0`): actualizador desde GitHub Releases, sus pruebas, compilación y publicación con GitHub Actions, firma con certificado, `.dmg` y `.zip`.
