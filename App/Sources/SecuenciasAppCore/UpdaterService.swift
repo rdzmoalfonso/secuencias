@@ -320,8 +320,9 @@ public actor UpdaterService {
         OLD=\(shQuote(installedAppPath))
         NEW=\(shQuote(newAppPath))
         TMP=\(shQuote(tempRootPath))
-        STAGE="$OLD.actualizando"
-        BACKUP="$OLD.anterior"
+        # Nombres propios de cada intento: dos instalaciones a la vez no deben borrarse entre sí.
+        STAGE="$OLD.actualizando-$$"
+        BACKUP="$OLD.anterior-$$"
 
         while kill -0 "$PID" 2>/dev/null; do
           sleep 0.2

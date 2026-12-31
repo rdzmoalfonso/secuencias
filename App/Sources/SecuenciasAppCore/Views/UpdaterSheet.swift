@@ -13,6 +13,7 @@ public struct UpdaterSheet: View {
     @State private var hasSavedToken: Bool = UpdaterTokenStore.load() != nil
     @State private var isChecking = false
     @State private var isDownloading = false
+    @State private var isInstallScheduled = false
     @State private var statusMessage: String?
     @State private var statusIsError = false
     @State private var availableUpdate: AppUpdateInfo?
@@ -132,7 +133,7 @@ public struct UpdaterSheet: View {
                             }
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(isDownloading || isBlockedForInstall || update.zipAssetURL == nil)
+                        .disabled(isDownloading || isInstallScheduled || isBlockedForInstall || update.zipAssetURL == nil)
 
                         Button("Abrir en GitHub") {
                             NSWorkspace.shared.open(update.pageURL)
@@ -254,8 +255,9 @@ public struct UpdaterSheet: View {
                 tempRoot: prepared.tempRoot
             )
             if scheduled {
+                isInstallScheduled = true
                 statusMessage = "Instalando actualización y reiniciando Secuencias…"
-                NSApp.terminate(nil)
+                await closeSheetAndTerminate()
             } else {
                 try? FileManager.default.removeItem(at: prepared.tempRoot)
                 statusMessage = "No se puede reemplazar la app desde donde está. Muévela a Aplicaciones y vuelve a intentarlo."
@@ -265,5 +267,15 @@ public struct UpdaterSheet: View {
             statusMessage = error.message
             statusIsError = true
         }
+    }
+
+    /// macOS no cierra una app que tiene una hoja abierta: solo emite el sonido de error.
+    /// Primero se cierra esta ventana y, cuando ya no está, se termina la app.
+    private func closeSheetAndTerminate() async {
+        store.isUpdaterSheetPresented = false
+        for _ in 0..<50 where NSApp.windows.contains(where: { $0.attachedSheet != nil }) {
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        NSApp.terminate(nil)
     }
 }

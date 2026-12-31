@@ -55,6 +55,38 @@ final class UpdaterServiceTests: XCTestCase {
         XCTAssertEqual(try install(label: "nueva", damaged: false), "nueva")
     }
 
+    func testTwoInstallsAtOnceNeverLoseTheApp() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("DosInstalaciones-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        let installed = root.appendingPathComponent("Aplicaciones/Secuencias.app", isDirectory: true)
+        try makeSignedApp(at: installed, label: "vieja")
+
+        let processes = try (1...3).map { index in
+            let temp = root.appendingPathComponent("temp-\(index)", isDirectory: true)
+            let new = temp.appendingPathComponent("Secuencias.app", isDirectory: true)
+            try makeSignedApp(at: new, label: "nueva")
+            let script = temp.appendingPathComponent("instalar.sh")
+            try UpdaterService.installScript(
+                pid: 99_999_999,
+                installedAppPath: installed.path,
+                newAppPath: new.path,
+                tempRootPath: temp.path,
+                openCommand: "/usr/bin/true"
+            ).write(to: script, atomically: true, encoding: .utf8)
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            process.arguments = [script.path]
+            process.standardError = FileHandle.nullDevice
+            return process
+        }
+        try processes.forEach { try $0.run() }
+        processes.forEach { $0.waitUntilExit() }
+
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: installed.deletingLastPathComponent().path), ["Secuencias.app"])
+        XCTAssertEqual(try String(contentsOf: installed.appendingPathComponent("Contents/Resources/marca.txt"), encoding: .utf8), "nueva")
+    }
+
     private func makeSignedApp(at url: URL, label: String) throws {
         let fm = FileManager.default
         let macOS = url.appendingPathComponent("Contents/MacOS", isDirectory: true)

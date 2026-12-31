@@ -2,6 +2,12 @@
 
 Leer antes de empezar un encargo, junto con las reglas de `AGENTS.md`. Lo más reciente va arriba. Partir siempre de lo último de `main`. No partir del código 0.4.0 ni de los releases `v0.4.0-build.*`: son del 25 de diciembre, anteriores al rediseño.
 
+## 0.5.0 · «Descargar e instalar» no cerraba la app (30 de diciembre)
+
+- Descargaba bien, pero `NSApp.terminate` no cierra una app con una hoja abierta: solo suena el error, y la instalación se quedaba esperando. Ahora `UpdaterSheet` cierra su ventana antes de terminar. Las builds 5, 7 y 8 tienen la falla: la siguiente versión se instala a mano.
+- Cada intento usa nombres temporales propios, para que dos instalaciones a la vez no se borren entre sí.
+- Comprobado en la Mac con una copia de prueba: búsqueda, descarga, cierre, reemplazo y reapertura reales, de la build 7 a la 8.
+
 ## 0.5.0 · Menú general del engrane categorizado (30 de diciembre)
 
 - Se reorganizó `settingsGearMenu` en `App/Sources/SecuenciasAppCore/Views/MainLiveView.swift` usando secciones nativas (`Section`):
