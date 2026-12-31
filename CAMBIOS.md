@@ -1,6 +1,6 @@
 # Cambios para quien continúe el código
 
-Leer antes de empezar un encargo. Lo más reciente va arriba. Partir siempre de la versión más nueva: 0.5.0 (rama `version-0.5`) o posterior. No partir del código 0.4.0 ni de los releases `v0.4.0-build.*`: son del 25 de diciembre, anteriores al rediseño.
+Leer antes de empezar un encargo, junto con las reglas de `AGENTS.md`. Lo más reciente va arriba. Partir siempre de lo último de `main`. No partir del código 0.4.0 ni de los releases `v0.4.0-build.*`: son del 25 de diciembre, anteriores al rediseño.
 
 ## 0.5.0 · Trabajo de Antigravity sobre Consola ajustes 16 (30 de diciembre)
 
@@ -10,7 +10,7 @@ Leer antes de empezar un encargo. Lo más reciente va arriba. Partir siempre de 
 - Instalación: se copia y verifica la versión nueva junto a la instalada antes de intercambiarlas; si falla, queda la actual. Se vuelve a comprobar que nada suene después de descargar. Si la app instalada tiene certificado, la nueva debe traer el mismo.
 - Ya no se copian voces de la app vieja dentro de la nueva (rompía la firma): los audios universales están en git, y el empaquetador falla si falta alguno. Pendiente en `build-macos.yml`: quitar `ALLOW_MISSING_CUE_WAVS` (ya no hace nada) y la nota que dice que los audios no se incluyen; requiere permiso `workflow` de GitHub.
 - `build_release_app.sh` no reemplaza una app existente fuera de GitHub Actions; usar `SECUENCIAS_DIST_DIR`.
-- Sin comprobar: una actualización real de punta a punta, el empaquetador modificado y estas pruebas en GitHub Actions.
+- Publicada como `v0.5.0-build.7`: las pruebas y el empaquetador pasaron en GitHub Actions. Sin comprobar: una actualización real de punta a punta y el uso con la interfaz de audio.
 
 ## Rediseño en curso
 

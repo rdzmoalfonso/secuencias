@@ -1,6 +1,6 @@
 # Pendientes
 
-Actualizado el 30 de diciembre de 2026. Versión más reciente: `App/dist/Consola ajustes 16`. Respaldo: `App/dist/Consola ajustes 7`.
+Actualizado el 30 de diciembre de 2026. Versión más reciente: 0.5.0 (`v0.5.0-build.7`). Para el culto: `App/dist/Consola ajustes 16`. Respaldo: `App/dist/Consola ajustes 7`.
 
 Al terminar algo, márcalo con `[x]` y anota la fecha. Lo ya hecho se detalla en `CAMBIOS.md`.
 
@@ -8,7 +8,7 @@ Al terminar algo, márcalo con `[x]` y anota la fecha. Lo ya hecho se detalla en
 
 ## 0. Versión 0.5.0 (`App/dist/Secuencias 0.5.0`)
 
-- [ ] Autorizar que 0.5.0 pase a `main` y se publique el release, para que Antigravity y el actualizador dejen de partir de código viejo.
+- [x] 0.5.0 en `main` y publicada como `v0.5.0-build.7` (30 de diciembre).
 - [ ] Probar una actualización real desde la app, después del culto.
 
 ## 1. Probar a mano en Consola ajustes 16
